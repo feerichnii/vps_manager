@@ -67,7 +67,7 @@ struct ContentView: View {
         case .keys:
             KeysView()
         case .commands:
-            Text("Команды")
+            CommandsView()
         case nil:
             ContentUnavailableView(
                 "Выберите сервер",

@@ -40,6 +40,8 @@ final class AppServices {
         self.pool = pool
         self.keyManager = KeyManager(context: context, keychain: keychain, pool: pool)
         self.logStore = .shared
+
+        SnippetSeeder.seedIfNeeded(context: context)
     }
 
     // MARK: Terminals

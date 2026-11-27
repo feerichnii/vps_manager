@@ -27,7 +27,7 @@ struct ServerDetailView: View {
                 case .terminal:
                     TerminalTabsView(server: server)
                 case .commands:
-                    PlaceholderTab(title: "Команды", systemImage: "terminal")
+                    CommandsView(lockedServer: server)
                 case .docker:
                     PlaceholderTab(title: "Docker и systemd", systemImage: "shippingbox")
                 case .logs:
