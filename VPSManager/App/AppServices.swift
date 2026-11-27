@@ -1,0 +1,40 @@
+import Foundation
+import Observation
+import SwiftData
+
+/// Composition root: owns long-lived services shared by all views.
+@MainActor
+@Observable
+final class AppServices {
+    let container: ModelContainer
+    let keychain: KeychainStore
+    let hostKeyPrompts: HostKeyPromptCenter
+    let pool: SSHConnectionPool
+    let keyManager: KeyManager
+
+    init(container: ModelContainer) {
+        let keychain = KeychainStore.shared
+        let prompts = HostKeyPromptCenter()
+        let context = container.mainContext
+
+        let pool = SSHConnectionPool(
+            keyProvider: { try keychain.key(id: $0) },
+            prompter: { challenge in await prompts.prompt(challenge) },
+            onHostKeyLearned: { serverID, keyLine in
+                await MainActor.run {
+                    let descriptor = FetchDescriptor<Server>(predicate: #Predicate { $0.id == serverID })
+                    if let server = try? context.fetch(descriptor).first {
+                        server.hostKey = keyLine
+                        try? context.save()
+                    }
+                }
+            }
+        )
+
+        self.container = container
+        self.keychain = keychain
+        self.hostKeyPrompts = prompts
+        self.pool = pool
+        self.keyManager = KeyManager(context: context, keychain: keychain, pool: pool)
+    }
+}

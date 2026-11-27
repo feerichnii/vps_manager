@@ -1,0 +1,59 @@
+// Throwaway keys generated only for unit tests. They protect nothing.
+enum TestKeys {
+    static let ed25519PEM = """
+    -----BEGIN OPENSSH PRIVATE KEY-----
+    b3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQAAAAAAAAABAAAAMwAAAAtzc2gtZW
+    QyNTUxOQAAACC7T8lY9XedqW3oEs3157XdOT2Du5wCLbZqugiv9hoA4wAAAJB8wpApfMKQ
+    KQAAAAtzc2gtZWQyNTUxOQAAACC7T8lY9XedqW3oEs3157XdOT2Du5wCLbZqugiv9hoA4w
+    AAAEANCfOPJz5PyTOlLIzqlC8ozKCG6orSWai+H69855Q6NrtPyVj1d52pbegSzfXntd05
+    PYO7nAIttmq6CK/2GgDjAAAAB3Rlc3QtZWQBAgMEBQY=
+    -----END OPENSSH PRIVATE KEY-----
+    """
+    static let ed25519Line = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAILtPyVj1d52pbegSzfXntd05PYO7nAIttmq6CK/2GgDj test-ed"
+    static let ed25519Fingerprint = "SHA256:dQ8RPMdDS4PQpBli1lp4EwXyM0PrMGRGsxXUVOqjzfo"
+
+    static let encryptedPEM = """
+    -----BEGIN OPENSSH PRIVATE KEY-----
+    b3BlbnNzaC1rZXktdjEAAAAACmFlczI1Ni1jdHIAAAAGYmNyeXB0AAAAGAAAABBDH+uJU1
+    4aKFDByXRgh085AAAAGAAAAAEAAAAzAAAAC3NzaC1lZDI1NTE5AAAAIP8j3ruuE8D3Akib
+    OKHhG8Y0p9Kuw8dAB1Ephdzw7KdpAAAAkEWKbGX8HvweG++xTNXw94DorFOj9hF+VU54qt
+    vacfXessWDbPYDlBF+ZYgPfUWCtzXr6BKEoF/yOFoCq/U3+kL4B7UzEEkNiTxHrslRYBhq
+    pzMKS7DAgQJQycm/Vjgqeh57zFn+FWz48gYz2SJW9fbv0OICCvQl2F/HBucQIrGlC7wE25
+    DU9tmizLyHtrlqDA==
+    -----END OPENSSH PRIVATE KEY-----
+    """
+    static let encryptedPassphrase = "secret"
+    static let encryptedFingerprint = "SHA256:2kWVz/dmiSnu4B88AlRzXZCXEz4Ze6dJacgKM2bs1lQ"
+
+    static let rsaPEM = """
+    -----BEGIN OPENSSH PRIVATE KEY-----
+    b3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQAAAAAAAAABAAABFwAAAAdzc2gtcn
+    NhAAAAAwEAAQAAAQEAstljVYiMzu50Q3uamb57SfUQitmjh5Hw13zdicL29oGntJIJVBg/
+    VDGmmAg+cMMQAq1xXXV1ZKpZ29+5e4so4pcVp5X0knxoVmxQ5wEVBvGb+DRtYI7Dh06b61
+    Y84GoRG23Vhgu2jXqmNqqzQJWiLha4K8jPbI/ODe2/bQUsbonnyHmb4xjCvO+SZRnxPoqM
+    4MwLOhiB7YJsKO7c7ZXFmo3uTq/NOdCHFFTUBIQWvvMKOfroKhNTptJUJ3FkF4a721xgiy
+    6qkw5D1TTf7AJOXOCRuoqJ9HkZIyAd7RCv1yFJRE3RcP/nY60Rqg7hJHFO4AAh6hQOjHVz
+    +ZDDfwRhGwAAA8CEB3Y+hAd2PgAAAAdzc2gtcnNhAAABAQCy2WNViIzO7nRDe5qZvntJ9R
+    CK2aOHkfDXfN2Jwvb2gae0kglUGD9UMaaYCD5wwxACrXFddXVkqlnb37l7iyjilxWnlfSS
+    fGhWbFDnARUG8Zv4NG1gjsOHTpvrVjzgahEbbdWGC7aNeqY2qrNAlaIuFrgryM9sj84N7b
+    9tBSxuiefIeZvjGMK875JlGfE+iozgzAs6GIHtgmwo7tztlcWaje5Or8050IcUVNQEhBa+
+    8wo5+ugqE1Om0lQncWQXhrvbXGCLLqqTDkPVNN/sAk5c4JG6ion0eRkjIB3tEK/XIUlETd
+    Fw/+djrRGqDuEkcU7gACHqFA6MdXP5kMN/BGEbAAAAAwEAAQAAAQEAlbClFz3GvJuP67tU
+    VkG7ZtcaFVy7JgjcDz+PHHJ1yTQTbWqdLClvN8SmrrCXskFQ8SzBqXtZ2ftKYmEKGYELoz
+    rZAP7dSI2ftlXKEM4zDzDBXihjM2HJ/UGp9nqjUSD1WIPBJwQ+soNpAnA0v2V97B1P4DWe
+    hjqGN9o5UcH2wjx79POZO2fLrPyimMti7zU7+OZPwa0Jh04WeHSifTza0p6LJuQwdI7E0o
+    ObnYEMgnLKlfxnSUdQd6RvY+5HFdZUr5IF65113laMtiXQimcPpyOWR+THJAupUXJiI8HP
+    VfQkC6Q2+pd+/YMiKPdvT3QrvGF7ngmTl+pn9y0WHGXzgQAAAIB1z2GgaJlae9Rukj9d9r
+    2STsTbS/EKjDB/15oMX21KXk0mkh6FF3yB2eWmyQuiA/Q+95yqkPrOYFVMj4qz2iu+XYCL
+    J9t3dg3Kt7S+mHEevS2QxCUjCLtR8lEdrQhrV4jh29xs3xkETUW+t1YXgxtPyGJECmckN+
+    rHgS6fuSQWzgAAAIEA15wMfaT48c35Wm46sILeRysbWuuZQ72PoFxtoXRP/kE55QCyO99i
+    G4raqv5gDMs1CyjI6vhZ8rsAeev5u7RoFHlAYDcE31cMSGMKY08Y7UNIxAMr/o5ox9GN4K
+    RMztEnyL9OPQ2D72wNbAo4iFi0c+wKMrYknq+lsHHsOPrEWLEAAACBANRabWNSCedZvmIh
+    LyLjjEKB6XmW7UJ19O9GkCc/QRLwl5IGgx/ro00exDoBzn2khETPCgOW82kaUYyIWtacEg
+    p3YPSY7ANfC+GDJHaGqSZ9Ur4TF3Wu+DESt1EZoKyyZgfnZft7LnzAQwjT7vNWk8BPgUG8
+    +X3bXWIJNx6WagmLAAAACHRlc3QtcnNhAQI=
+    -----END OPENSSH PRIVATE KEY-----
+    """
+    static let rsaPublicLine = "ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABAQCy2WNViIzO7nRDe5qZvntJ9RCK2aOHkfDXfN2Jwvb2gae0kglUGD9UMaaYCD5wwxACrXFddXVkqlnb37l7iyjilxWnlfSSfGhWbFDnARUG8Zv4NG1gjsOHTpvrVjzgahEbbdWGC7aNeqY2qrNAlaIuFrgryM9sj84N7b9tBSxuiefIeZvjGMK875JlGfE+iozgzAs6GIHtgmwo7tztlcWaje5Or8050IcUVNQEhBa+8wo5+ugqE1Om0lQncWQXhrvbXGCLLqqTDkPVNN/sAk5c4JG6ion0eRkjIB3tEK/XIUlETdFw/+djrRGqDuEkcU7gACHqFA6MdXP5kMN/BGEb test-rsa"
+    static let rsaFingerprint = "SHA256:dRkYIgd3kGJ0nHr2LuIV9iuuMJ4fYDDnyCzW46GnOMU"
+}

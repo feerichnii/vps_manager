@@ -8,6 +8,7 @@ enum SidebarItem: Hashable {
 }
 
 struct ContentView: View {
+    @Environment(AppServices.self) private var services
     @Query(sort: \Server.name) private var servers: [Server]
     @State private var selection: SidebarItem?
     @State private var showAddServer = false
@@ -45,6 +46,14 @@ struct ContentView: View {
             Text("Мастер добавления сервера")
                 .padding(40)
         }
+        .sheet(
+            item: Binding(
+                get: { services.hostKeyPrompts.current },
+                set: { _ in } // resolved only through the buttons
+            )
+        ) { pending in
+            HostKeyPromptSheet(challenge: pending.challenge) { services.hostKeyPrompts.resolve($0) }
+        }
     }
 
     @ViewBuilder
@@ -57,7 +66,7 @@ struct ContentView: View {
                 ContentUnavailableView("Сервер не найден", systemImage: "questionmark.folder")
             }
         case .keys:
-            Text("SSH-ключи")
+            KeysView()
         case .commands:
             Text("Команды")
         case nil:

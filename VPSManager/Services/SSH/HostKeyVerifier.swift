@@ -1,0 +1,90 @@
+import Foundation
+import NIOCore
+import NIOSSH
+
+/// A host key the user has to approve (trust-on-first-use).
+struct HostKeyChallenge: Sendable, Equatable {
+    let host: String
+    let port: Int
+    /// `ssh-ed25519 AAAA...`
+    let keyLine: String
+    let keyType: String
+    let fingerprint: String
+}
+
+typealias HostKeyPrompter = @Sendable (HostKeyChallenge) async -> Bool
+
+/// Verifies the server's host key.
+///
+/// * If a key is pinned, the presented key must match exactly (otherwise `hostKeyMismatch`).
+/// * If nothing is pinned, the `prompter` is asked (TOFU). Without a prompter the connection is refused.
+final class HostKeyVerifier: NIOSSHClientServerAuthenticationDelegate, @unchecked Sendable {
+    private let host: String
+    private let port: Int
+    private let pinned: OpenSSHPublicInfo?
+    private let prompter: HostKeyPrompter?
+
+    private let lock = NSLock()
+    private var _acceptedKeyLine: String?
+    private var _failure: SSHError?
+
+    init(host: String, port: Int, pinnedKeyLine: String?, prompter: HostKeyPrompter?) {
+        self.host = host
+        self.port = port
+        self.pinned = pinnedKeyLine.flatMap { try? OpenSSHPublicInfo(authorizedKeysLine: $0) }
+        self.prompter = prompter
+    }
+
+    /// The key that was accepted during the handshake, as an OpenSSH public key line.
+    var acceptedKeyLine: String? { lock.withLock { _acceptedKeyLine } }
+    /// Why validation failed, if it did (more precise than the generic error NIO reports).
+    var failure: SSHError? { lock.withLock { _failure } }
+
+    func validateHostKey(hostKey: NIOSSHPublicKey, validationCompletePromise: EventLoopPromise<Void>) {
+        let line = String(openSSHPublicKey: hostKey)
+        guard let presented = try? OpenSSHPublicInfo(authorizedKeysLine: line) else {
+            fail(.hostKeyRejected, promise: validationCompletePromise)
+            return
+        }
+
+        if let pinned {
+            if pinned.blob == presented.blob {
+                accept(line: line, promise: validationCompletePromise)
+            } else {
+                fail(.hostKeyMismatch(expected: pinned.fingerprint, actual: presented.fingerprint),
+                     promise: validationCompletePromise)
+            }
+            return
+        }
+
+        guard let prompter else {
+            fail(.hostKeyUnverifiable, promise: validationCompletePromise)
+            return
+        }
+
+        let challenge = HostKeyChallenge(
+            host: host,
+            port: port,
+            keyLine: line,
+            keyType: presented.type,
+            fingerprint: presented.fingerprint
+        )
+        Task { [self] in
+            if await prompter(challenge) {
+                accept(line: line, promise: validationCompletePromise)
+            } else {
+                fail(.hostKeyRejected, promise: validationCompletePromise)
+            }
+        }
+    }
+
+    private func accept(line: String, promise: EventLoopPromise<Void>) {
+        lock.withLock { _acceptedKeyLine = line }
+        promise.succeed(())
+    }
+
+    private func fail(_ error: SSHError, promise: EventLoopPromise<Void>) {
+        lock.withLock { _failure = error }
+        promise.fail(error)
+    }
+}
