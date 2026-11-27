@@ -1,0 +1,94 @@
+name: VPSManager
+
+options:
+  bundleIdPrefix: com.feerichnii
+  createIntermediateGroups: true
+  deploymentTarget:
+    macOS: "15.0"
+  generateEmptyDirectories: true
+
+settings:
+  base:
+    SWIFT_VERSION: "5.0"
+    MACOSX_DEPLOYMENT_TARGET: "15.0"
+    CODE_SIGN_STYLE: Manual
+    CODE_SIGN_IDENTITY: "-"
+    ENABLE_HARDENED_RUNTIME: NO
+    ENABLE_USER_SCRIPT_SANDBOXING: NO
+
+packages:
+  Citadel:
+    url: https://github.com/orlandos-nl/Citadel.git
+    from: 0.12.0
+  SwiftTerm:
+    url: https://github.com/migueldeicaza/SwiftTerm.git
+    from: 1.99.4
+  # Transitive dependencies that the app imports directly.
+  swift-nio-ssh:
+    url: https://github.com/Wellz26/swift-nio-ssh.git
+    minorVersion: 0.3.4
+  swift-nio:
+    url: https://github.com/apple/swift-nio.git
+    from: 2.81.0
+  swift-crypto:
+    url: https://github.com/apple/swift-crypto.git
+    from: 3.12.3
+
+targets:
+  VPSManager:
+    type: application
+    platform: macOS
+    sources:
+      - path: VPSManager
+    dependencies:
+      - package: Citadel
+      - package: SwiftTerm
+      - package: swift-nio-ssh
+        product: NIOSSH
+      - package: swift-nio
+        product: NIO
+      - package: swift-nio
+        product: NIOCore
+      - package: swift-crypto
+        product: Crypto
+    info:
+      path: VPSManager/Info.plist
+      properties:
+        CFBundleDisplayName: VPS Manager
+        CFBundleShortVersionString: "0.1.0"
+        CFBundleVersion: "1"
+        LSMinimumSystemVersion: "15.0"
+        LSApplicationCategoryType: public.app-category.developer-tools
+        NSHumanReadableCopyright: ""
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.feerichnii.VPSManager
+        PRODUCT_NAME: VPSManager
+        GENERATE_INFOPLIST_FILE: NO
+        COMBINE_HIDPI_IMAGES: YES
+
+  VPSManagerTests:
+    type: bundle.unit-test
+    platform: macOS
+    sources:
+      - path: VPSManagerTests
+    dependencies:
+      - target: VPSManager
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.feerichnii.VPSManagerTests
+        GENERATE_INFOPLIST_FILE: YES
+        TEST_HOST: "$(BUILT_PRODUCTS_DIR)/VPSManager.app/Contents/MacOS/VPSManager"
+        BUNDLE_LOADER: "$(TEST_HOST)"
+
+schemes:
+  VPSManager:
+    build:
+      targets:
+        VPSManager: all
+    run:
+      config: Debug
+    test:
+      config: Debug
+      targets:
+        - VPSManagerTests
