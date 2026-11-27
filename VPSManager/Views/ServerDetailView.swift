@@ -29,7 +29,7 @@ struct ServerDetailView: View {
                 case .commands:
                     CommandsView(lockedServer: server)
                 case .docker:
-                    PlaceholderTab(title: "Docker и systemd", systemImage: "shippingbox")
+                    DockerView(server: server)
                 case .logs:
                     LogsView(server: server)
                 case .settings:

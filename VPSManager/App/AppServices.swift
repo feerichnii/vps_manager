@@ -13,6 +13,7 @@ final class AppServices {
     let keyManager: KeyManager
     let logStore: LogStore
     let monitoring: MonitoringService
+    let serviceControl: ServiceControl
 
     @ObservationIgnored private var workspaces: [UUID: TerminalWorkspace] = [:]
 
@@ -42,6 +43,7 @@ final class AppServices {
         self.keyManager = KeyManager(context: context, keychain: keychain, pool: pool)
         self.logStore = .shared
         self.monitoring = MonitoringService(pool: pool)
+        self.serviceControl = ServiceControl(pool: pool)
 
         SnippetSeeder.seedIfNeeded(context: context)
     }

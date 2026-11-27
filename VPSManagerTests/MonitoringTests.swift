@@ -214,3 +214,60 @@ final class MonitoringServiceTests: XCTestCase {
         await pool.disconnectAll()
     }
 }
+
+final class ServiceCommandsTests: XCTestCase {
+    func testRejectsShellInjectionInNames() {
+        XCTAssertThrowsError(try ServiceCommands.dockerAction(.stop, container: "web; rm -rf /"))
+        XCTAssertThrowsError(try ServiceCommands.dockerLogs(container: "$(id)"))
+        XCTAssertThrowsError(try ServiceCommands.unitAction(.restart, unit: "a b.service"))
+        XCTAssertThrowsError(try ServiceCommands.unitLogs(unit: "x`id`"))
+        XCTAssertThrowsError(try ServiceCommands.dockerAction(.start, container: ""))
+    }
+
+    func testBuildsExpectedCommands() throws {
+        XCTAssertEqual(try ServiceCommands.dockerAction(.restart, container: "abc123"), "docker restart 'abc123' 2>&1")
+        XCTAssertTrue(try ServiceCommands.dockerLogs(container: "web-1", tail: 50).contains("--tail 50"))
+        let unit = try ServiceCommands.unitAction(.restart, unit: "nginx.service")
+        XCTAssertTrue(unit.contains("sudo -n systemctl restart 'nginx.service'"))
+        XCTAssertTrue(unit.contains("id -u"))
+        XCTAssertTrue(try ServiceCommands.unitLogs(unit: "ssh@host.service").contains("journalctl -u 'ssh@host.service'"))
+    }
+}
+
+@MainActor
+final class ServiceControlTests: XCTestCase {
+    func testRunsStubDockerAndReportsFailure() async throws {
+        let sshd = try LocalSSHD(authorizedKeys: [TestKeys.ed25519Line])
+        defer { sshd.stop() }
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("vpsm-stub-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let stub = dir.appendingPathComponent("docker")
+        try "#!/bin/sh\necho \"stub: $@\"\n[ \"$1\" = \"stop\" ] && { echo 'boom' >&2; exit 3; }\nexit 0\n"
+            .write(to: stub, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: stub.path)
+
+        let pool = SSHConnectionPool(keyProvider: { _ in KeyMaterial(pem: TestKeys.ed25519PEM) })
+        let control = ServiceControl(pool: pool)
+        let server = ServerConfig(
+            id: UUID(), name: "Local", host: "127.0.0.1", port: sshd.port, username: NSUserName(),
+            keyID: UUID(), hostKey: try sshd.hostKeyLine, monitoringEnabled: false, monitoringInterval: 10
+        )
+
+        let logs = try await control.perform(
+            ServiceCommands.dockerLogs(container: "abc", tail: 5, docker: shellQuote(stub.path)), on: server
+        )
+        XCTAssertTrue(logs.contains("stub: logs --tail 5 --timestamps abc"), logs)
+
+        do {
+            _ = try await control.perform(
+                ServiceCommands.dockerAction(.stop, container: "abc", docker: shellQuote(stub.path)), on: server
+            )
+            XCTFail("expected failure")
+        } catch let error as ServiceControlError {
+            guard case .failed(let message) = error else { return XCTFail("wrong error \(error)") }
+            XCTAssertTrue(message.contains("boom"), message)
+        }
+        await pool.disconnectAll()
+    }
+}
