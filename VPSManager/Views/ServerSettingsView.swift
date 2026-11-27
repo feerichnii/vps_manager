@@ -1,0 +1,131 @@
+import SwiftData
+import SwiftUI
+
+struct ServerSettingsView: View {
+    @Environment(AppServices.self) private var services
+    @Environment(\.modelContext) private var context
+    @Query(sort: \SSHKeyRecord.name) private var keys: [SSHKeyRecord]
+
+    @Bindable var server: Server
+
+    @State private var confirmDelete = false
+    @State private var confirmResetHostKey = false
+    @State private var confirmHardening = false
+    @State private var hardeningMessage: String?
+    @State private var hardeningRunning = false
+    @State private var errorMessage: String?
+
+    private var key: SSHKeyRecord? { keys.first { $0.id == server.keyID } }
+
+    private let intervals = [5, 10, 15, 30, 60, 120, 300]
+
+    var body: some View {
+        Form {
+            Section("Сервер") {
+                TextField("Название", text: $server.name)
+                LabeledContent("Адрес", value: server.config.address)
+                LabeledContent("Добавлен", value: server.createdAt.formatted(date: .abbreviated, time: .shortened))
+            }
+
+            Section("Мониторинг") {
+                Toggle("Опрашивать, пока приложение запущено", isOn: $server.monitoringEnabled)
+                Picker("Интервал опроса", selection: $server.monitoringInterval) {
+                    ForEach(intervals, id: \.self) { seconds in
+                        Text(seconds < 60 ? "\(seconds) с" : "\(seconds / 60) мин").tag(seconds)
+                    }
+                }
+                .disabled(!server.monitoringEnabled)
+            }
+
+            Section("Безопасность") {
+                LabeledContent("SSH-ключ", value: key.map { "\($0.name) · \($0.typeLabel)" } ?? "не найден")
+                if let key {
+                    LabeledContent("Отпечаток ключа") {
+                        Text(key.fingerprint).font(.caption.monospaced()).textSelection(.enabled)
+                    }
+                }
+                LabeledContent("Host key сервера") {
+                    if let line = server.hostKey, let info = try? OpenSSHPublicInfo(authorizedKeysLine: line) {
+                        Text(info.fingerprint).font(.caption.monospaced()).textSelection(.enabled)
+                    } else {
+                        Text("не сохранён").foregroundStyle(.secondary)
+                    }
+                }
+                Button("Сбросить host key…") { confirmResetHostKey = true }
+                    .disabled(server.hostKey == nil)
+                Text("Сбрасывайте только если сервер переустановили: при следующем подключении отпечаток нужно будет подтвердить заново.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+
+                HStack {
+                    Button("Отключить вход по паролю…") { confirmHardening = true }
+                        .disabled(hardeningRunning)
+                    if hardeningRunning { ProgressView().controlSize(.small) }
+                }
+                if let hardeningMessage {
+                    Text(hardeningMessage).font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
+                }
+            }
+
+            Section {
+                Button("Удалить сервер…", role: .destructive) { confirmDelete = true }
+                Text("Сервер удаляется только из приложения. Ключ на самом сервере остаётся (его можно отозвать в разделе «SSH-ключи»). Логи на диске сохраняются.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .formStyle(.grouped)
+        .onChange(of: server.name) { _, _ in try? context.save() }
+        .onChange(of: server.monitoringEnabled) { _, _ in try? context.save() }
+        .onChange(of: server.monitoringInterval) { _, _ in try? context.save() }
+        .confirmationDialog("Сбросить host key?", isPresented: $confirmResetHostKey, titleVisibility: .visible) {
+            Button("Сбросить", role: .destructive) {
+                server.hostKey = nil
+                try? context.save()
+                let id = server.id
+                Task { await services.pool.forget(id) }
+            }
+        } message: {
+            Text("Соединения будут закрыты. При следующем подключении потребуется подтвердить отпечаток.")
+        }
+        .confirmationDialog(
+            "Отключить вход по паролю на «\(server.name)»?",
+            isPresented: $confirmHardening,
+            titleVisibility: .visible
+        ) {
+            Button("Отключить", role: .destructive, action: disablePassword)
+        } message: {
+            Text("Будет изменён sshd_config (с резервной копией и проверкой sshd -t). Нужен root или sudo без пароля.")
+        }
+        .confirmationDialog("Удалить сервер «\(server.name)»?", isPresented: $confirmDelete, titleVisibility: .visible) {
+            Button("Удалить", role: .destructive, action: delete)
+        }
+        .errorAlert(message: $errorMessage)
+    }
+
+    private func disablePassword() {
+        hardeningRunning = true
+        hardeningMessage = nil
+        let config = server.config
+        Task {
+            defer { hardeningRunning = false }
+            do {
+                hardeningMessage = try await PasswordAuthHardening.disable(on: config, using: services.pool)
+            } catch {
+                errorMessage = describe(error)
+            }
+        }
+    }
+
+    private func delete() {
+        let id = server.id
+        Task {
+            await services.detach(serverID: id)
+            for key in keys where key.installedOn.contains(id) {
+                key.installedOn.removeAll { $0 == id }
+            }
+            context.delete(server)
+            do { try context.save() } catch { errorMessage = describe(error) }
+        }
+    }
+}

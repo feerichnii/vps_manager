@@ -11,6 +11,9 @@ final class AppServices {
     let hostKeyPrompts: HostKeyPromptCenter
     let pool: SSHConnectionPool
     let keyManager: KeyManager
+    let logStore: LogStore
+
+    @ObservationIgnored private var workspaces: [UUID: TerminalWorkspace] = [:]
 
     init(container: ModelContainer) {
         let keychain = KeychainStore.shared
@@ -36,5 +39,27 @@ final class AppServices {
         self.hostKeyPrompts = prompts
         self.pool = pool
         self.keyManager = KeyManager(context: context, keychain: keychain, pool: pool)
+        self.logStore = .shared
+    }
+
+    // MARK: Terminals
+
+    func terminalWorkspace(for server: Server) -> TerminalWorkspace {
+        if let existing = workspaces[server.id] { return existing }
+        let workspace = TerminalWorkspace(
+            serverProvider: { [server] in server.config },
+            pool: pool,
+            logStore: logStore
+        )
+        workspaces[server.id] = workspace
+        return workspace
+    }
+
+    // MARK: Server lifecycle
+
+    /// Tears down everything attached to a server (terminals, connection) before it is deleted.
+    func detach(serverID: UUID) async {
+        workspaces.removeValue(forKey: serverID)?.closeAll()
+        await pool.forget(serverID)
     }
 }
