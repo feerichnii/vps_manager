@@ -14,6 +14,7 @@ final class AppServices {
     let logStore: LogStore
     let monitoring: MonitoringService
     let serviceControl: ServiceControl
+    let alerts: AlertCenter
 
     @ObservationIgnored private var workspaces: [UUID: TerminalWorkspace] = [:]
 
@@ -44,6 +45,10 @@ final class AppServices {
         self.logStore = .shared
         self.monitoring = MonitoringService(pool: pool)
         self.serviceControl = ServiceControl(pool: pool)
+        let systemNotifier = SystemNotifier()
+        let alerts = AlertCenter(context: context, notifier: systemNotifier, systemNotifier: systemNotifier)
+        self.alerts = alerts
+        monitoring.onTick = { config, state in alerts.handle(config: config, state: state) }
 
         SnippetSeeder.seedIfNeeded(context: context)
     }

@@ -18,11 +18,21 @@ struct VPSManagerApp: App {
     }
 
     var body: some Scene {
-        WindowGroup("VPS Manager") {
+        WindowGroup("VPS Manager", id: "main") {
             ContentView()
                 .environment(services)
         }
         .modelContainer(container)
         .defaultSize(width: 1200, height: 780)
+
+        MenuBarExtra {
+            MenuBarContent()
+                .environment(services)
+                .modelContainer(container)
+        } label: {
+            MenuBarLabel()
+                .environment(services)
+                .modelContainer(container)
+        }
     }
 }

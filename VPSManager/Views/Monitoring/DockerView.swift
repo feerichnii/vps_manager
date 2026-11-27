@@ -158,6 +158,10 @@ struct DockerView: View {
     // MARK: Actions
 
     private func runContainer(_ action: ServiceAction, id: String) {
+        if action != .start, let name = services.monitoring.state(for: server.id).containers.first(where: { $0.id == id })?.name {
+            // A deliberate stop/restart must not trigger a "container went down" alert.
+            services.alerts.acknowledgeContainerStop(serverID: server.id, name: name)
+        }
         perform(id) { control, config in try await control.containerAction(action, id: id, on: config) }
     }
 

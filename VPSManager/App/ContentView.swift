@@ -5,6 +5,7 @@ enum SidebarItem: Hashable {
     case server(UUID)
     case keys
     case commands
+    case alerts
 }
 
 struct ContentView: View {
@@ -27,6 +28,8 @@ struct ContentView: View {
                         .tag(SidebarItem.keys)
                     Label("Команды", systemImage: "terminal")
                         .tag(SidebarItem.commands)
+                    Label("Оповещения", systemImage: "bell.badge")
+                        .tag(SidebarItem.alerts)
                 }
             }
             .navigationSplitViewColumnWidth(min: 200, ideal: 240)
@@ -44,6 +47,7 @@ struct ContentView: View {
         }
         .onChange(of: servers.map(\.config), initial: true) { _, configs in
             services.monitoring.sync(with: configs)
+            services.alerts.sync(with: configs)
         }
         .sheet(isPresented: $showAddServer) {
             AddServerWizard { selection = .server($0.id) }
@@ -71,6 +75,8 @@ struct ContentView: View {
             KeysView()
         case .commands:
             CommandsView()
+        case .alerts:
+            AlertsView()
         case nil:
             ContentUnavailableView(
                 "Выберите сервер",
