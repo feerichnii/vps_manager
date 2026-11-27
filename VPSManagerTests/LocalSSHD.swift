@@ -14,7 +14,7 @@ final class LocalSSHD {
         }
     }
 
-    init(authorizedKeys: [String]) throws {
+    init(authorizedKeys: [String], authorizedKeysFile: URL? = nil) throws {
         guard FileManager.default.isExecutableFile(atPath: "/usr/sbin/sshd") else {
             throw XCTSkip("sshd недоступен")
         }
@@ -29,15 +29,19 @@ final class LocalSSHD {
         keygen.waitUntilExit()
         guard keygen.terminationStatus == 0 else { throw XCTSkip("ssh-keygen не сработал") }
 
+        let keysFile = authorizedKeysFile ?? directory.appendingPathComponent("authorized_keys")
+        try FileManager.default.createDirectory(
+            at: keysFile.deletingLastPathComponent(), withIntermediateDirectories: true
+        )
         try authorizedKeys.joined(separator: "\n").appending("\n")
-            .write(to: directory.appendingPathComponent("authorized_keys"), atomically: true, encoding: .utf8)
+            .write(to: keysFile, atomically: true, encoding: .utf8)
 
         let config = """
         Port \(port)
         ListenAddress 127.0.0.1
         HostKey \(directory.path)/hostkey
         PidFile \(directory.path)/sshd.pid
-        AuthorizedKeysFile \(directory.path)/authorized_keys
+        AuthorizedKeysFile \(keysFile.path)
         PasswordAuthentication no
         PubkeyAuthentication yes
         UsePAM no

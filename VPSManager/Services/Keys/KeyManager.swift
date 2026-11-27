@@ -55,6 +55,11 @@ final class KeyManager {
         return try store(material, name: name)
     }
 
+    /// The `authorized_keys` line that will be stored for (and installed with) a key of this name.
+    func publicKeyLine(for material: KeyMaterial, name: String) throws -> String {
+        try material.publicInfo.authorizedKeysLine(comment: sanitized(name))
+    }
+
     /// Persists a key (Keychain + SwiftData). Throws on duplicates.
     @discardableResult
     func store(_ material: KeyMaterial, name: String) throws -> SSHKeyRecord {

@@ -43,8 +43,7 @@ struct ContentView: View {
             detail
         }
         .sheet(isPresented: $showAddServer) {
-            Text("Мастер добавления сервера")
-                .padding(40)
+            AddServerWizard { selection = .server($0.id) }
         }
         .sheet(
             item: Binding(
