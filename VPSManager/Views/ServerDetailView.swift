@@ -23,7 +23,7 @@ struct ServerDetailView: View {
             Group {
                 switch tab {
                 case .overview:
-                    PlaceholderTab(title: "Мониторинг", systemImage: "chart.xyaxis.line")
+                    OverviewView(server: server)
                 case .terminal:
                     TerminalTabsView(server: server)
                 case .commands:

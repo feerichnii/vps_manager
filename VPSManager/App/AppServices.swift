@@ -12,6 +12,7 @@ final class AppServices {
     let pool: SSHConnectionPool
     let keyManager: KeyManager
     let logStore: LogStore
+    let monitoring: MonitoringService
 
     @ObservationIgnored private var workspaces: [UUID: TerminalWorkspace] = [:]
 
@@ -40,6 +41,7 @@ final class AppServices {
         self.pool = pool
         self.keyManager = KeyManager(context: context, keychain: keychain, pool: pool)
         self.logStore = .shared
+        self.monitoring = MonitoringService(pool: pool)
 
         SnippetSeeder.seedIfNeeded(context: context)
     }
@@ -62,6 +64,7 @@ final class AppServices {
     /// Tears down everything attached to a server (terminals, connection) before it is deleted.
     func detach(serverID: UUID) async {
         workspaces.removeValue(forKey: serverID)?.closeAll()
+        monitoring.stop(serverID)
         await pool.forget(serverID)
     }
 }

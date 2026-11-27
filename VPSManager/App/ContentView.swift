@@ -42,6 +42,9 @@ struct ContentView: View {
         } detail: {
             detail
         }
+        .onChange(of: servers.map(\.config), initial: true) { _, configs in
+            services.monitoring.sync(with: configs)
+        }
         .sheet(isPresented: $showAddServer) {
             AddServerWizard { selection = .server($0.id) }
         }
@@ -79,11 +82,13 @@ struct ContentView: View {
 }
 
 struct ServerRow: View {
+    @Environment(AppServices.self) private var services
     let server: Server
 
     var body: some View {
+        let state = services.monitoring.state(for: server.id)
         HStack {
-            Image(systemName: "server.rack")
+            StatusDot(status: state.status, monitored: server.monitoringEnabled)
             VStack(alignment: .leading, spacing: 2) {
                 Text(server.name)
                 Text(server.config.address)
