@@ -7,6 +7,8 @@ struct SettingsView: View {
         TabView {
             LogSettingsView()
                 .tabItem { Label("Логи", systemImage: "doc.text") }
+            SecuritySettingsView()
+                .tabItem { Label("Безопасность", systemImage: "lock.shield") }
             AboutSettingsView()
                 .tabItem { Label("О программе", systemImage: "info.circle") }
             LicensesView()
@@ -72,5 +74,45 @@ struct LogSettingsView: View {
         }
         .formStyle(.grouped)
         .onChange(of: excludeFromBackup) { LogStore.shared.prepareRoot() }
+    }
+}
+
+struct SecuritySettingsView: View {
+    @AppStorage(KeychainSettings.requireUserPresenceKey) private var requireUserPresence = false
+    @State private var message: String?
+
+    private var protectedKeychain: Bool { KeychainStore.currentBacking == .dataProtection }
+
+    var body: some View {
+        Form {
+            Section("Хранилище ключей") {
+                LabeledContent("Режим") {
+                    Text(protectedKeychain ? "Data protection keychain" : "Связка ключей входа (login)")
+                }
+                Text(protectedKeychain
+                    ? "Приватные ключи привязаны к подписи приложения и доступны только на этом Mac при разблокированном экране."
+                    : "Сборка подписана без Team ID (ad-hoc), поэтому используется связка ключей входа: другие программы могут получить доступ к ключам после подтверждения. Data protection keychain включается автоматически для сборки, подписанной вашим Team ID (см. Config/Local.xcconfig.example), существующие ключи при этом переносятся сами.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+
+            Section("Подтверждение доступа") {
+                Toggle("Требовать Touch ID или пароль для чтения ключей", isOn: $requireUserPresence)
+                    .disabled(!protectedKeychain)
+                Text("Выключено по умолчанию: приложение читает ключ при каждом SSH-подключении, поэтому запросы будут частыми. Работает только с data protection keychain.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                if protectedKeychain {
+                    HStack {
+                        Button("Применить к сохранённым ключам") {
+                            let count = KeychainStore.shared.reprotectAll()
+                            message = "Обновлено ключей: \(count)."
+                        }
+                        if let message { Text(message).font(.caption).foregroundStyle(.secondary) }
+                    }
+                }
+            }
+        }
+        .formStyle(.grouped)
     }
 }

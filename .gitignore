@@ -21,3 +21,6 @@ build/
 package-lock.json
 node_modules/
 Local.xcconfig
+
+# Personal signing overrides (see Config/Local.xcconfig.example)
+Local.xcconfig

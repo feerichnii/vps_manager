@@ -59,6 +59,11 @@ final class AppServices {
         let alerts = AlertCenter(context: context, notifier: systemNotifier, systemNotifier: systemNotifier)
         self.alerts = alerts
 
+        if !demo, KeychainStore.currentBacking == .dataProtection {
+            // One-time move of keys from the login keychain; items that fail to copy stay where they are.
+            Task.detached(priority: .utility) { KeychainStore.shared.migrateLegacyItems() }
+        }
+
         if !demo {
             // Retention and size limits: once at launch and then daily.
             let store = LogStore.shared

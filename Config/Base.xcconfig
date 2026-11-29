@@ -1,0 +1,7 @@
+// Defaults for every build: ad-hoc signature, no Apple Developer account needed.
+CODE_SIGN_STYLE = Manual
+CODE_SIGN_IDENTITY = -
+
+// Optional personal overrides (git-ignored): copy Config/Local.xcconfig.example to Local.xcconfig in the
+// repository root and put your own signing identity and Team ID there.
+#include? "../Local.xcconfig"
