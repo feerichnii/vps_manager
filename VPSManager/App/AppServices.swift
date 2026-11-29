@@ -51,6 +51,17 @@ final class AppServices {
         self.alerts = alerts
 
         if !demo {
+            // Retention and size limits: once at launch and then daily.
+            let store = LogStore.shared
+            Task.detached(priority: .utility) {
+                while !Task.isCancelled {
+                    store.prune()
+                    try? await Task.sleep(for: .seconds(86_400))
+                }
+            }
+        }
+
+        if !demo {
             // Nobody may be looking at the window (menu bar only): tell the user a key waits for confirmation.
             prompts.onNeedsAttention = { challenge in
                 let visible = NSApp.windows.contains { $0.isVisible && $0.canBecomeMain && !$0.isMiniaturized }

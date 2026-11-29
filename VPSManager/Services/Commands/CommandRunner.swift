@@ -23,6 +23,13 @@ enum CommandLogWriter {
         outcome: Result<ExecResult, Error>,
         store: LogStore
     ) -> URL? {
+        guard store.isLogging(for: server) else { return nil }
+        let settings = store.settings()
+        var masker: SecretMasker? = settings.maskSecrets ? SecretMasker() : nil
+        func protect(_ line: String) -> String {
+            guard masker != nil else { return line }
+            return masker!.mask(line)
+        }
         let url = store.newLogURL(for: server, kind: .command, date: startedAt)
         let stampFormatter = DateFormatter()
         stampFormatter.locale = Locale(identifier: "en_US_POSIX")
@@ -32,24 +39,34 @@ enum CommandLogWriter {
         var text = "# Сервер: \(server.name) (\(server.address))\n"
         text += "# Начало: \(stampFormatter.string(from: startedAt))\n"
         text += "# Команда:\n"
-        text += command.split(separator: "\n", omittingEmptySubsequences: false).map { "#   \($0)\n" }.joined()
+        text += command.split(separator: "\n", omittingEmptySubsequences: false)
+            .map { "#   \(protect(String($0)))\n" }.joined()
+        if settings.maskSecrets { masker = SecretMasker() }
 
         switch outcome {
         case .success(let result):
             var out = TerminalLogFormatter()
             var lines = out.feed(Data(result.stdout.utf8))
             if let rest = out.flush() { lines.append(rest) }
-            text += lines.map { "[\(finished)] \($0)\n" }.joined()
+            text += lines.map { "[\(finished)] \(protect($0))\n" }.joined()
 
             var err = TerminalLogFormatter()
             var errLines = err.feed(Data(result.stderr.utf8))
             if let rest = err.flush() { errLines.append(rest) }
-            text += errLines.map { "[\(finished)] [stderr] \($0)\n" }.joined()
+            masker = settings.maskSecrets ? SecretMasker() : nil
+            text += errLines.map { "[\(finished)] [stderr] \(protect($0))\n" }.joined()
 
             if result.truncated { text += "# Вывод обрезан (слишком большой)\n" }
             text += "# Код возврата: \(result.exitCode), длительность: \(String(format: "%.1f", result.duration)) с\n"
         case .failure(let error):
             text += "# Ошибка: \(describe(error))\n"
+        }
+        if settings.maskSecrets { text += "# Маскирование секретов включено; это не гарантия.\n" }
+
+        // Honor the per-server size cap for a single command log too.
+        if settings.maxBytesPerServer > 0, text.utf8.count > settings.maxBytesPerServer {
+            text = String(decoding: text.utf8.prefix(settings.maxBytesPerServer), as: UTF8.self)
+                + "\n# Лог обрезан по лимиту размера\n"
         }
 
         do {

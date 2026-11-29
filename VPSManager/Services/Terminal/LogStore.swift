@@ -30,12 +30,38 @@ struct LogMatch: Identifiable, Hashable, Sendable {
 /// Log files on disk: `<root>/<server-name>-<id8>/<yyyyMMdd-HHmmss>-<kind>.log`.
 struct LogStore: Sendable {
     let root: URL
+    /// Read on every decision so changes in the settings screen apply immediately.
+    let settings: @Sendable () -> LogSettings
+
+    init(root: URL, settings: @escaping @Sendable () -> LogSettings = { LogSettings.load() }) {
+        self.root = root
+        self.settings = settings
+    }
 
     static let shared = LogStore(
         root: FileManager.default
             .urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("VPSManager/logs", isDirectory: true)
     )
+
+    // MARK: Policy
+
+    func isLogging(for server: ServerConfig) -> Bool { settings().isLogging(for: server.id) }
+
+    // MARK: Permissions
+
+    private static let privateDirectory: [FileAttributeKey: Any] = [.posixPermissions: 0o700]
+
+    /// Creates the log root (owner-only) and applies the backup-exclusion setting.
+    func prepareRoot() {
+        let fm = FileManager.default
+        try? fm.createDirectory(at: root, withIntermediateDirectories: true, attributes: Self.privateDirectory)
+        try? fm.setAttributes(Self.privateDirectory, ofItemAtPath: root.path)
+        var url = root
+        var values = URLResourceValues()
+        values.isExcludedFromBackup = settings().excludeFromBackup
+        try? url.setResourceValues(values)
+    }
 
     // MARK: Paths
 
@@ -48,7 +74,10 @@ struct LogStore: Sendable {
             return existing
         }
         let url = root.appendingPathComponent(Self.sanitize(server.name) + suffix, isDirectory: true)
-        if create { try? fm.createDirectory(at: url, withIntermediateDirectories: true) }
+        if create {
+            prepareRoot()
+            try? fm.createDirectory(at: url, withIntermediateDirectories: true, attributes: Self.privateDirectory)
+        }
         return url
     }
 
@@ -122,6 +151,60 @@ struct LogStore: Sendable {
             if matches.count >= limit { break }
         }
         return matches
+    }
+
+    // MARK: Retention
+
+    struct PruneResult: Equatable, Sendable {
+        var removedByAge = 0
+        var removedBySize = 0
+        var removedTotal: Int { removedByAge + removedBySize }
+    }
+
+    /// Deletes logs older than the retention period, then the oldest ones above the per-server size cap.
+    /// Also tightens permissions of everything already on disk (older versions created 0755 directories).
+    @discardableResult
+    func prune(now: Date = .now) -> PruneResult {
+        let fm = FileManager.default
+        var result = PruneResult()
+        guard fm.fileExists(atPath: root.path) else { return result }
+        prepareRoot()
+        let config = settings()
+        let keys: [URLResourceKey] = [.contentModificationDateKey, .fileSizeKey, .isDirectoryKey]
+        let serverDirs = ((try? fm.contentsOfDirectory(at: root, includingPropertiesForKeys: keys)) ?? [])
+            .filter { (try? $0.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true }
+
+        for dir in serverDirs {
+            try? fm.setAttributes(Self.privateDirectory, ofItemAtPath: dir.path)
+            var files = ((try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: keys)) ?? [])
+                .filter { $0.pathExtension == "log" }
+                .map { url -> (url: URL, date: Date, size: Int) in
+                    try? fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+                    let values = try? url.resourceValues(forKeys: Set(keys))
+                    return (url, values?.contentModificationDate ?? now, values?.fileSize ?? 0)
+                }
+
+            if config.retentionDays > 0 {
+                let cutoff = now.addingTimeInterval(-Double(config.retentionDays) * 86_400)
+                for file in files where file.date < cutoff {
+                    if (try? fm.removeItem(at: file.url)) != nil { result.removedByAge += 1 }
+                }
+                files.removeAll { $0.date < cutoff }
+            }
+
+            if config.maxMegabytesPerServer > 0 {
+                var total = files.reduce(0) { $0 + $1.size }
+                // A file written to in the last minute belongs to a live session; never delete it from under it.
+                for file in files.sorted(by: { $0.date < $1.date }) where total > config.maxBytesPerServer {
+                    if now.timeIntervalSince(file.date) < 60 { continue }
+                    if (try? fm.removeItem(at: file.url)) != nil {
+                        total -= file.size
+                        result.removedBySize += 1
+                    }
+                }
+            }
+        }
+        return result
     }
 
     // MARK: Helpers

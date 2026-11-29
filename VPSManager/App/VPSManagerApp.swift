@@ -35,6 +35,10 @@ struct VPSManagerApp: App {
         .modelContainer(container)
         .defaultSize(width: 1200, height: 780)
 
+        Settings {
+            SettingsView()
+        }
+
         MenuBarExtra {
             MenuBarContent()
                 .environment(services)

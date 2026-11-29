@@ -18,6 +18,7 @@ struct ServerSettingsView: View {
     private var key: SSHKeyRecord? { keys.first { $0.id == server.keyID } }
 
     private let intervals = [5, 10, 15, 30, 60, 120, 300]
+    @State private var logRefresh = 0
 
     var body: some View {
         Form {
@@ -35,6 +36,17 @@ struct ServerSettingsView: View {
                     }
                 }
                 .disabled(!server.monitoringEnabled)
+            }
+
+            Section("Логи") {
+                Toggle("Записывать логи этого сервера", isOn: Binding(
+                    get: { !LogSettings.load().disabledServers.contains(server.id) },
+                    set: { LogSettings.setLogging($0, for: server.id); logRefresh += 1 }
+                ))
+                .id(logRefresh)
+                Text("Логи содержат вывод терминала и команд и лежат на диске в открытом виде (права только для вас). Общие настройки хранения и маскирования секретов: «VPS Manager → Настройки».")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
             }
 
             Section("Безопасность") {

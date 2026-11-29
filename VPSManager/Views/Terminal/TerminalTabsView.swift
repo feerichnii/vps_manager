@@ -83,6 +83,19 @@ struct TerminalTabsView: View {
                 .buttonStyle(.borderless)
                 .help("Новый терминал")
             Spacer()
+            if let session = workspace.selected, session.logURL != nil {
+                Button {
+                    session.setLoggingPaused(!session.isLoggingPaused)
+                } label: {
+                    Label(
+                        session.isLoggingPaused ? "Возобновить лог" : "Пауза лога",
+                        systemImage: session.isLoggingPaused ? "record.circle" : "pause.circle"
+                    )
+                }
+                .buttonStyle(.borderless)
+                .foregroundStyle(session.isLoggingPaused ? Health.warning.color : SwiftUI.Color.secondary)
+                .help("Не записывать вывод терминала в лог, например при вводе пароля в программе")
+            }
             if let url = workspace.selected?.logURL {
                 Button {
                     NSWorkspace.shared.activateFileViewerSelecting([url])

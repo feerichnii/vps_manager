@@ -60,6 +60,7 @@ final class TerminalSession: Identifiable {
     private(set) var state: State = .connecting
     private(set) var title: String
     private(set) var logURL: URL?
+    private(set) var isLoggingPaused = false
 
     @ObservationIgnored let terminalView: TerminalView
     @ObservationIgnored private let adapter = TerminalDelegateAdapter()
@@ -128,6 +129,12 @@ final class TerminalSession: Identifiable {
         }
     }
 
+    /// Pauses or resumes writing this session's log (the terminal itself is unaffected).
+    func setLoggingPaused(_ paused: Bool) {
+        isLoggingPaused = paused
+        logger?.setPaused(paused)
+    }
+
     // MARK: Session
 
     private func run(input: AsyncStream<Data>) async {
@@ -136,16 +143,24 @@ final class TerminalSession: Identifiable {
         do {
             let connection = try await pool.connection(for: server)
 
-            let url = logStore.newLogURL(for: server, kind: .session)
-            let logger = SessionLogger(
-                url: url,
-                header: [
-                    "Сервер: \(server.name) (\(server.address))",
-                    "Сессия начата: \(Date().formatted(date: .complete, time: .standard))",
-                ]
-            )
+            // Logging may be switched off globally or for this server: then no file is created at all.
+            var logger: SessionLogger?
+            if logStore.isLogging(for: server) {
+                let settings = logStore.settings()
+                let url = logStore.newLogURL(for: server, kind: .session)
+                logger = SessionLogger(
+                    url: url,
+                    header: [
+                        "Сервер: \(server.name) (\(server.address))",
+                        "Сессия начата: \(Date().formatted(date: .complete, time: .standard))",
+                    ],
+                    maskSecrets: settings.maskSecrets,
+                    maxBytes: settings.maxBytesPerServer
+                )
+                logger?.setPaused(isLoggingPaused)
+                self.logURL = url
+            }
             self.logger = logger
-            self.logURL = url
 
             let request = SSHChannelRequestEvent.PseudoTerminalRequest(
                 wantReply: true,
@@ -172,7 +187,7 @@ final class TerminalSession: Identifiable {
                             switch chunk {
                             case .stdout(let buffer), .stderr(let buffer):
                                 let data = Data(buffer.readableBytesView)
-                                logger.write(output: data)
+                                logger?.write(output: data)
                                 await MainActor.run { self.terminalView.feed(byteArray: ArraySlice(data)) }
                             }
                         }
