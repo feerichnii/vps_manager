@@ -23,6 +23,7 @@ actor SSHConnectionPool {
     private var pending: [UUID: Pending] = [:]
     /// Bumped by `forget`: results of attempts started before it (old key, old host key) are discarded.
     private var generation: [UUID: Int] = [:]
+    private let agentSocket: @Sendable () -> String?
     /// Host keys accepted at runtime that may not yet be reflected in the (stale) `ServerConfig` snapshots.
     private var learnedHostKeys: [UUID: String] = [:]
     /// Fingerprints the user refused (or ignored). No reconnect attempts until `clearHostKeyRejection`.
@@ -32,8 +33,10 @@ actor SSHConnectionPool {
         keyProvider: @escaping KeyProvider,
         prompter: HostKeyPrompter? = nil,
         onHostKeyLearned: HostKeyLearned? = nil,
-        knownHosts: KnownHostsLookup? = nil
+        knownHosts: KnownHostsLookup? = nil,
+        agentSocket: @escaping @Sendable () -> String? = { SSHAgentClient.defaultSocketPath() }
     ) {
+        self.agentSocket = agentSocket
         self.knownHosts = knownHosts
         self.keyProvider = keyProvider
         self.prompter = prompter
@@ -113,18 +116,12 @@ actor SSHConnectionPool {
     /// Opens a separate, throw-away connection (never cached, never asks the user) and runs a trivial command.
     /// Used to prove that key login works after a risky change while the regular connection is still open.
     func probe(_ server: ServerConfig, timeout: TimeInterval = 20) async throws -> Bool {
-        guard let keyID = server.keyID else { throw SSHError.noKeyConfigured }
-        let material: KeyMaterial
-        do {
-            material = try keyProvider(keyID)
-        } catch {
-            throw SSHError.keyUnavailable(describe(error))
-        }
+        let auth = try await authentication(for: server)
         let connection = try await SSHConnection.connect(
             host: server.host,
             port: server.port,
             username: server.username,
-            auth: .key(material),
+            auth: auth,
             pinnedHostKey: learnedHostKeys[server.id] ?? server.hostKey,
             prompter: nil,
             compatibilityMode: server.compatibilityMode,
@@ -174,13 +171,7 @@ actor SSHConnectionPool {
     // MARK: - Private
 
     private func establish(_ server: ServerConfig, interactive: Bool, generation gen: Int) async throws -> SSHConnection {
-        guard let keyID = server.keyID else { throw SSHError.noKeyConfigured }
-        let material: KeyMaterial
-        do {
-            material = try keyProvider(keyID)
-        } catch {
-            throw SSHError.keyUnavailable(describe(error))
-        }
+        let auth = try await authentication(for: server)
 
         let pinned = learnedHostKeys[server.id] ?? server.hostKey
         let serverID = server.id
@@ -196,7 +187,7 @@ actor SSHConnectionPool {
             host: server.host,
             port: server.port,
             username: server.username,
-            auth: .key(material),
+            auth: auth,
             pinnedHostKey: pinned,
             prompter: askUser,
             compatibilityMode: server.compatibilityMode,
@@ -207,6 +198,33 @@ actor SSHConnectionPool {
             await onHostKeyLearned?(server.id, accepted)
         }
         return connection
+    }
+
+    /// Chooses how to log in: through ssh-agent when the server is switched to it, otherwise with the app's own key.
+    private func authentication(for server: ServerConfig) async throws -> SSHAuth {
+        if let fingerprint = server.agentKeyFingerprint {
+            let provider = agentSocket
+            let identities: [AgentIdentity]
+            let socket: String
+            do {
+                (socket, identities) = try await Task.detached {
+                    guard let socket = provider() else { throw SSHAgentError.noSocket }
+                    return (socket, try SSHAgentClient.listIdentities(socketPath: socket))
+                }.value
+            } catch {
+                throw SSHError.agentUnavailable(describe(error))
+            }
+            guard let identity = identities.first(where: { $0.fingerprint == fingerprint }) else {
+                throw SSHError.agentKeyMissing
+            }
+            return .agent(identity.info, socketPath: socket)
+        }
+        guard let keyID = server.keyID else { throw SSHError.noKeyConfigured }
+        do {
+            return .key(try keyProvider(keyID))
+        } catch {
+            throw SSHError.keyUnavailable(describe(error))
+        }
     }
 
     private func rememberRejection(_ id: UUID, fingerprint: String, generation gen: Int) {

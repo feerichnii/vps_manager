@@ -27,7 +27,7 @@ enum SystemSSH {
 
     /// Types the app can use for login (see `KeyMaterial`).
     static func isSupportedKeyType(_ type: String) -> Bool {
-        type == "ssh-ed25519" || type == "ssh-rsa"
+        ["ssh-ed25519", "ssh-rsa", "ecdsa-sha2-nistp256", "ecdsa-sha2-nistp384", "ecdsa-sha2-nistp521"].contains(type)
     }
 }
 
@@ -93,9 +93,11 @@ enum SystemKeyScanner {
                 fingerprint: parsed.publicInfo.fingerprint,
                 comment: publicComment,
                 isEncrypted: parsed.isEncrypted,
-                unsupportedReason: SystemSSH.isSupportedKeyType(type)
+                unsupportedReason: type.hasPrefix("ecdsa-") && parsed.isEncrypted
+                    ? "ECDSA-ключи с паролем приложение не читает. Используйте вход через ssh-agent или ed25519."
+                    : SystemSSH.isSupportedKeyType(type)
                     ? nil
-                    : "Тип \(SystemSSH.keyTypeLabel(type)) приложение пока не поддерживает (нужен ed25519 или RSA)."
+                    : "Тип \(SystemSSH.keyTypeLabel(type)) приложение пока не поддерживает (нужен ed25519, ECDSA или RSA)."
             )
         }
 
@@ -147,9 +149,12 @@ enum SSHAgentError: LocalizedError {
     case noSocket
     case connectFailed(String)
     case protocolError(String)
+    case refused
 
     var errorDescription: String? {
         switch self {
+        case .refused:
+            "ssh-agent отказался подписывать (ключ не загружен или подтверждение отклонено)."
         case .noSocket:
             "ssh-agent не найден: переменная SSH_AUTH_SOCK не задана."
         case .connectFailed(let reason):
@@ -160,9 +165,12 @@ enum SSHAgentError: LocalizedError {
     }
 }
 
-/// Minimal read-only ssh-agent client: only `SSH_AGENTC_REQUEST_IDENTITIES`. It never asks the agent to sign anything.
+/// Minimal ssh-agent client: `SSH_AGENTC_REQUEST_IDENTITIES` (listing, read-only) and `SSH_AGENTC_SIGN_REQUEST`
+/// (used only for logging in to a server the user switched to agent mode).
 enum SSHAgentClient {
     private static let requestIdentities: UInt8 = 11
+    private static let signRequest: UInt8 = 13
+    private static let signResponse: UInt8 = 14
     private static let identitiesAnswer: UInt8 = 12
     private static let maxResponse = 1 << 20
 
@@ -211,6 +219,39 @@ enum SSHAgentClient {
             ))
         }
         return identities
+    }
+
+    /// Asks the agent to sign `data` with the key identified by `blob`. Blocks until the agent answers or `timeout`
+    /// passes (an agent may wait for a Touch ID confirmation).
+    static func sign(blob: Data, data: Data, socketPath: String, timeout: TimeInterval = 30) throws -> (algorithm: String, signature: Data) {
+        let fd = try connect(path: socketPath, timeout: timeout)
+        defer { close(fd) }
+
+        var body = SSHWireWriter()
+        body.writeString(blob)
+        body.writeString(data)
+        body.writeUInt32(0) // flags: plain signature for ed25519 and ECDSA
+        var message = SSHWireWriter()
+        message.writeUInt32(UInt32(body.data.count + 1))
+        var packet = message.data
+        packet.append(signRequest)
+        packet.append(body.data)
+        try writeAll(fd, packet)
+
+        let header = try readExactly(fd, 4)
+        let length = Int(header.reduce(UInt32(0)) { ($0 << 8) | UInt32($1) })
+        guard length >= 1, length <= maxResponse else { throw SSHAgentError.protocolError("длина ответа \(length)") }
+        let payload = try readExactly(fd, length)
+        guard payload.first == signResponse else {
+            throw SSHAgentError.refused
+        }
+        var reader = SSHWireReader(payload.dropFirst())
+        guard let signatureBlob = reader.readString() else { throw SSHAgentError.protocolError("пустая подпись") }
+        var blobReader = SSHWireReader(signatureBlob)
+        guard let algorithm = blobReader.readString(), let signature = blobReader.readString() else {
+            throw SSHAgentError.protocolError("формат подписи")
+        }
+        return (String(decoding: algorithm, as: UTF8.self), signature)
     }
 
     // MARK: Socket helpers

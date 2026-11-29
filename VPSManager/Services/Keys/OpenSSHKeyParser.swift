@@ -61,7 +61,7 @@ enum OpenSSHKeyError: LocalizedError {
         case .unsupportedFormat(let s):
             "Неподдерживаемый формат ключа: \(s)."
         case .unsupportedType(let t):
-            "Тип ключа \(t) не поддерживается. Поддерживаются ed25519 и RSA."
+            "Тип ключа \(t) не поддерживается. Поддерживаются ed25519, ECDSA (nistp256/384/521, без пароля) и RSA."
         case .passphraseRequired:
             "Ключ защищён паролем — введите passphrase."
         case .wrongPassphrase:
@@ -161,6 +161,49 @@ enum OpenSSHKeyParser {
             isEncrypted: isEncrypted,
             comment: nil
         )
+    }
+
+    /// Raw private scalar of an *unencrypted* ECDSA key, padded to the curve size (32/48/66 bytes).
+    static func ecdsaPrivateScalar(pem: String) throws -> Data {
+        let begin = "-----BEGIN OPENSSH PRIVATE KEY-----"
+        let end = "-----END OPENSSH PRIVATE KEY-----"
+        let trimmed = pem.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.hasPrefix(begin), let endRange = trimmed.range(of: end) else {
+            throw OpenSSHKeyError.notAnOpenSSHPrivateKey
+        }
+        let body = trimmed[trimmed.index(trimmed.startIndex, offsetBy: begin.count)..<endRange.lowerBound]
+            .filter { !$0.isWhitespace }
+        guard let raw = Data(base64Encoded: String(body)), raw.starts(with: magic) else {
+            throw OpenSSHKeyError.unsupportedFormat("повреждённые данные")
+        }
+        var reader = SSHWireReader(raw.dropFirst(magic.count))
+        guard
+            let cipher = reader.readString(), String(decoding: cipher, as: UTF8.self) == "none",
+            reader.readString() != nil, reader.readString() != nil,
+            let count = reader.readUInt32(), count == 1,
+            reader.readString() != nil, // public blob
+            let section = reader.readString()
+        else { throw OpenSSHKeyError.unsupportedFormat("неожиданная структура") }
+
+        var inner = SSHWireReader(section)
+        guard
+            let check1 = inner.readUInt32(), let check2 = inner.readUInt32(), check1 == check2,
+            let typeData = inner.readString(), String(decoding: typeData, as: UTF8.self).hasPrefix("ecdsa-sha2-"),
+            let curveData = inner.readString(),
+            inner.readString() != nil, // public point
+            var scalar = inner.readString()
+        else { throw OpenSSHKeyError.unsupportedFormat("секция ECDSA-ключа повреждена") }
+
+        let size: Int
+        switch String(decoding: curveData, as: UTF8.self) {
+        case "nistp256": size = 32
+        case "nistp384": size = 48
+        case "nistp521": size = 66
+        default: throw OpenSSHKeyError.unsupportedFormat("неизвестная кривая")
+        }
+        while scalar.count > size, scalar.first == 0 { scalar.removeFirst() } // mpint sign byte
+        guard scalar.count <= size else { throw OpenSSHKeyError.unsupportedFormat("секция ECDSA-ключа повреждена") }
+        return Data(repeating: 0, count: size - scalar.count) + scalar
     }
 
     /// Builds the wire-format blob for an ed25519 public key.

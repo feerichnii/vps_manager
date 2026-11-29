@@ -15,6 +15,9 @@ enum SSHError: LocalizedError, Equatable {
     case pinnedHostKeyCorrupted
     case hostKeyRejectedEarlier
     case rsaRequiresCompatibilityMode
+    case agentUnavailable(String)
+    case agentKeyMissing
+    case agentKeyUnsupported(String)
 
     var errorDescription: String? {
         switch self {
@@ -42,6 +45,12 @@ enum SSHError: LocalizedError, Equatable {
             "Для сервера не выбран SSH-ключ."
         case .pinnedHostKeyCorrupted:
             "Сохранённый host key сервера повреждён и не читается. Подключение отклонено, чтобы не принять чужой ключ. Сбросьте host key в настройках сервера и подтвердите отпечаток заново."
+        case .agentUnavailable(let reason):
+            "ssh-agent недоступен: \(reason)"
+        case .agentKeyMissing:
+            "Выбранного ключа нет в ssh-agent. Добавьте его (ssh-add) или выберите другой способ входа в настройках сервера."
+        case .agentKeyUnsupported(let type):
+            "Вход через ssh-agent поддерживает ключи ed25519 и ECDSA; тип \(type) не подходит."
         case .rsaRequiresCompatibilityMode:
             "RSA-ключи подписывают через устаревший SHA-1 (ssh-rsa), современные серверы такой вход отклоняют. Включите «Режим совместимости» в настройках сервера или перейдите на ключ ed25519."
         }

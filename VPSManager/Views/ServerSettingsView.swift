@@ -15,6 +15,26 @@ struct ServerSettingsView: View {
     @State private var hardeningRunning = false
     @State private var prohibitRootPassword = false
     @State private var errorMessage: String?
+    @State private var agentIdentities: [AgentIdentity] = []
+    @State private var agentError: String?
+
+    private func setAgentKey(_ fingerprint: String?) {
+        server.agentKeyFingerprint = fingerprint
+        try? context.save()
+        let id = server.id
+        Task { await services.pool.forget(id) }
+    }
+
+    private func loadAgentIdentities() async {
+        do {
+            let identities = try await Task.detached { try SSHAgentClient.listIdentities() }.value
+            agentIdentities = identities
+            agentError = identities.isEmpty ? "В агенте нет ключей (ssh-add -l)." : nil
+        } catch {
+            agentIdentities = []
+            agentError = error.localizedDescription
+        }
+    }
 
     private var key: SSHKeyRecord? { keys.first { $0.id == server.keyID } }
 
@@ -51,10 +71,35 @@ struct ServerSettingsView: View {
             }
 
             Section("Безопасность") {
-                LabeledContent("SSH-ключ", value: key.map { "\($0.name) · \($0.typeLabel)" } ?? "не найден")
-                if let key {
-                    LabeledContent("Отпечаток ключа") {
-                        Text(key.fingerprint).font(.caption.monospaced()).textSelection(.enabled)
+                Picker("Способ входа", selection: Binding(
+                    get: { server.agentKeyFingerprint },
+                    set: { setAgentKey($0) }
+                )) {
+                    Text("Ключ приложения").tag(String?.none)
+                    ForEach(agentIdentities.filter { AgentAuthentication.isSupported(keyType: $0.info.type) }) { identity in
+                        Text("ssh-agent: \(identity.comment.isEmpty ? identity.fingerprint : identity.comment) · \(identity.typeLabel)")
+                            .tag(Optional(identity.fingerprint))
+                    }
+                    if let current = server.agentKeyFingerprint, !agentIdentities.contains(where: { $0.fingerprint == current }) {
+                        Text("ssh-agent: ключ не найден (\(current.prefix(18))…)").tag(Optional(current))
+                    }
+                }
+                HStack {
+                    Button("Обновить список ключей агента") { Task { await loadAgentIdentities() } }
+                    if let agentError {
+                        Text(agentError).font(.caption).foregroundStyle(Health.warning.color)
+                    }
+                }
+                if server.agentKeyFingerprint != nil {
+                    Text("Закрытый ключ остаётся в ssh-agent: приложение просит агент только подписать запрос входа. Поддерживаются ed25519 и ECDSA; RSA через агент не поддерживается. Если агент требует Touch ID или подтверждение, подключение ждёт до 30 секунд. Ротация и отключение пароля работают как обычно, но ключ на сервере устанавливать нужно самому (ssh-copy-id).")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                } else {
+                    LabeledContent("SSH-ключ", value: key.map { "\($0.name) · \($0.typeLabel)" } ?? "не найден")
+                    if let key {
+                        LabeledContent("Отпечаток ключа") {
+                            Text(key.fingerprint).font(.caption.monospaced()).textSelection(.enabled)
+                        }
                     }
                 }
                 LabeledContent("Host key сервера") {
@@ -101,6 +146,7 @@ struct ServerSettingsView: View {
             }
         }
         .formStyle(.grouped)
+        .task { await loadAgentIdentities() }
         .onChange(of: server.name) { _, _ in try? context.save() }
         .onChange(of: server.monitoringEnabled) { _, _ in try? context.save() }
         .onChange(of: server.monitoringInterval) { _, _ in try? context.save() }

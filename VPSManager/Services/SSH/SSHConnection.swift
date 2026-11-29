@@ -21,6 +21,8 @@ struct ExecResult: Sendable, Equatable {
 enum SSHAuth: Sendable {
     case password(String)
     case key(KeyMaterial)
+    /// Key held by ssh-agent (identity blob) and the agent socket to ask for signatures.
+    case agent(OpenSSHPublicInfo, socketPath: String)
 
     func factory(username: String) throws -> @Sendable () -> SSHAuthenticationMethod {
         switch self {
@@ -28,6 +30,8 @@ enum SSHAuth: Sendable {
             return { SSHAuthenticationMethod.passwordBased(username: username, password: password) }
         case .key(let material):
             return try material.makeAuthenticationFactory(username: username)
+        case .agent(let identity, let socketPath):
+            return try AgentAuthentication.method(username: username, identity: identity, socketPath: socketPath)
         }
     }
 }

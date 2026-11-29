@@ -37,6 +37,27 @@ struct KeyMaterial: Codable, Sendable, Equatable {
                 throw parsed.isEncrypted ? OpenSSHKeyError.wrongPassphrase : error
             }
             return { SSHAuthenticationMethod.rsa(username: username, privateKey: key) }
+        case "ecdsa-sha2-nistp256", "ecdsa-sha2-nistp384", "ecdsa-sha2-nistp521":
+            // Decrypting a passphrase-protected ECDSA section would need a separate bcrypt_pbkdf + AES-CTR path.
+            if parsed.isEncrypted {
+                throw OpenSSHKeyError.unsupportedFormat("ECDSA-ключи с паролем пока не поддерживаются: снимите пароль с копии (ssh-keygen -p -N \"\") или используйте ed25519 либо вход через ssh-agent")
+            }
+            let scalar = try OpenSSHKeyParser.ecdsaPrivateScalar(pem: pem)
+            do {
+                switch parsed.publicInfo.type {
+                case "ecdsa-sha2-nistp256":
+                    let key = try P256.Signing.PrivateKey(rawRepresentation: scalar)
+                    return { SSHAuthenticationMethod.p256(username: username, privateKey: key) }
+                case "ecdsa-sha2-nistp384":
+                    let key = try P384.Signing.PrivateKey(rawRepresentation: scalar)
+                    return { SSHAuthenticationMethod.p384(username: username, privateKey: key) }
+                default:
+                    let key = try P521.Signing.PrivateKey(rawRepresentation: scalar)
+                    return { SSHAuthenticationMethod.p521(username: username, privateKey: key) }
+                }
+            } catch {
+                throw OpenSSHKeyError.unsupportedFormat("ключ ECDSA не читается")
+            }
         default:
             throw OpenSSHKeyError.unsupportedType(parsed.publicInfo.type)
         }

@@ -18,6 +18,8 @@ final class Server {
     var createdAt: Date
     /// Allows legacy SSH algorithms (SHA-1 `ssh-rsa`, DH group14, AES-CTR) for old servers. Off by default.
     var compatibilityMode: Bool = false
+    /// Fingerprint (`SHA256:…`) of the ssh-agent identity used instead of an app key; `nil` means "use `keyID`".
+    var agentKeyFingerprint: String?
 
     init(
         id: UUID = UUID(),
@@ -30,7 +32,8 @@ final class Server {
         monitoringEnabled: Bool = true,
         monitoringInterval: Int = 10,
         createdAt: Date = .now,
-        compatibilityMode: Bool = false
+        compatibilityMode: Bool = false,
+        agentKeyFingerprint: String? = nil
     ) {
         self.id = id
         self.name = name
@@ -43,6 +46,7 @@ final class Server {
         self.monitoringInterval = monitoringInterval
         self.createdAt = createdAt
         self.compatibilityMode = compatibilityMode
+        self.agentKeyFingerprint = agentKeyFingerprint
     }
 
     var config: ServerConfig {
@@ -56,7 +60,8 @@ final class Server {
             hostKey: hostKey,
             monitoringEnabled: monitoringEnabled,
             monitoringInterval: monitoringInterval,
-            compatibilityMode: compatibilityMode
+            compatibilityMode: compatibilityMode,
+            agentKeyFingerprint: agentKeyFingerprint
         )
     }
 }
@@ -73,6 +78,7 @@ struct ServerConfig: Identifiable, Hashable, Sendable {
     let monitoringEnabled: Bool
     let monitoringInterval: Int
     var compatibilityMode: Bool = false
+    var agentKeyFingerprint: String?
 
     var address: String { port == 22 ? "\(username)@\(host)" : "\(username)@\(host):\(port)" }
 }
