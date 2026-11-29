@@ -35,6 +35,17 @@ struct VPSManagerApp: App {
             SettingsView()
         }
 
+        // Chain client: on/off for the Surge tunnel and the chain at a glance.
+        MenuBarExtra {
+            ChainMenuPanel()
+                .environment(services)
+                .modelContainer(container)
+        } label: {
+            ChainMenuLabel()
+                .environment(services)
+        }
+        .menuBarExtraStyle(.window)
+
         MenuBarExtra {
             MenuBarContent()
                 .environment(services)

@@ -97,6 +97,17 @@ final class ChainDeployer {
                 }
             }
 
+            // Egress nodes removed from the chain: drop their links on the ingress (the old egress may be gone,
+            // so its authorized key is left for the user to revoke from that server if it still exists).
+            let wanted = Set(outcome.linkNames.values)
+            if let status = try? await client.status(on: ingress.server) {
+                for link in status.links where !wanted.contains(link.name) {
+                    _ = try await step(ingress.server.name, "Убрать связь \(link.name)", summary: { _ in "удалена" }) {
+                        try await client.linkRemove(name: link.name, on: ingress.server)
+                    }
+                }
+            }
+
             // A fresh ingress sends everything to `direct`; in a chain the default is the egress group.
             _ = try await step(ingress.server.name, "Маршрут по умолчанию", summary: { $0 }) {
                 let rules = try await client.rules(on: ingress.server)
