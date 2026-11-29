@@ -2,7 +2,7 @@ import CryptoKit
 import Foundation
 
 /// Public information extracted from an OpenSSH key (type, public blob, fingerprint).
-struct OpenSSHPublicInfo: Equatable, Sendable {
+struct OpenSSHPublicInfo: Hashable, Sendable {
     /// e.g. `ssh-ed25519`, `ssh-rsa`, `ecdsa-sha2-nistp256`.
     let type: String
     /// SSH wire-format public key blob.

@@ -26,6 +26,10 @@ final class AddServerModel {
     var keyChoice: KeyChoice = .generate
     var newKeyName = ""
 
+    /// Hosts from `~/.ssh/config` offered for quick fill.
+    let configHosts: [SSHConfigHost]
+    var configNote: String?
+
     // Progress
     var phase: Phase = .form
     var currentStep: ServerProvisioner.Step?
@@ -51,6 +55,27 @@ final class AddServerModel {
     init(services: AppServices) {
         self.services = services
         self.context = services.container.mainContext
+        self.configHosts = SSHConfigParser.load()
+    }
+
+    /// Fills the form from a `~/.ssh/config` entry and selects its `IdentityFile` if that key is already imported.
+    func apply(_ configHost: SSHConfigHost) {
+        name = configHost.alias
+        host = configHost.address
+        portText = String(configHost.port ?? 22)
+        if let user = configHost.user { username = user }
+        configNote = nil
+        let records = (try? context.fetch(FetchDescriptor<SSHKeyRecord>())) ?? []
+        for file in configHost.identityFiles {
+            let url = SSHConfigParser.expand(identityFile: file)
+            guard let fingerprint = SystemKeyScanner.inspect(url)?.fingerprint else { continue }
+            if let record = records.first(where: { $0.fingerprint == fingerprint }) {
+                keyChoice = .existing(record.id)
+                configNote = "Выбран ключ «\(record.name)» — он указан в IdentityFile этого хоста."
+                return
+            }
+            configNote = "Ключ \(url.lastPathComponent) из конфига ещё не импортирован. Импортируйте его в разделе «SSH-ключи» → «Ключи macOS»."
+        }
     }
 
     // MARK: Validation

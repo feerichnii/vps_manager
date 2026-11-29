@@ -120,6 +120,12 @@ final class KeyManager {
             .sorted { $0.lastPathComponent < $1.lastPathComponent }
     }
 
+    /// Fingerprints of keys already stored in the app (to mark system keys as imported).
+    func importedFingerprints() -> Set<String> {
+        let records = (try? context.fetch(FetchDescriptor<SSHKeyRecord>())) ?? []
+        return Set(records.map(\.fingerprint))
+    }
+
     func rename(_ key: SSHKeyRecord, to name: String) throws {
         key.name = name
         try context.save()

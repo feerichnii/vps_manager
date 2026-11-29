@@ -46,6 +46,20 @@ struct AddServerWizard: View {
         return VStack(spacing: 0) {
             Form {
                 Section("Сервер") {
+                    if !model.configHosts.isEmpty {
+                        Menu {
+                            ForEach(model.configHosts) { configHost in
+                                Button("\(configHost.alias) — \(configHost.user.map { "\($0)@" } ?? "")\(configHost.address)") {
+                                    model.apply(configHost)
+                                }
+                            }
+                        } label: {
+                            Label("Заполнить из ~/.ssh/config", systemImage: "doc.text.magnifyingglass")
+                        }
+                        if let note = model.configNote {
+                            Text(note).font(.caption).foregroundStyle(.secondary)
+                        }
+                    }
                     TextField("Название", text: $model.name, prompt: Text("необязательно, по умолчанию — адрес"))
                     TextField("Адрес", text: $model.host, prompt: Text("IP или домен"))
                     TextField("Порт SSH", text: $model.portText)
@@ -213,6 +227,9 @@ struct HostKeyConfirmation: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             Label("Подтвердите ключ сервера", systemImage: "lock.shield").font(.headline)
+            if let warning = challenge.warning {
+                NoticeBanner(health: .warning, title: "Ключ отличается от known_hosts", message: warning)
+            }
             Text("Сервер \(challenge.host):\(challenge.port) предъявил ключ. Сверьте отпечаток с панелью хостинга или с выводом ssh-keygen -lf на сервере, прежде чем отправлять пароль.")
                 .font(.callout)
                 .foregroundStyle(.secondary)

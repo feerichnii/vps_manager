@@ -9,6 +9,7 @@ struct KeysView: View {
     @State private var selection: SSHKeyRecord.ID?
     @State private var showGenerate = false
     @State private var showImport = false
+    @State private var showSystemKeys = false
     @State private var errorMessage: String?
 
     var body: some View {
@@ -58,6 +59,9 @@ struct KeysView: View {
                 Button { showGenerate = true } label: {
                     Label("Сгенерировать", systemImage: "wand.and.stars")
                 }
+                Button { showSystemKeys = true } label: {
+                    Label("Ключи macOS", systemImage: "macwindow")
+                }
                 Button { showImport = true } label: {
                     Label("Импорт", systemImage: "square.and.arrow.down")
                 }
@@ -68,6 +72,9 @@ struct KeysView: View {
         }
         .sheet(isPresented: $showImport) {
             ImportKeySheet { selection = $0.id }
+        }
+        .sheet(isPresented: $showSystemKeys) {
+            SystemKeysSheet { selection = $0.id }
         }
         .errorAlert(message: $errorMessage)
     }
@@ -296,7 +303,13 @@ struct GenerateKeySheet: View {
 struct ImportKeySheet: View {
     @Environment(AppServices.self) private var services
     @Environment(\.dismiss) private var dismiss
+    var initialURL: URL?
     var onImported: (SSHKeyRecord) -> Void
+
+    init(initialURL: URL? = nil, onImported: @escaping (SSHKeyRecord) -> Void) {
+        self.initialURL = initialURL
+        self.onImported = onImported
+    }
 
     @State private var candidates: [URL] = []
     @State private var fileURL: URL?
@@ -327,6 +340,9 @@ struct ImportKeySheet: View {
                 TextField("Название", text: $name)
                 if needsPassphrase {
                     SecureField("Passphrase ключа", text: $passphrase)
+                    if let fileURL {
+                        Button("Взять из связки ключей macOS") { fillPassphrase(for: fileURL) }
+                    }
                 }
                 Text("Поддерживаются ключи ed25519 и RSA в формате OpenSSH. Ключ копируется в Keychain; исходный файл не изменяется.")
                     .font(.caption)
@@ -342,7 +358,10 @@ struct ImportKeySheet: View {
         }
         .formStyle(.grouped)
         .frame(width: 500)
-        .onAppear { candidates = services.keyManager.candidatesInSSHDirectory() }
+        .onAppear {
+            candidates = services.keyManager.candidatesInSSHDirectory()
+            if fileURL == nil, let initialURL { fileURL = initialURL }
+        }
         .onChange(of: fileURL) { _, url in
             guard let url else { return }
             if name.isEmpty { name = url.lastPathComponent }
@@ -354,6 +373,14 @@ struct ImportKeySheet: View {
             }
         }
         .errorAlert(message: $errorMessage)
+    }
+
+    private func fillPassphrase(for url: URL) {
+        if let saved = SSHKeychainPassphrase.lookup(forKeyAt: url) {
+            passphrase = saved
+        } else {
+            errorMessage = "В связке ключей macOS нет сохранённого passphrase для этого файла. Его сохраняет команда ssh-add --apple-use-keychain."
+        }
     }
 
     private func chooseFile() {
