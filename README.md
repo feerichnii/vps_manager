@@ -25,6 +25,11 @@ make run
 
 `VPSManager.xcodeproj` генерируется из `project.yml` и в git не хранится.
 
+## Документация
+
+- [Модель угроз](docs/THREAT_MODEL.md), [архитектура](docs/ARCHITECTURE.md), [требования к серверу](docs/SERVER_REQUIREMENTS.md), [восстановление доступа](docs/RECOVERY.md), [журнал изменений](CHANGELOG.md).
+- Лицензия: [MIT](LICENSE). Сторонние компоненты: [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+
 ## Замечания
 
 - Приложение не sandboxed (личное использование): читает `~/.ssh`, держит долгие SSH-соединения.

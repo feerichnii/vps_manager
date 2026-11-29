@@ -20,7 +20,16 @@ enum KeychainError: LocalizedError {
 struct KeychainStore: Sendable {
     let service: String
 
-    static let shared = KeychainStore(service: "com.feerichnii.VPSManager")
+    /// Keychain service name. It is the bundle identifier, but the literal is the source of truth: existing items
+    /// live under it, so a differently named build (e.g. a fork with its own id) must not silently lose access.
+    static let defaultService = "com.feerichnii.VPSManager"
+
+    static var serviceFromBundle: String {
+        let id = Bundle.main.bundleIdentifier ?? ""
+        return id == defaultService ? id : defaultService
+    }
+
+    static let shared = KeychainStore(service: serviceFromBundle)
 
     func set(_ data: Data, account: String) throws {
         let query: [String: Any] = [

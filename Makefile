@@ -6,7 +6,7 @@ XCODEBUILD = xcodebuild -project VPSManager.xcodeproj -scheme VPSManager \
 	-skipPackagePluginValidation -skipMacroValidation \
 	-onlyUsePackageVersionsFromResolvedFile
 
-.PHONY: project build test run clean resolve
+.PHONY: project build test run clean resolve notices
 
 # The Xcode project is generated, so restore the committed Package.resolved into it.
 project:
@@ -30,6 +30,11 @@ resolve:
 	rm -f $(SWIFTPM_DIR)/Package.resolved
 	xcodebuild -project VPSManager.xcodeproj -scheme VPSManager -resolvePackageDependencies -skipPackagePluginValidation -skipMacroValidation
 	cp $(SWIFTPM_DIR)/Package.resolved Package.resolved
+
+# Regenerates THIRD_PARTY_NOTICES.md after dependency changes (needs resolved checkouts in build/).
+notices: resolve
+	xcodebuild -project VPSManager.xcodeproj -scheme VPSManager -derivedDataPath build -resolvePackageDependencies -skipPackagePluginValidation -skipMacroValidation
+	python3 scripts/generate_notices.py
 
 clean:
 	rm -rf build VPSManager.xcodeproj

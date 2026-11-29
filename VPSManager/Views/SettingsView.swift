@@ -7,8 +7,12 @@ struct SettingsView: View {
         TabView {
             LogSettingsView()
                 .tabItem { Label("Логи", systemImage: "doc.text") }
+            AboutSettingsView()
+                .tabItem { Label("О программе", systemImage: "info.circle") }
+            LicensesView()
+                .tabItem { Label("Лицензии", systemImage: "doc.plaintext") }
         }
-        .frame(width: 520, height: 430)
+        .frame(width: 560, height: 460)
     }
 }
 

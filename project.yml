@@ -43,6 +43,11 @@ targets:
     platform: macOS
     sources:
       - path: VPSManager
+      # Shown in the "Лицензии" settings tab.
+      - path: LICENSE
+        buildPhase: resources
+      - path: THIRD_PARTY_NOTICES.md
+        buildPhase: resources
     dependencies:
       - package: Citadel
       - package: SwiftTerm
@@ -58,8 +63,8 @@ targets:
       path: VPSManager/Info.plist
       properties:
         CFBundleDisplayName: VPS Manager
-        CFBundleShortVersionString: "0.1.0"
-        CFBundleVersion: "1"
+        CFBundleShortVersionString: "0.2.0"
+        CFBundleVersion: "2"
         LSMinimumSystemVersion: "15.0"
         LSApplicationCategoryType: public.app-category.developer-tools
         NSHumanReadableCopyright: ""

@@ -220,3 +220,18 @@ final class LogPolicyTests: XCTestCase {
         XCTAssertEqual(permissions(url), 0o600)
     }
 }
+
+final class BundledLegalTextsTests: XCTestCase {
+    func testLicenseAndNoticesAreBundledAndCoverTheStack() throws {
+        let license = try XCTUnwrap(AppInfo.resourceText("LICENSE", extension: nil), "LICENSE must be in the app bundle")
+        XCTAssertTrue(license.hasPrefix("MIT License"))
+        let notices = try XCTUnwrap(AppInfo.resourceText("THIRD_PARTY_NOTICES", extension: "md"))
+        for name in ["Citadel", "swift-nio-ssh", "swift-nio", "swift-crypto", "SwiftTerm", "BigInt"] {
+            XCTAssertTrue(notices.contains(name), "\(name) missing from third-party notices")
+        }
+    }
+
+    func testKeychainServiceKeepsItsValue() {
+        XCTAssertEqual(KeychainStore.shared.service, "com.feerichnii.VPSManager")
+    }
+}
