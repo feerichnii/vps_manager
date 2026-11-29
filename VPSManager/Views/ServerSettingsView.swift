@@ -13,6 +13,7 @@ struct ServerSettingsView: View {
     @State private var confirmHardening = false
     @State private var hardeningMessage: String?
     @State private var hardeningRunning = false
+    @State private var prohibitRootPassword = false
     @State private var errorMessage: String?
 
     private var key: SSHKeyRecord? { keys.first { $0.id == server.keyID } }
@@ -76,6 +77,12 @@ struct ServerSettingsView: View {
                     .font(.caption)
                     .foregroundStyle(.secondary)
 
+                Toggle("Также запретить пароль для root (PermitRootLogin prohibit-password)", isOn: $prohibitRootPassword)
+                if prohibitRootPassword, server.username == "root" {
+                    Text("Вы подключены как root: вход root по ключу продолжит работать, перестанет работать только пароль.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
                 HStack {
                     Button("Отключить вход по паролю…") { confirmHardening = true }
                         .disabled(hardeningRunning)
@@ -119,7 +126,7 @@ struct ServerSettingsView: View {
         ) {
             Button("Отключить", role: .destructive, action: disablePassword)
         } message: {
-            Text("Будет изменён sshd_config (с резервной копией и проверкой sshd -t). Нужен root или sudo без пароля.")
+            Text("Будет изменён sshd_config (резервная копия, sshd -t, проверка действующих значений с учётом Match, пробный вход отдельным соединением и откат при неудаче). Нужен root или sudo без пароля.")
         }
         .confirmationDialog("Удалить сервер «\(server.name)»?", isPresented: $confirmDelete, titleVisibility: .visible) {
             Button("Удалить", role: .destructive, action: delete)
@@ -131,10 +138,13 @@ struct ServerSettingsView: View {
         hardeningRunning = true
         hardeningMessage = nil
         let config = server.config
+        let prohibitRoot = prohibitRootPassword
         Task {
             defer { hardeningRunning = false }
             do {
-                hardeningMessage = try await PasswordAuthHardening.disable(on: config, using: services.pool)
+                hardeningMessage = try await PasswordAuthHardening.disable(
+                    on: config, using: services.pool, options: .init(prohibitRootPassword: prohibitRoot)
+                )
             } catch {
                 errorMessage = describe(error)
             }

@@ -93,7 +93,7 @@ final class ProvisioningTests: XCTestCase {
 
     func testHardeningScriptIsValidShell() throws {
         let file = FileManager.default.temporaryDirectory.appendingPathComponent("harden-\(UUID().uuidString).sh")
-        try PasswordAuthHardening.scriptBody.write(to: file, atomically: true, encoding: .utf8)
+        try PasswordAuthHardening.scriptBody().write(to: file, atomically: true, encoding: .utf8)
         defer { try? FileManager.default.removeItem(at: file) }
 
         let process = Process()
@@ -107,7 +107,7 @@ final class ProvisioningTests: XCTestCase {
         XCTAssertEqual(process.terminationStatus, 0, err)
 
         // The wrapped one-liner must survive quoting too.
-        let wrapped = PasswordAuthHardening.script
+        let wrapped = PasswordAuthHardening.script()
         XCTAssertTrue(wrapped.hasPrefix("sh -c '"))
     }
 }

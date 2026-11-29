@@ -10,6 +10,7 @@ struct AddServerWizard: View {
 
     @State private var model: AddServerModel?
     @State private var confirmHardening = false
+    @State private var prohibitRootPassword = false
 
     var body: some View {
         Group {
@@ -162,9 +163,12 @@ struct AddServerWizard: View {
             Text("SSH-ключ установлен, вход по ключу проверен. Дальше приложение заходит на сервер только по ключу.")
 
             SectionCard(title: "Отключить вход по паролю (рекомендуется)") {
-                Text("Запретит PasswordAuthentication в sshd_config: перебор паролей станет невозможен. Перед изменением делается резервная копия, конфиг проверяется командой sshd -t, а после перезагрузки sshd проверяется, что вход по ключу работает. Нужен root или sudo без пароля.")
+                Text("Запретит PasswordAuthentication в sshd_config: перебор паролей станет невозможен. Перед изменением делается резервная копия, конфиг проверяется командой sshd -t, затем проверяются действующие значения (с учётом Match и drop-in файлов), а после перезагрузки вход по ключу проверяется отдельным соединением; при неудаче конфигурация возвращается автоматически. Нужен root или sudo без пароля.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
+                Toggle("Также запретить пароль для root (PermitRootLogin prohibit-password)", isOn: $prohibitRootPassword)
+                    .toggleStyle(.checkbox)
+                    .disabled(model.hardeningState == .running)
                 switch model.hardeningState {
                 case .idle:
                     Button("Отключить вход по паролю…") { confirmHardening = true }
@@ -195,7 +199,7 @@ struct AddServerWizard: View {
             isPresented: $confirmHardening,
             titleVisibility: .visible
         ) {
-            Button("Отключить", role: .destructive) { model.disablePasswordLogin(for: server) }
+            Button("Отключить", role: .destructive) { model.disablePasswordLogin(for: server, prohibitRootPassword: prohibitRootPassword) }
             Button("Отмена", role: .cancel) {}
         } message: {
             Text("После этого на сервер можно будет войти только по SSH-ключу. Убедитесь, что ключ сохранён.")

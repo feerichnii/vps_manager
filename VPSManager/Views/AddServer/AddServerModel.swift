@@ -248,12 +248,14 @@ final class AddServerModel {
 
     // MARK: Hardening
 
-    func disablePasswordLogin(for server: Server) {
+    func disablePasswordLogin(for server: Server, prohibitRootPassword: Bool = false) {
         hardeningState = .running
         let config = server.config
         Task {
             do {
-                let report = try await PasswordAuthHardening.disable(on: config, using: services.pool)
+                let report = try await PasswordAuthHardening.disable(
+                    on: config, using: services.pool, options: .init(prohibitRootPassword: prohibitRootPassword)
+                )
                 hardeningState = .done(report)
             } catch {
                 hardeningState = .failed(describe(error))

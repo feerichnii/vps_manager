@@ -106,6 +106,36 @@ actor SSHConnectionPool {
         }
     }
 
+    /// Opens a separate, throw-away connection (never cached, never asks the user) and runs a trivial command.
+    /// Used to prove that key login works after a risky change while the regular connection is still open.
+    func probe(_ server: ServerConfig, timeout: TimeInterval = 20) async throws -> Bool {
+        guard let keyID = server.keyID else { throw SSHError.noKeyConfigured }
+        let material: KeyMaterial
+        do {
+            material = try keyProvider(keyID)
+        } catch {
+            throw SSHError.keyUnavailable(describe(error))
+        }
+        let connection = try await SSHConnection.connect(
+            host: server.host,
+            port: server.port,
+            username: server.username,
+            auth: .key(material),
+            pinnedHostKey: learnedHostKeys[server.id] ?? server.hostKey,
+            prompter: nil,
+            compatibilityMode: server.compatibilityMode
+        )
+        let check: ExecResult
+        do {
+            check = try await connection.run("echo vpsmanager-ok", timeout: timeout)
+        } catch {
+            await connection.close()
+            throw error
+        }
+        await connection.close()
+        return check.stdout.contains("vpsmanager-ok")
+    }
+
     /// Host key accepted at runtime for a server (before it is reflected in `ServerConfig` snapshots).
     func learnedHostKey(for serverID: UUID) -> String? { learnedHostKeys[serverID] }
 
