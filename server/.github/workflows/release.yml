@@ -1,0 +1,55 @@
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - run: go vet ./...
+      - run: command -v /usr/sbin/sshd >/dev/null || sudo apt-get install -y openssh-server
+      - run: go test -count=1 ./...
+
+  release:
+    runs-on: ubuntu-latest
+    needs: test
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: сборка
+        env:
+          CGO_ENABLED: "0"
+          GOOS: linux
+        run: |
+          set -euo pipefail
+          version="${GITHUB_REF_NAME}"
+          mkdir dist
+          for arch in amd64 arm64; do
+            GOARCH="$arch" go build -trimpath -ldflags "-s -w -X main.version=${version}" -o "dist/rulesd_linux_${arch}" ./cmd/rulesd
+          done
+          (cd dist && sha256sum rulesd_linux_amd64 rulesd_linux_arm64 > SHA256SUMS && cat SHA256SUMS)
+      - name: проверка собранного бинаря
+        run: |
+          set -euo pipefail
+          out="$(./dist/rulesd_linux_amd64 version --json --root "$(mktemp -d)")"
+          echo "$out"
+          echo "$out" | grep -q "\"rulesd\": \"${GITHUB_REF_NAME}\""
+      - name: публикация релиза
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "${GITHUB_REF_NAME}" dist/rulesd_linux_amd64 dist/rulesd_linux_arm64 dist/SHA256SUMS \
+            --title "${GITHUB_REF_NAME}" --generate-notes
