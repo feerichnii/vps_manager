@@ -19,12 +19,18 @@ struct CommandsView: View {
     @State private var selectedServerIDs: Set<UUID> = []
     @State private var timeout: TimeInterval = 120
     @State private var confirmRun = false
+    @State private var canaryFirst = false
     @State private var confirmDelete = false
     @State private var errorMessage: String?
 
     private var targetServers: [Server] {
         if let lockedServer { return [lockedServer] }
         return servers.filter { selectedServerIDs.contains($0.id) }
+    }
+
+    /// Why the current command looks dangerous (only matters when it goes to several servers).
+    private var dangerReasons: [String] {
+        targetServers.count > 1 ? DangerousCommand.reasons(in: command) : []
     }
 
     private var canRun: Bool {
@@ -57,13 +63,19 @@ struct CommandsView: View {
             command = snippet.command
         }
         .confirmationDialog(
-            "Запустить на \(targetServers.count) серверах?",
+            dangerReasons.isEmpty
+                ? "Запустить на \(targetServers.count) серверах?"
+                : "Опасная команда на \(targetServers.count) серверах",
             isPresented: $confirmRun,
             titleVisibility: .visible
         ) {
-            Button("Запустить", action: startRun)
+            Button(dangerReasons.isEmpty ? "Запустить" : "Всё равно запустить", role: dangerReasons.isEmpty ? nil : .destructive, action: startRun)
         } message: {
-            Text(targetServers.map(\.name).joined(separator: ", "))
+            if dangerReasons.isEmpty {
+                Text(targetServers.map(\.name).joined(separator: ", "))
+            } else {
+                Text("Найдено: \(dangerReasons.joined(separator: "; ")). Серверы: \(targetServers.map(\.name).joined(separator: ", ")). Для проверки можно включить «Сначала на одном сервере».")
+            }
         }
         .confirmationDialog("Удалить сниппет?", isPresented: $confirmDelete, titleVisibility: .visible) {
             Button("Удалить", role: .destructive, action: deleteSnippet)
@@ -144,8 +156,16 @@ struct CommandsView: View {
                     Text("30 мин").tag(TimeInterval(1800))
                 }
                 .frame(width: 170)
+                if targetServers.count > 1 {
+                    Toggle("Сначала на одном сервере", isOn: $canaryFirst)
+                        .toggleStyle(.checkbox)
+                        .help("Команда выполнится на первом выбранном сервере; на остальных запустится только если там код возврата 0")
+                }
                 Spacer()
-                if runner?.isRunning == true { ProgressView().controlSize(.small) }
+                if runner?.isRunning == true {
+                    ProgressView().controlSize(.small)
+                    Button("Отменить всё") { runner?.cancelAll() }
+                }
                 Button {
                     if targetServers.count > 1 { confirmRun = true } else { startRun() }
                 } label: {
@@ -191,7 +211,8 @@ struct CommandsView: View {
         let configs = targetServers.map(\.config)
         let text = command
         let seconds = timeout
-        Task { await runner.run(text, on: configs, timeout: seconds) }
+        let mode: CommandRunner.Mode = canaryFirst && configs.count > 1 ? .canaryFirst : .all
+        Task { await runner.run(text, on: configs, timeout: seconds, mode: mode) }
     }
 
     private func saveSnippet() {
@@ -230,7 +251,7 @@ struct CommandResultsView: View {
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 10) {
                     ForEach(runner.items) { item in
-                        CommandResultCard(item: item)
+                        CommandResultCard(item: item) { runner.cancel(item.id) }
                     }
                 }
                 .padding(12)
@@ -241,6 +262,7 @@ struct CommandResultsView: View {
 
 struct CommandResultCard: View {
     let item: CommandRunItem
+    var onCancel: () -> Void = {}
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
@@ -254,6 +276,10 @@ struct CommandResultCard: View {
                         .font(.caption)
                         .foregroundStyle(result.succeeded ? Color.secondary : Color.red)
                 }
+                if item.state.isActive {
+                    Button("Отмена", action: onCancel)
+                        .buttonStyle(.borderless)
+                }
                 if let url = item.logURL {
                     Button {
                         NSWorkspace.shared.activateFileViewerSelecting([url])
@@ -265,8 +291,14 @@ struct CommandResultCard: View {
                 }
             }
             switch item.state {
+            case .queued:
+                Text("В очереди…").foregroundStyle(.secondary)
             case .running:
                 ProgressView().controlSize(.small)
+            case .cancelled:
+                Text("Отменено.").foregroundStyle(.secondary)
+            case .skipped(let reason):
+                Text(reason).foregroundStyle(.secondary)
             case .failed(let message):
                 Text(message).foregroundStyle(.red).textSelection(.enabled)
             case .finished(let result):
@@ -292,8 +324,12 @@ struct CommandResultCard: View {
     @ViewBuilder
     private var statusIcon: some View {
         switch item.state {
+        case .queued:
+            Image(systemName: "clock").foregroundStyle(.secondary)
         case .running:
             ProgressView().controlSize(.small)
+        case .cancelled, .skipped:
+            Image(systemName: "slash.circle").foregroundStyle(.secondary)
         case .failed:
             Image(systemName: "xmark.octagon.fill").foregroundStyle(.red)
         case .finished(let result):

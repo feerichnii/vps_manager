@@ -80,6 +80,122 @@ final class CommandRunnerTests: XCTestCase {
         await pool.disconnectAll()
     }
 
+    // MARK: Concurrency limit, cancellation, canary
+
+    private func makePool() -> SSHConnectionPool {
+        SSHConnectionPool(keyProvider: { _ in KeyMaterial(pem: TestKeys.ed25519PEM) })
+    }
+
+    func testConcurrencyLimitIsRespectedAndReached() async throws {
+        let pool = makePool()
+        let runner = CommandRunner(pool: pool, logStore: LogStore(root: logRoot), maxConcurrent: 2)
+        let marker = logRoot.appendingPathComponent("marks-\(UUID().uuidString).txt")
+        try FileManager.default.createDirectory(at: logRoot, withIntermediateDirectories: true)
+        let servers = try (0..<5).map { try server("S\($0)") }
+
+        await runner.run("echo start >> '\(marker.path)'; sleep 0.6; echo end >> '\(marker.path)'", on: servers, timeout: 30)
+
+        for item in runner.items {
+            guard case .finished(let result) = item.state else { return XCTFail("not finished: \(item.state)") }
+            XCTAssertTrue(result.succeeded)
+        }
+        var running = 0, peak = 0
+        for line in try String(contentsOf: marker, encoding: .utf8).split(separator: "\n") {
+            running += line == "start" ? 1 : -1
+            peak = max(peak, running)
+        }
+        XCTAssertEqual(peak, 2, "exactly the configured number of servers may run at once")
+        await pool.disconnectAll()
+    }
+
+    func testCancelAllStopsRunningAndQueuedServers() async throws {
+        let pool = makePool()
+        let runner = CommandRunner(pool: pool, logStore: LogStore(root: logRoot), maxConcurrent: 2)
+        let servers = try (0..<4).map { try server("C\($0)") }
+
+        let started = Date()
+        let run = Task { await runner.run("sleep 30", on: servers, timeout: 60) }
+        try await Task.sleep(for: .milliseconds(1500))
+        runner.cancelAll()
+        await run.value
+
+        XCTAssertLessThan(Date().timeIntervalSince(started), 12, "cancelling must not wait for the 30 s command")
+        XCTAssertFalse(runner.isRunning)
+        for item in runner.items {
+            guard case .cancelled = item.state else { return XCTFail("\(item.server.name): \(item.state)") }
+        }
+        await pool.disconnectAll()
+    }
+
+    func testCancellingOneServerLeavesOthersRunning() async throws {
+        let pool = makePool()
+        let runner = CommandRunner(pool: pool, logStore: LogStore(root: logRoot))
+        let slow = try server("Slow")
+        let quick = try server("Quick")
+
+        let both = Task { await runner.run("sleep 20", on: [slow, quick], timeout: 60) }
+        try await Task.sleep(for: .milliseconds(1500))
+        let slowID = try XCTUnwrap(runner.items.first { $0.server.name == "Slow" }?.id)
+        runner.cancel(slowID)
+        try await Task.sleep(for: .milliseconds(500))
+        guard case .cancelled = runner.items.first(where: { $0.id == slowID })!.state else {
+            runner.cancelAll(); await both.value
+            return XCTFail("the cancelled server must be marked cancelled")
+        }
+        XCTAssertTrue(runner.isRunning, "the other server is still running")
+        runner.cancelAll()
+        await both.value
+        await pool.disconnectAll()
+    }
+
+    func testCanaryFailureSkipsTheRest() async throws {
+        let pool = makePool()
+        let store = LogStore(root: logRoot)
+        let runner = CommandRunner(pool: pool, logStore: store)
+        let first = try server("First")
+        let second = try server("Second")
+
+        await runner.run("exit 3", on: [first, second], timeout: 20, mode: .canaryFirst)
+
+        guard case .finished(let result) = runner.items[0].state else { return XCTFail("canary must run") }
+        XCTAssertEqual(result.exitCode, 3)
+        guard case .skipped = runner.items[1].state else { return XCTFail("second must be skipped: \(runner.items[1].state)") }
+        XCTAssertTrue(store.list(for: second).isEmpty, "a skipped server produces no log")
+        await pool.disconnectAll()
+    }
+
+    func testCanarySuccessContinuesOnTheRest() async throws {
+        let pool = makePool()
+        let runner = CommandRunner(pool: pool, logStore: LogStore(root: logRoot))
+        let servers = try (0..<3).map { try server("K\($0)") }
+
+        await runner.run("echo fine", on: servers, timeout: 20, mode: .canaryFirst)
+
+        for item in runner.items {
+            guard case .finished(let result) = item.state else { return XCTFail("\(item.server.name): \(item.state)") }
+            XCTAssertTrue(result.stdout.contains("fine"))
+        }
+        await pool.disconnectAll()
+    }
+
+    func testDangerousCommandDetection() {
+        let dangerous = [
+            "rm -rf /var/www", "sudo rm -fr /tmp/x", "rm -r --force /srv", "reboot", "sudo shutdown -h now",
+            "mkfs.ext4 /dev/sdb1", "dd if=/dev/zero of=/dev/sda", "systemctl stop sshd", "systemctl disable ssh",
+            "iptables -F", "iptables -t nat --flush", ":(){ :|:& };:",
+        ]
+        for command in dangerous {
+            XCTAssertFalse(DangerousCommand.reasons(in: command).isEmpty, "should flag: \(command)")
+        }
+        let harmless = [
+            "ls -la", "rm old.log", "uptime", "systemctl restart nginx", "docker ps", "df -h",
+            "iptables -L", "echo done", "journalctl -u sshd -n 50", "rm -f /tmp/lock",
+        ]
+        for command in harmless {
+            XCTAssertTrue(DangerousCommand.reasons(in: command).isEmpty, "should not flag: \(command)")
+        }
+    }
+
     func testSeederInsertsOnceOnly() throws {
         let container = try ModelContainer(
             for: CommandSnippet.self,
