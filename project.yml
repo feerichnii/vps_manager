@@ -72,6 +72,8 @@ targets:
         product: NIO
       - package: swift-nio
         product: NIOCore
+      - package: swift-nio
+        product: NIOConcurrencyHelpers
       - package: swift-crypto
         product: Crypto
     info:
