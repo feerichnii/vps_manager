@@ -105,8 +105,9 @@ final class TunnelEngine: @unchecked Sendable {
 
         return inbound.eventLoop.makeFutureWithTask {
             _ = try await connection.client.createDirectTCPIPChannel(using: target) { remote in
-                // Runs on the shared loop when the SSH channel is created: glue both sides before any byte flows.
-                guard remote.eventLoop.inEventLoop else {
+                // Runs on the SSH channel's loop when it is created. The glue needs both channels on one loop, which
+                // holds because the SSH connection was opened on `group` (one thread) together with the listener.
+                guard inbound.eventLoop.inEventLoop else {
                     return remote.eventLoop.makeFailedFuture(TunnelError.notConnected)
                 }
                 let (local, forwarded) = TunnelGlueHandler.matchedPair()
@@ -118,9 +119,9 @@ final class TunnelEngine: @unchecked Sendable {
                 }
                 return remote.eventLoop.makeSucceededVoidFuture()
             }
-        }.flatMapError { error in
-            inbound.close().flatMapThrowing { throw error }
-        }.map {
+        }.flatMapError { error -> EventLoopFuture<Void> in
+            inbound.close().flatMapThrowing { _ -> Void in throw error }
+        }.map { _ -> Void in
             // autoRead is off until the glue is in place; start reading now.
             inbound.read()
         }
