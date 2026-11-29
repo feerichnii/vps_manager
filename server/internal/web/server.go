@@ -18,11 +18,11 @@ import (
 	"sync"
 	"time"
 
-	"github.com/feerichnii/route_to_hell/internal/apply"
-	"github.com/feerichnii/route_to_hell/internal/node"
-	"github.com/feerichnii/route_to_hell/internal/render"
-	"github.com/feerichnii/route_to_hell/internal/rules"
-	"github.com/feerichnii/route_to_hell/internal/system"
+	"github.com/feerichnii/vps_manager/server/internal/apply"
+	"github.com/feerichnii/vps_manager/server/internal/node"
+	"github.com/feerichnii/vps_manager/server/internal/render"
+	"github.com/feerichnii/vps_manager/server/internal/rules"
+	"github.com/feerichnii/vps_manager/server/internal/system"
 )
 
 //go:embed templates/index.html

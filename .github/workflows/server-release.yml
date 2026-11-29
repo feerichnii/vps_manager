@@ -1,11 +1,17 @@
-name: release
+# Отдельный выпуск rulesd для ручной установки без приложения.
+# Приложение не зависит от этих релизов: rulesd встраивается в бандл при сборке (make server).
+name: Server release
 
 on:
   push:
-    tags: ["v*"]
+    tags: ["server-v*"]
 
 permissions:
   contents: read
+
+defaults:
+  run:
+    working-directory: server
 
 jobs:
   test:
@@ -14,7 +20,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
         with:
-          go-version-file: go.mod
+          go-version-file: server/go.mod
       - run: go vet ./...
       - run: command -v /usr/sbin/sshd >/dev/null || sudo apt-get install -y openssh-server
       - run: go test -count=1 ./...
@@ -28,14 +34,14 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
         with:
-          go-version-file: go.mod
+          go-version-file: server/go.mod
       - name: сборка
         env:
           CGO_ENABLED: "0"
           GOOS: linux
         run: |
           set -euo pipefail
-          version="${GITHUB_REF_NAME}"
+          version="${GITHUB_REF_NAME#server-}"
           mkdir dist
           for arch in amd64 arm64; do
             GOARCH="$arch" go build -trimpath -ldflags "-s -w -X main.version=${version}" -o "dist/rulesd_linux_${arch}" ./cmd/rulesd
@@ -46,7 +52,7 @@ jobs:
           set -euo pipefail
           out="$(./dist/rulesd_linux_amd64 version --json --root "$(mktemp -d)")"
           echo "$out"
-          echo "$out" | grep -q "\"rulesd\": \"${GITHUB_REF_NAME}\""
+          echo "$out" | grep -q "\"rulesd\": \"${GITHUB_REF_NAME#server-}\""
       - name: публикация релиза
         env:
           GH_TOKEN: ${{ github.token }}

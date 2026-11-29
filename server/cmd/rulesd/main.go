@@ -4,7 +4,7 @@ package main
 import (
 	"os"
 
-	"github.com/feerichnii/route_to_hell/internal/cli"
+	"github.com/feerichnii/vps_manager/server/internal/cli"
 )
 
 // version подставляется при сборке: -ldflags "-X main.version=v0.3.0".

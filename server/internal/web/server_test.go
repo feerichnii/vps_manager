@@ -9,8 +9,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/feerichnii/route_to_hell/internal/node"
-	"github.com/feerichnii/route_to_hell/internal/rules"
+	"github.com/feerichnii/vps_manager/server/internal/node"
+	"github.com/feerichnii/vps_manager/server/internal/rules"
 )
 
 func testEnv(k string) string {

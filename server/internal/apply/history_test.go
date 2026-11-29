@@ -6,7 +6,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/feerichnii/route_to_hell/internal/rules"
+	"github.com/feerichnii/vps_manager/server/internal/rules"
 )
 
 func ruleSet(host string) *rules.File {

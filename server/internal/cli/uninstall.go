@@ -5,10 +5,10 @@ import (
 	"path/filepath"
 	"strings"
 
-	"github.com/feerichnii/route_to_hell/internal/apperr"
-	"github.com/feerichnii/route_to_hell/internal/paths"
-	"github.com/feerichnii/route_to_hell/internal/system"
-	"github.com/feerichnii/route_to_hell/internal/units"
+	"github.com/feerichnii/vps_manager/server/internal/apperr"
+	"github.com/feerichnii/vps_manager/server/internal/paths"
+	"github.com/feerichnii/vps_manager/server/internal/system"
+	"github.com/feerichnii/vps_manager/server/internal/units"
 )
 
 type uninstallResult struct {

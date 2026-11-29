@@ -9,7 +9,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/feerichnii/route_to_hell/internal/paths"
+	"github.com/feerichnii/vps_manager/server/internal/paths"
 )
 
 type installEnv struct {

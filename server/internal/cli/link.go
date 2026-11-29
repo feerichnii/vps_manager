@@ -8,13 +8,13 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/feerichnii/route_to_hell/internal/apperr"
-	"github.com/feerichnii/route_to_hell/internal/fsutil"
-	"github.com/feerichnii/route_to_hell/internal/node"
-	"github.com/feerichnii/route_to_hell/internal/paths"
-	"github.com/feerichnii/route_to_hell/internal/rules"
-	"github.com/feerichnii/route_to_hell/internal/sshkeys"
-	"github.com/feerichnii/route_to_hell/internal/system"
+	"github.com/feerichnii/vps_manager/server/internal/apperr"
+	"github.com/feerichnii/vps_manager/server/internal/fsutil"
+	"github.com/feerichnii/vps_manager/server/internal/node"
+	"github.com/feerichnii/vps_manager/server/internal/paths"
+	"github.com/feerichnii/vps_manager/server/internal/rules"
+	"github.com/feerichnii/vps_manager/server/internal/sshkeys"
+	"github.com/feerichnii/vps_manager/server/internal/system"
 )
 
 func dispatchLink(ctx *Context, args []string) (any, error) {

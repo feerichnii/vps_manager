@@ -5,12 +5,12 @@ import (
 	"os"
 	"time"
 
-	"github.com/feerichnii/route_to_hell/internal/apperr"
-	"github.com/feerichnii/route_to_hell/internal/mihomoapi"
-	"github.com/feerichnii/route_to_hell/internal/paths"
-	"github.com/feerichnii/route_to_hell/internal/rules"
-	"github.com/feerichnii/route_to_hell/internal/sshkeys"
-	"github.com/feerichnii/route_to_hell/internal/system"
+	"github.com/feerichnii/vps_manager/server/internal/apperr"
+	"github.com/feerichnii/vps_manager/server/internal/mihomoapi"
+	"github.com/feerichnii/vps_manager/server/internal/paths"
+	"github.com/feerichnii/vps_manager/server/internal/rules"
+	"github.com/feerichnii/vps_manager/server/internal/sshkeys"
+	"github.com/feerichnii/vps_manager/server/internal/system"
 )
 
 type mihomoStatus struct {

@@ -4,10 +4,10 @@ import (
 	"errors"
 	"os"
 
-	"github.com/feerichnii/route_to_hell/internal/apperr"
-	"github.com/feerichnii/route_to_hell/internal/apply"
-	"github.com/feerichnii/route_to_hell/internal/render"
-	"github.com/feerichnii/route_to_hell/internal/rules"
+	"github.com/feerichnii/vps_manager/server/internal/apperr"
+	"github.com/feerichnii/vps_manager/server/internal/apply"
+	"github.com/feerichnii/vps_manager/server/internal/render"
+	"github.com/feerichnii/vps_manager/server/internal/rules"
 )
 
 type defaultChange struct {

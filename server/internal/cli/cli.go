@@ -10,9 +10,9 @@ import (
 	"strings"
 	"time"
 
-	"github.com/feerichnii/route_to_hell/internal/apperr"
-	"github.com/feerichnii/route_to_hell/internal/envfile"
-	"github.com/feerichnii/route_to_hell/internal/paths"
+	"github.com/feerichnii/vps_manager/server/internal/apperr"
+	"github.com/feerichnii/vps_manager/server/internal/envfile"
+	"github.com/feerichnii/vps_manager/server/internal/paths"
 )
 
 // APIVersion растёт при несовместимых изменениях формата ответов.
@@ -167,6 +167,8 @@ func dispatch(ctx *Context, cmd string, args []string) (any, error) {
 		return cmdInstall(ctx, args)
 	case "uninstall":
 		return cmdUninstall(ctx, args)
+	case "secret":
+		return dispatchSecret(ctx, args)
 	case "help", "-h", "--help":
 		return nil, usageError{usageText}
 	}
@@ -200,6 +202,7 @@ const usageText = `rulesd <команда> [--json]
   uninstall [--purge]
   link keygen | link authorize --name N --public-key KEY | link revoke --name N
   link add --name N --host H --host-key-file F [...] | link remove --name N
+  secret status | secret set --name PROXY_URL --file F | secret unset --name PROXY_URL
   status
   serve   (устаревший веб-интерфейс)`
 

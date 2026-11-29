@@ -15,7 +15,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/feerichnii/route_to_hell/internal/paths"
+	"github.com/feerichnii/vps_manager/server/internal/paths"
 )
 
 func echoServer(t *testing.T) int {

@@ -9,8 +9,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/feerichnii/route_to_hell/internal/rules"
-	"github.com/feerichnii/route_to_hell/internal/web"
+	"github.com/feerichnii/vps_manager/server/internal/rules"
+	"github.com/feerichnii/vps_manager/server/internal/web"
 )
 
 // runServe — прежний веб-интерфейс; уходит вместе с пакетом web, когда редактор переедет в приложение.

@@ -13,8 +13,8 @@ import (
 
 	"gopkg.in/yaml.v3"
 
-	"github.com/feerichnii/route_to_hell/internal/fsutil"
-	"github.com/feerichnii/route_to_hell/internal/paths"
+	"github.com/feerichnii/vps_manager/server/internal/fsutil"
+	"github.com/feerichnii/vps_manager/server/internal/paths"
 )
 
 type Role string

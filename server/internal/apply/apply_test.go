@@ -10,9 +10,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/feerichnii/route_to_hell/internal/apperr"
-	"github.com/feerichnii/route_to_hell/internal/node"
-	"github.com/feerichnii/route_to_hell/internal/rules"
+	"github.com/feerichnii/vps_manager/server/internal/apperr"
+	"github.com/feerichnii/vps_manager/server/internal/node"
+	"github.com/feerichnii/vps_manager/server/internal/rules"
 )
 
 func testNode() *node.Node {

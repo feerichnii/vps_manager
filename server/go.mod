@@ -1,4 +1,4 @@
-module github.com/feerichnii/route_to_hell
+module github.com/feerichnii/vps_manager/server
 
 go 1.27.1
 

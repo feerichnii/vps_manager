@@ -1,6 +1,6 @@
 [Unit]
 Description=selfvpn: mihomo (data plane)
-Documentation=https://github.com/feerichnii/route_to_hell
+Documentation=https://github.com/feerichnii/vps_manager/server
 After=network-online.target
 Wants=network-online.target
 StartLimitIntervalSec=0

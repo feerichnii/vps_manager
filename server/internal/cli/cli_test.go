@@ -9,7 +9,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/feerichnii/route_to_hell/internal/paths"
+	"github.com/feerichnii/vps_manager/server/internal/paths"
 )
 
 var update = flag.Bool("update", false, "обновить golden-файлы")

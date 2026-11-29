@@ -12,11 +12,11 @@ import (
 	"testing"
 	"time"
 
-	"github.com/feerichnii/route_to_hell/internal/apply"
-	"github.com/feerichnii/route_to_hell/internal/node"
-	"github.com/feerichnii/route_to_hell/internal/paths"
-	"github.com/feerichnii/route_to_hell/internal/render"
-	"github.com/feerichnii/route_to_hell/internal/rules"
+	"github.com/feerichnii/vps_manager/server/internal/apply"
+	"github.com/feerichnii/vps_manager/server/internal/node"
+	"github.com/feerichnii/vps_manager/server/internal/paths"
+	"github.com/feerichnii/vps_manager/server/internal/render"
+	"github.com/feerichnii/vps_manager/server/internal/rules"
 )
 
 func revisionOf(t *testing.T, root string) string {
