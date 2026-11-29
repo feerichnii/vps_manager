@@ -21,43 +21,408 @@ extension View {
     }
 }
 
-struct SectionCard<Content: View>: View {
-    let title: String
-    @ViewBuilder var content: Content
+// MARK: - Design tokens
 
-    var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            Text(title)
-                .font(.headline)
-                .foregroundStyle(.primary)
-            content
+/// Shared metrics so every panel, card and banner looks the same.
+enum Theme {
+    static let cornerRadius: CGFloat = 12
+    static let panelPadding: CGFloat = 16
+    /// Gap between panels on a screen.
+    static let spacing: CGFloat = 16
+    /// Gap between cards inside a grid.
+    static let gridSpacing: CGFloat = 12
+    static let cardHeight: CGFloat = 112
+    /// Neutral accent for icons and chart series. Explicit blue (not the system accent) keeps palettes predictable.
+    static let accent = Color.blue
+}
+
+/// Semantic state of a metric or object: green = normal, orange = warning, red = problem, gray = no data.
+enum Health: Equatable, Sendable {
+    case normal, warning, critical, neutral
+
+    var color: Color {
+        switch self {
+        case .normal: .green
+        case .warning: .orange
+        case .critical: .red
+        case .neutral: .secondary
         }
-        .padding(16)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 14))
-        .overlay {
-            RoundedRectangle(cornerRadius: 14)
-                .strokeBorder(.white.opacity(0.08), lineWidth: 1)
+    }
+
+    var symbol: String {
+        switch self {
+        case .normal: "checkmark.circle.fill"
+        case .warning: "exclamationmark.triangle.fill"
+        case .critical: "xmark.octagon.fill"
+        case .neutral: "circle.dashed"
+        }
+    }
+
+    /// Resource usage: 75% and above is a warning, 90% and above is a problem.
+    static func usage(_ percent: Double) -> Health {
+        percent >= 90 ? .critical : percent >= 75 ? .warning : .normal
+    }
+}
+
+extension ServerStatus {
+    var health: Health {
+        switch self {
+        case .unknown: .neutral
+        case .online: .normal
+        case .offline(_, let hostReachable): hostReachable ? .warning : .critical
         }
     }
 }
 
+// MARK: - Panels
+
+private struct PanelModifier: ViewModifier {
+    let tint: Color?
+    let padding: CGFloat
+
+    func body(content: Content) -> some View {
+        let shape = RoundedRectangle(cornerRadius: Theme.cornerRadius, style: .continuous)
+        content
+            .padding(padding)
+            .background(.regularMaterial, in: shape)
+            .background {
+                if let tint { shape.fill(tint.opacity(0.07)) }
+            }
+            .overlay {
+                shape.strokeBorder(tint?.opacity(0.30) ?? Color(nsColor: .separatorColor), lineWidth: 1)
+            }
+    }
+}
+
+extension View {
+    /// The one panel style used on every screen: same radius, padding and a thin border.
+    /// `tint` colors the border and background subtly (for warnings and problems).
+    func panel(tint: Color? = nil, padding: CGFloat = Theme.panelPadding) -> some View {
+        modifier(PanelModifier(tint: tint, padding: padding))
+    }
+}
+
+struct SectionCard<Content: View>: View {
+    let title: String
+    var systemImage: String?
+    var tint: Color?
+    @ViewBuilder var content: Content
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Label {
+                Text(title).font(.headline)
+            } icon: {
+                if let systemImage {
+                    Image(systemName: systemImage).foregroundStyle(tint ?? Theme.accent)
+                }
+            }
+            .labelStyle(SectionTitleLabelStyle(hasIcon: systemImage != nil))
+            content
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .panel(tint: tint)
+    }
+}
+
+private struct SectionTitleLabelStyle: LabelStyle {
+    let hasIcon: Bool
+
+    func makeBody(configuration: Configuration) -> some View {
+        HStack(spacing: 8) {
+            if hasIcon { configuration.icon }
+            configuration.title
+        }
+    }
+}
+
+/// Full-width message with a state icon, used for server status and warnings.
+struct NoticeBanner<Trailing: View>: View {
+    let health: Health
+    let title: String
+    var message: String?
+    var systemImage: String?
+    @ViewBuilder var trailing: Trailing
+
+    var body: some View {
+        HStack(alignment: .center, spacing: 12) {
+            Image(systemName: systemImage ?? health.symbol)
+                .font(.title3)
+                .foregroundStyle(health.color)
+                .frame(width: 26)
+            VStack(alignment: .leading, spacing: 3) {
+                Text(title).font(.headline)
+                if let message {
+                    Text(message)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(3)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            Spacer(minLength: 12)
+            trailing
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .panel(tint: health == .neutral ? nil : health.color)
+    }
+}
+
+extension NoticeBanner where Trailing == EmptyView {
+    init(health: Health, title: String, message: String? = nil, systemImage: String? = nil) {
+        self.init(health: health, title: title, message: message, systemImage: systemImage) { EmptyView() }
+    }
+}
+
+/// Metric card. Every card has the same height and layout, so grids stay even.
+struct MetricCard: View {
+    let title: String
+    let systemImage: String
+    let value: String
+    var detail: String?
+    /// 0...1, shown as a bar colored by `health`.
+    var progress: Double?
+    var health: Health = .neutral
+    /// Icon color; defaults to the neutral accent and switches to the state color on warnings/problems.
+    var iconTint: Color?
+
+    private static let padding: CGFloat = 14
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 6) {
+                Image(systemName: systemImage)
+                    .font(.callout.weight(.medium))
+                    .foregroundStyle(resolvedIconTint)
+                    .frame(width: 18)
+                Text(title)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+            Text(value)
+                .font(.title2.monospacedDigit().weight(.semibold))
+                .lineLimit(1)
+                .minimumScaleFactor(0.7)
+            Group {
+                if let progress {
+                    HealthBar(value: progress, health: health)
+                } else {
+                    Color.clear
+                }
+            }
+            .frame(height: 6)
+            Text(detail ?? " ")
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .frame(height: Theme.cardHeight - 2 * Self.padding, alignment: .topLeading)
+        .panel(padding: Self.padding)
+        .accessibilityElement(children: .combine)
+    }
+
+    private var resolvedIconTint: Color {
+        switch health {
+        case .warning, .critical: health.color
+        default: iconTint ?? Theme.accent
+        }
+    }
+}
+
+/// Slim progress bar colored by state. Drawn by hand so the color is the same in active and inactive windows.
+struct HealthBar: View {
+    let value: Double
+    let health: Health
+
+    var body: some View {
+        let fraction = min(1, max(0, value))
+        GeometryReader { proxy in
+            ZStack(alignment: .leading) {
+                Capsule().fill(Color.primary.opacity(0.12))
+                if fraction > 0 {
+                    Capsule()
+                        .fill(health == .neutral ? Theme.accent : health.color)
+                        .frame(width: max(proxy.size.height, proxy.size.width * fraction))
+                }
+            }
+        }
+        .frame(height: 6)
+        .accessibilityElement()
+        .accessibilityValue(Text(Format.percent(fraction * 100)))
+    }
+}
+
+/// Small rounded label with a state dot. Text stays primary for contrast on both themes.
+struct StatusPill: View {
+    let text: String
+    let health: Health
+
+    var body: some View {
+        HStack(spacing: 5) {
+            Circle().fill(health.color).frame(width: 6, height: 6)
+            Text(text).font(.caption.weight(.medium))
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 2)
+        .background(health.color.opacity(0.16), in: Capsule())
+        .foregroundStyle(.primary)
+    }
+}
+
+struct StatusDot: View {
+    let status: ServerStatus
+    var monitored = true
+
+    var body: some View {
+        Circle()
+            .fill(monitored ? status.health.color : Color.secondary.opacity(0.5))
+            .frame(width: 9, height: 9)
+            .help(help)
+    }
+
+    private var help: String {
+        guard monitored else { return "Мониторинг выключен" }
+        switch status {
+        case .unknown: return "Нет данных"
+        case .online: return "Онлайн"
+        case .offline(let reason, let reachable):
+            return (reachable ? "Хост отвечает, но SSH недоступен: " : "Хост недоступен: ") + reason
+        }
+    }
+}
+
+/// One line of status text with a state icon; text stays primary so it is readable on both themes.
+struct StateRow: View {
+    let health: Health
+    let text: String
+    var symbol: String?
+
+    var body: some View {
+        Label {
+            Text(text)
+        } icon: {
+            Image(systemName: symbol ?? health.symbol).foregroundStyle(health.color)
+        }
+    }
+}
+
+/// Centered explanation for an empty or unavailable section.
+struct PanelEmptyState<Actions: View>: View {
+    let title: String
+    let message: String
+    let systemImage: String
+    var health: Health = .neutral
+    @ViewBuilder var actions: Actions
+
+    var body: some View {
+        VStack(spacing: 8) {
+            Image(systemName: systemImage)
+                .font(.system(size: 30, weight: .regular))
+                .foregroundStyle(health == .neutral ? Color.secondary : health.color)
+                .padding(.bottom, 2)
+            Text(title).font(.headline)
+            Text(message)
+                .font(.callout)
+                .foregroundStyle(.secondary)
+                .multilineTextAlignment(.center)
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: 420)
+            actions
+        }
+        .frame(maxWidth: .infinity)
+        .padding(.vertical, 18)
+    }
+}
+
+extension PanelEmptyState where Actions == EmptyView {
+    init(title: String, message: String, systemImage: String, health: Health = .neutral) {
+        self.init(title: title, message: message, systemImage: systemImage, health: health) { EmptyView() }
+    }
+}
+
+// MARK: - Action buttons
+
+enum ActionTone {
+    case neutral, start, stop
+
+    var tint: Color? {
+        switch self {
+        case .neutral: nil
+        case .start: Health.normal.color
+        case .stop: Health.critical.color
+        }
+    }
+}
+
+/// Compact bordered button: restrained green for starting, red for stopping, neutral otherwise.
+struct ToneButton: View {
+    let title: String
+    let systemImage: String
+    var tone: ActionTone = .neutral
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            Label(title, systemImage: systemImage)
+        }
+        .buttonStyle(ToneButtonStyle(tint: tone.tint))
+    }
+}
+
+/// Small rounded button. A tint colors the label and adds a faint fill and border; without one it stays neutral.
+struct ToneButtonStyle: ButtonStyle {
+    let tint: Color?
+    @Environment(\.isEnabled) private var isEnabled
+
+    func makeBody(configuration: Configuration) -> some View {
+        let shape = RoundedRectangle(cornerRadius: 6, style: .continuous)
+        configuration.label
+            .font(.caption.weight(.medium))
+            .labelStyle(.titleAndIcon)
+            .foregroundStyle(tint ?? Color.primary)
+            .padding(.horizontal, 9)
+            .padding(.vertical, 4)
+            .background(shape.fill((tint ?? Color.primary).opacity(configuration.isPressed ? 0.22 : 0.09)))
+            .overlay(shape.strokeBorder((tint ?? Color.primary).opacity(tint == nil ? 0.18 : 0.35), lineWidth: 0.5))
+            .opacity(isEnabled ? 1 : 0.45)
+            .contentShape(shape)
+    }
+}
+
+// MARK: - Formatting
+
 enum Format {
-    // `ByteCountFormatter` prints "Zero KB" for 0, so zero is handled explicitly.
+    private static let ru = Locale(identifier: "ru_RU")
+
+    /// Binary units with Russian names (`ByteCountFormatter` follows the system language and prints "Zero KB").
     static func bytes(_ value: UInt64) -> String {
-        if value == 0 { return "0 Б" }
-        return ByteCountFormatter.string(fromByteCount: Int64(clamping: value), countStyle: .binary)
+        let units = ["Б", "КБ", "МБ", "ГБ", "ТБ", "ПБ"]
+        var scaled = Double(value)
+        var index = 0
+        while scaled >= 1024, index < units.count - 1 {
+            scaled /= 1024
+            index += 1
+        }
+        if index == 0 { return "\(value) Б" }
+        return decimal(scaled, fractionDigits: scaled < 10 ? 1 : 0) + " " + units[index]
     }
 
     static func rate(_ bytesPerSecond: Double?) -> String {
         guard let bytesPerSecond else { return "—" }
-        if bytesPerSecond < 1 { return "0 Б/с" }
-        return ByteCountFormatter.string(fromByteCount: Int64(bytesPerSecond), countStyle: .binary) + "/с"
+        guard bytesPerSecond.isFinite, bytesPerSecond >= 1 else { return "0 Б/с" }
+        return bytes(UInt64(min(bytesPerSecond, Double(UInt64.max / 2)))) + "/с"
     }
 
     static func percent(_ value: Double?) -> String {
         guard let value else { return "—" }
         return String(format: "%.0f%%", value)
+    }
+
+    /// Number with a Russian decimal comma.
+    static func decimal(_ value: Double, fractionDigits: Int) -> String {
+        String(format: "%.\(fractionDigits)f", locale: ru, value)
     }
 
     static func uptime(_ seconds: TimeInterval) -> String {
@@ -68,5 +433,17 @@ enum Format {
         if days > 0 { return "\(days) д \(hours) ч" }
         if hours > 0 { return "\(hours) ч \(minutes) мин" }
         return "\(minutes) мин"
+    }
+
+    /// Russian plural form: 1 день, 2 дня, 5 дней.
+    static func plural(_ n: Int, _ one: String, _ few: String, _ many: String) -> String {
+        let mod100 = abs(n) % 100
+        let mod10 = abs(n) % 10
+        if mod100 >= 11, mod100 <= 14 { return many }
+        switch mod10 {
+        case 1: return one
+        case 2...4: return few
+        default: return many
+        }
     }
 }

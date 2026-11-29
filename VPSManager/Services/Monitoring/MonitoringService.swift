@@ -35,6 +35,8 @@ final class MonitoringService {
     @ObservationIgnored var onTick: ((ServerConfig, ServerMonitorState) -> Void)?
 
     @ObservationIgnored private let pool: SSHConnectionPool
+    /// Demo mode: no SSH polling, states are injected by `DemoData`.
+    @ObservationIgnored private let isDemo: Bool
     @ObservationIgnored private let probe: @Sendable (String, Int) async -> Bool
     @ObservationIgnored private var configs: [UUID: ServerConfig] = [:]
     @ObservationIgnored private var identities: [UUID: Identity] = [:]
@@ -53,10 +55,18 @@ final class MonitoringService {
         pool: SSHConnectionPool,
         probe: @escaping @Sendable (String, Int) async -> Bool = { host, port in
             await ReachabilityProbe.isReachable(host: host, port: port)
-        }
+        },
+        demo: Bool = false
     ) {
         self.pool = pool
         self.probe = probe
+        self.isDemo = demo
+    }
+
+    /// Demo mode only: sets the state shown for a server without touching the network.
+    func injectDemoState(_ state: ServerMonitorState, for id: UUID) {
+        guard isDemo else { return }
+        states[id] = state
     }
 
     func state(for id: UUID) -> ServerMonitorState {
@@ -69,6 +79,7 @@ final class MonitoringService {
 
     /// Reconciles running loops with the current list of servers.
     func sync(with servers: [ServerConfig]) {
+        guard !isDemo else { return }
         let wanted = Dictionary(uniqueKeysWithValues: servers.map { ($0.id, $0) })
 
         for id in tasks.keys where wanted[id]?.monitoringEnabled != true {

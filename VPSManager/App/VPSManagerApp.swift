@@ -9,9 +9,15 @@ struct VPSManagerApp: App {
     init() {
         let schema = Schema([Server.self, SSHKeyRecord.self, CommandSnippet.self, AlertRule.self])
         do {
-            let container = try ModelContainer(for: schema)
+            // `--demo`: in-memory store with fake servers, so the UI can be reviewed without touching real data.
+            let demo = DemoData.isEnabled
+            let configuration = demo ? ModelConfiguration(isStoredInMemoryOnly: true) : ModelConfiguration()
+            let container = try ModelContainer(for: schema, configurations: configuration)
+            if demo { DemoData.seed(container.mainContext) }
+            let services = AppServices(container: container, demo: demo)
+            if demo { DemoData.populate(services.monitoring) }
             self.container = container
-            _services = State(initialValue: AppServices(container: container))
+            _services = State(initialValue: services)
         } catch {
             fatalError("Не удалось открыть хранилище SwiftData: \(error)")
         }

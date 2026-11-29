@@ -1,37 +1,6 @@
 import Charts
 import SwiftUI
 
-struct StatusDot: View {
-    let status: ServerStatus
-    var monitored = true
-
-    var body: some View {
-        Circle()
-            .fill(color)
-            .frame(width: 9, height: 9)
-            .help(help)
-    }
-
-    private var color: Color {
-        guard monitored else { return .gray.opacity(0.4) }
-        switch status {
-        case .unknown: return .gray
-        case .online: return .green
-        case .offline(_, let reachable): return reachable ? .orange : .red
-        }
-    }
-
-    private var help: String {
-        guard monitored else { return "Мониторинг выключен" }
-        switch status {
-        case .unknown: return "Нет данных"
-        case .online: return "Онлайн"
-        case .offline(let reason, let reachable):
-            return (reachable ? "Хост отвечает, но SSH недоступен: " : "Хост недоступен: ") + reason
-        }
-    }
-}
-
 struct OverviewView: View {
     @Environment(AppServices.self) private var services
     let server: Server
@@ -39,22 +8,24 @@ struct OverviewView: View {
     var body: some View {
         let state = services.monitoring.state(for: server.id)
         ScrollView {
-            VStack(alignment: .leading, spacing: 18) {
-                StatusBanner(server: server, state: state) {
+            VStack(alignment: .leading, spacing: Theme.spacing) {
+                StatusSummary(server: server, state: state) {
                     services.monitoring.refreshNow(server.id)
                 }
 
                 if !server.monitoringEnabled {
-                    ContentUnavailableView {
-                        Label("Мониторинг выключен", systemImage: "chart.xyaxis.line")
-                    } description: {
-                        Text("Приложение опрашивает сервер, пока оно запущено.")
-                    } actions: {
-                        Button("Включить мониторинг") { server.monitoringEnabled = true }
-                            .buttonStyle(.borderedProminent)
+                    SectionCard(title: "Мониторинг", systemImage: "chart.xyaxis.line") {
+                        PanelEmptyState(
+                            title: "Мониторинг выключен",
+                            message: "Приложение опрашивает сервер, пока оно запущено. Включите мониторинг, чтобы видеть нагрузку, диски и сеть.",
+                            systemImage: "chart.xyaxis.line"
+                        ) {
+                            Button("Включить мониторинг") { server.monitoringEnabled = true }
+                                .buttonStyle(.borderedProminent)
+                        }
                     }
                 } else if let latest = state.latest {
-                    MetricTiles(sample: latest)
+                    MetricGrid(sample: latest)
                     ChartsSection(history: state.history)
                     if !latest.disks.isEmpty { DisksSection(disks: latest.disks) }
                     ServicesSummary(state: state)
@@ -70,42 +41,34 @@ struct OverviewView: View {
 
 // MARK: - Status
 
-private struct StatusBanner: View {
+private struct StatusSummary: View {
     let server: Server
     let state: ServerMonitorState
     let refresh: () -> Void
 
     var body: some View {
-        HStack(spacing: 12) {
-            StatusDot(status: state.status, monitored: server.monitoringEnabled)
-                .frame(width: 12)
-            VStack(alignment: .leading, spacing: 3) {
-                Text(title)
-                    .font(.headline)
-                if let subtitle {
-                    Text(subtitle)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(2)
+        NoticeBanner(health: health, title: title, message: message, systemImage: symbol) {
+            HStack(spacing: 10) {
+                if state.isRefreshing { ProgressView().controlSize(.small) }
+                if server.monitoringEnabled {
+                    Button(action: refresh) {
+                        Label("Обновить", systemImage: "arrow.clockwise")
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
                 }
-            }
-            Spacer(minLength: 12)
-            if state.isRefreshing { ProgressView().controlSize(.small) }
-            if server.monitoringEnabled {
-                Button {
-                    refresh()
-                } label: {
-                    Label("Обновить", systemImage: "arrow.clockwise")
-                }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
             }
         }
-        .padding(14)
-        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 14))
-        .overlay {
-            RoundedRectangle(cornerRadius: 14)
-                .strokeBorder(statusColor.opacity(0.35), lineWidth: 1)
+    }
+
+    private var health: Health { server.monitoringEnabled ? state.status.health : .neutral }
+
+    private var symbol: String? {
+        guard server.monitoringEnabled else { return "pause.circle.fill" }
+        switch state.status {
+        case .unknown: return "clock"
+        case .online: return "checkmark.circle.fill"
+        case .offline(_, let reachable): return reachable ? "exclamationmark.triangle.fill" : "wifi.slash"
         }
     }
 
@@ -113,190 +76,217 @@ private struct StatusBanner: View {
         guard server.monitoringEnabled else { return "Мониторинг выключен" }
         switch state.status {
         case .unknown: return "Ожидание данных"
-        case .online: return "Онлайн"
+        case .online: return "Сервер онлайн"
         case .offline(_, let reachable): return reachable ? "SSH недоступен" : "Сервер недоступен"
         }
     }
 
-    private var statusColor: Color {
-        guard server.monitoringEnabled else { return .secondary }
-        switch state.status {
-        case .unknown: return .secondary
-        case .online: return .green
-        case .offline(_, let reachable): return reachable ? .orange : .red
-        }
-    }
-
-    private var subtitle: String? {
+    private var message: String? {
         guard server.monitoringEnabled else { return nil }
         switch state.status {
         case .offline(let reason, let reachable):
-            let prefix = reachable ? "Порт отвечает, но подключиться по SSH не удалось" : "Порт не отвечает"
-            var text = "\(prefix): \(reason)"
+            var text = reachable ? "Порт отвечает, но подключиться по SSH не удалось: \(reason)" : "Порт не отвечает: \(reason)"
             if let since = state.offlineSince {
                 text += " · с \(since.formatted(date: .omitted, time: .standard))"
             }
+            if state.latest != nil { text += ". Ниже — последние известные данные." }
             return text
         default:
-            if let last = state.lastUpdate {
-                return "Обновлено в \(last.formatted(date: .omitted, time: .standard)) · каждые \(server.monitoringInterval) с"
-            }
-            return nil
+            guard let last = state.lastUpdate else { return nil }
+            return "Обновлено в \(last.formatted(date: .omitted, time: .standard)) · опрос каждые \(server.monitoringInterval) с"
         }
     }
 }
 
-// MARK: - Tiles
+// MARK: - Metric cards
 
-private struct MetricTiles: View {
+private struct MetricGrid: View {
     let sample: MetricsSample
 
     var body: some View {
-        LazyVGrid(columns: [GridItem(.adaptive(minimum: 170), spacing: 12)], spacing: 12) {
-            Tile(title: "CPU", systemImage: "cpu", value: Format.percent(sample.cpuPercent), progress: sample.cpuPercent.map { $0 / 100 }, tint: .blue)
-            Tile(
+        LazyVGrid(
+            columns: [GridItem(.adaptive(minimum: 220), spacing: Theme.gridSpacing)],
+            spacing: Theme.gridSpacing
+        ) {
+            MetricCard(
+                title: "Процессор",
+                systemImage: "cpu",
+                value: Format.percent(sample.cpuPercent),
+                detail: "за последний интервал",
+                progress: sample.cpuPercent.map { $0 / 100 },
+                health: sample.cpuPercent.map(Health.usage) ?? .neutral
+            )
+            MetricCard(
                 title: "Память",
                 systemImage: "memorychip",
                 value: Format.percent(sample.memPercent),
                 detail: "\(Format.bytes(sample.memUsed)) из \(Format.bytes(sample.memTotal))",
                 progress: sample.memPercent / 100,
-                tint: .green
+                health: .usage(sample.memPercent)
             )
-            Tile(
+            if sample.swapTotal > 0 {
+                let swapPercent = Double(sample.swapUsed) / Double(sample.swapTotal) * 100
+                MetricCard(
+                    title: "Подкачка",
+                    systemImage: "square.stack.3d.up",
+                    value: Format.percent(swapPercent),
+                    detail: "\(Format.bytes(sample.swapUsed)) из \(Format.bytes(sample.swapTotal))",
+                    progress: swapPercent / 100,
+                    health: .usage(swapPercent)
+                )
+            }
+            MetricCard(
                 title: "Средняя нагрузка",
                 systemImage: "speedometer",
-                value: String(format: "%.2f", sample.load1),
-                detail: String(format: "5м %.2f · 15м %.2f", sample.load5, sample.load15)
+                value: Format.decimal(sample.load1, fractionDigits: 2),
+                detail: "5 мин \(Format.decimal(sample.load5, fractionDigits: 2)) · 15 мин \(Format.decimal(sample.load15, fractionDigits: 2))"
             )
-            Tile(
-                title: "Время работы",
-                systemImage: "clock.arrow.circlepath",
-                value: Format.uptime(sample.uptime),
-                tint: .orange
-            )
-            Tile(
+            MetricCard(
                 title: "Сеть",
                 systemImage: "arrow.up.arrow.down",
                 value: "↓ \(Format.rate(sample.netRxRate))",
-                detail: "↑ \(Format.rate(sample.netTxRate))",
-                tint: .cyan
+                detail: "↑ \(Format.rate(sample.netTxRate))"
             )
-            if sample.swapTotal > 0 {
-                Tile(
-                    title: "Swap",
-                    systemImage: "square.stack.3d.up",
-                    value: Format.percent(Double(sample.swapUsed) / Double(sample.swapTotal) * 100),
-                    detail: "\(Format.bytes(sample.swapUsed)) из \(Format.bytes(sample.swapTotal))",
-                    tint: .pink
-                )
-            }
-        }
-    }
-}
-
-private struct Tile: View {
-    let title: String
-    let systemImage: String
-    let value: String
-    var detail: String?
-    var progress: Double?
-    var tint: Color = .accentColor
-
-    var body: some View {
-        HStack(alignment: .top, spacing: 10) {
-            Image(systemName: systemImage)
-                .font(.title3.weight(.medium))
-                .foregroundStyle(tint)
-                .frame(width: 24)
-            VStack(alignment: .leading, spacing: 5) {
-                Text(title)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                Text(value)
-                    .font(.title2.monospacedDigit().weight(.semibold))
-                if let progress {
-                    ProgressView(value: min(1, max(0, progress)))
-                        .tint(progress > 0.9 ? .red : progress > 0.75 ? .orange : tint)
-                }
-                if let detail {
-                    Text(detail)
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                }
-            }
-        }
-        .padding(14)
-        .frame(maxWidth: .infinity, minHeight: 92, alignment: .leading)
-        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 14))
-        .overlay {
-            RoundedRectangle(cornerRadius: 14)
-                .strokeBorder(.white.opacity(0.07), lineWidth: 1)
+            MetricCard(
+                title: "Время работы",
+                systemImage: "clock.arrow.circlepath",
+                value: Format.uptime(sample.uptime),
+                detail: "с последней перезагрузки"
+            )
         }
     }
 }
 
 // MARK: - Charts
 
+/// Chart series colors: blue family only, so green/orange/red keep their "state" meaning.
+private enum ChartPalette {
+    static let primary = Theme.accent
+    static let secondary = Color.cyan
+    static let tertiary = Color.gray
+}
+
+/// Picks one display unit for the whole network chart so axis ticks are round numbers.
+private struct RateScale {
+    let divisor: Double
+    let unit: String
+
+    init(history: [MetricsSample]) {
+        let peak = history.flatMap { [$0.netRxRate ?? 0, $0.netTxRate ?? 0] }.max() ?? 0
+        if peak >= 1_048_576 {
+            divisor = 1_048_576
+            unit = "МБ/с"
+        } else if peak >= 1024 {
+            divisor = 1024
+            unit = "КБ/с"
+        } else {
+            divisor = 1
+            unit = "Б/с"
+        }
+    }
+
+    func label(_ scaled: Double) -> String {
+        let whole = scaled.rounded() == scaled
+        return Format.decimal(scaled, fractionDigits: whole ? 0 : 1) + " " + unit
+    }
+}
+
 private struct ChartsSection: View {
     let history: [MetricsSample]
 
     var body: some View {
-        VStack(spacing: 14) {
-            SectionCard(title: "CPU и память, %") {
+        VStack(spacing: Theme.spacing) {
+            SectionCard(title: "Процессор и память", systemImage: "cpu") {
                 Chart {
                     ForEach(history) { sample in
                         if let cpu = sample.cpuPercent {
-                            LineMark(x: .value("Время", sample.date), y: .value("%", cpu), series: .value("Метрика", "CPU"))
-                                .foregroundStyle(by: .value("Метрика", "CPU"))
+                            LineMark(x: .value("Время", sample.date), y: .value("Загрузка, %", cpu), series: .value("Метрика", "Процессор"))
+                                .foregroundStyle(by: .value("Метрика", "Процессор"))
                         }
-                        LineMark(x: .value("Время", sample.date), y: .value("%", sample.memPercent), series: .value("Метрика", "Память"))
+                        LineMark(x: .value("Время", sample.date), y: .value("Загрузка, %", sample.memPercent), series: .value("Метрика", "Память"))
                             .foregroundStyle(by: .value("Метрика", "Память"))
                     }
                 }
                 .chartYScale(domain: 0...100)
-                .chartForegroundStyleScale(["CPU": .blue, "Память": .green])
-                .frame(height: 160)
+                .chartYAxis {
+                    AxisMarks(position: .leading, values: [0.0, 25, 50, 75, 100]) { value in
+                        AxisGridLine()
+                        AxisValueLabel {
+                            if let percent = value.as(Double.self) { Text(Format.percent(percent)) }
+                        }
+                    }
+                }
+                .timeAxis()
+                .chartForegroundStyleScale(["Процессор": ChartPalette.primary, "Память": ChartPalette.secondary])
+                .chartLegend(position: .bottom, alignment: .leading)
+                .frame(height: 170)
             }
 
-            SectionCard(title: "Сетевой трафик") {
+            SectionCard(title: "Сетевой трафик", systemImage: "arrow.up.arrow.down") {
+                let scale = RateScale(history: history)
                 Chart {
                     ForEach(history) { sample in
                         if let rx = sample.netRxRate {
-                            LineMark(x: .value("Время", sample.date), y: .value("Б/с", rx), series: .value("Направление", "Входящий"))
+                            LineMark(x: .value("Время", sample.date), y: .value("Скорость", rx / scale.divisor), series: .value("Направление", "Входящий"))
                                 .foregroundStyle(by: .value("Направление", "Входящий"))
                         }
                         if let tx = sample.netTxRate {
-                            LineMark(x: .value("Время", sample.date), y: .value("Б/с", tx), series: .value("Направление", "Исходящий"))
+                            LineMark(x: .value("Время", sample.date), y: .value("Скорость", tx / scale.divisor), series: .value("Направление", "Исходящий"))
                                 .foregroundStyle(by: .value("Направление", "Исходящий"))
                         }
                     }
                 }
+                .chartYScale(domain: .automatic(includesZero: true))
                 .chartYAxis {
-                    AxisMarks { value in
+                    AxisMarks(position: .leading, values: .automatic(desiredCount: 4)) { value in
                         AxisGridLine()
                         AxisValueLabel {
-                            if let rate = value.as(Double.self) { Text(Format.rate(rate)) }
+                            if let scaled = value.as(Double.self) { Text(scale.label(scaled)) }
                         }
                     }
                 }
-                .chartForegroundStyleScale(["Входящий": .blue, "Исходящий": .green])
-                .frame(height: 140)
+                .timeAxis()
+                .chartForegroundStyleScale(["Входящий": ChartPalette.primary, "Исходящий": ChartPalette.secondary])
+                .chartLegend(position: .bottom, alignment: .leading)
+                .frame(height: 150)
             }
 
-            SectionCard(title: "Средняя нагрузка") {
+            SectionCard(title: "Средняя нагрузка", systemImage: "speedometer") {
                 Chart {
                     ForEach(history) { sample in
-                        LineMark(x: .value("Время", sample.date), y: .value("Load", sample.load1), series: .value("Период", "1 мин"))
+                        LineMark(x: .value("Время", sample.date), y: .value("Нагрузка", sample.load1), series: .value("Период", "1 мин"))
                             .foregroundStyle(by: .value("Период", "1 мин"))
-                        LineMark(x: .value("Время", sample.date), y: .value("Load", sample.load5), series: .value("Период", "5 мин"))
+                        LineMark(x: .value("Время", sample.date), y: .value("Нагрузка", sample.load5), series: .value("Период", "5 мин"))
                             .foregroundStyle(by: .value("Период", "5 мин"))
-                        LineMark(x: .value("Время", sample.date), y: .value("Load", sample.load15), series: .value("Период", "15 мин"))
+                        LineMark(x: .value("Время", sample.date), y: .value("Нагрузка", sample.load15), series: .value("Период", "15 мин"))
                             .foregroundStyle(by: .value("Период", "15 мин"))
                     }
                 }
-                .chartForegroundStyleScale(["1 мин": .blue, "5 мин": .green, "15 мин": .orange])
-                .frame(height: 120)
+                .chartYScale(domain: .automatic(includesZero: true))
+                .chartYAxis {
+                    AxisMarks(position: .leading, values: .automatic(desiredCount: 4)) { value in
+                        AxisGridLine()
+                        AxisValueLabel {
+                            if let load = value.as(Double.self) { Text(Format.decimal(load, fractionDigits: load.rounded() == load ? 0 : 1)) }
+                        }
+                    }
+                }
+                .timeAxis()
+                .chartForegroundStyleScale(["1 мин": ChartPalette.primary, "5 мин": ChartPalette.secondary, "15 мин": ChartPalette.tertiary])
+                .chartLegend(position: .bottom, alignment: .leading)
+                .frame(height: 140)
+            }
+        }
+    }
+}
+
+private extension View {
+    /// Hours and minutes on the time axis.
+    func timeAxis() -> some View {
+        chartXAxis {
+            AxisMarks(values: .automatic(desiredCount: 5)) { _ in
+                AxisGridLine()
+                AxisValueLabel(format: .dateTime.hour().minute())
             }
         }
     }
@@ -308,19 +298,18 @@ private struct DisksSection: View {
     let disks: [DiskUsage]
 
     var body: some View {
-        SectionCard(title: "Диски") {
+        SectionCard(title: "Диски", systemImage: "internaldrive") {
             ForEach(disks) { disk in
-                VStack(alignment: .leading, spacing: 3) {
-                    HStack {
+                VStack(alignment: .leading, spacing: 5) {
+                    HStack(alignment: .firstTextBaseline, spacing: 8) {
                         Text(disk.mount).font(.callout.weight(.medium))
                         Text(disk.filesystem).font(.caption).foregroundStyle(.secondary)
-                        Spacer()
+                        Spacer(minLength: 8)
                         Text("\(Format.bytes(disk.used)) из \(Format.bytes(disk.total)) · \(Format.percent(disk.percent))")
                             .font(.caption.monospacedDigit())
                             .foregroundStyle(.secondary)
                     }
-                    ProgressView(value: min(1, disk.percent / 100))
-                        .tint(disk.percent > 90 ? .red : disk.percent > 80 ? .orange : .accentColor)
+                    HealthBar(value: disk.percent / 100, health: .usage(disk.percent))
                 }
             }
         }
@@ -331,30 +320,41 @@ private struct ServicesSummary: View {
     let state: ServerMonitorState
 
     var body: some View {
-        SectionCard(title: "Сервисы") {
-            switch state.dockerAvailability {
-            case .unknown:
-                Label("Docker: собираю данные…", systemImage: "shippingbox").foregroundStyle(.secondary)
-            case .notInstalled:
-                Label("Docker не установлен", systemImage: "shippingbox").foregroundStyle(.secondary)
-            case .unavailable(let message):
-                Label("Docker недоступен: \(message)", systemImage: "exclamationmark.triangle")
-                    .foregroundStyle(.orange)
-            case .available:
-                let running = state.containers.filter(\.isRunning).count
-                Label(
-                    "Docker: запущено \(running) из \(state.containers.count) контейнеров",
-                    systemImage: "shippingbox"
-                )
-            }
+        SectionCard(title: "Службы", systemImage: "shippingbox") {
+            dockerRow
             if let failed = state.failedUnits {
                 if failed.isEmpty {
-                    Label("systemd: упавших сервисов нет", systemImage: "checkmark.circle").foregroundStyle(.green)
+                    StateRow(health: .normal, text: "systemd: упавших служб нет")
                 } else {
-                    Label("systemd: упавших сервисов — \(failed.count)", systemImage: "xmark.octagon")
-                        .foregroundStyle(.red)
+                    StateRow(
+                        health: .critical,
+                        text: "systemd: упавших служб — \(failed.count)",
+                        symbol: "xmark.octagon.fill"
+                    )
                 }
             }
+        }
+    }
+
+    @ViewBuilder
+    private var dockerRow: some View {
+        switch state.dockerAvailability {
+        case .unknown:
+            StateRow(health: .neutral, text: "Docker: данные собираются…", symbol: "clock")
+        case .notInstalled:
+            StateRow(health: .neutral, text: "Docker не установлен", symbol: "shippingbox")
+        case .unavailable(let message):
+            StateRow(health: .warning, text: "Docker недоступен: \(message)")
+        case .available:
+            let summary = DockerPresentation.summary(of: state.containers)
+            let problems = DockerPresentation.problems(in: state.containers)
+            let health: Health = problems.contains { $0.display.isFailed } ? .critical : (problems.isEmpty ? .normal : .warning)
+            let tail = problems.isEmpty ? "" : " · требуют внимания: \(problems.count)"
+            StateRow(
+                health: health,
+                text: "Docker: работает \(summary.running) из \(summary.total)\(tail)",
+                symbol: health == .normal ? "checkmark.circle.fill" : nil
+            )
         }
     }
 }

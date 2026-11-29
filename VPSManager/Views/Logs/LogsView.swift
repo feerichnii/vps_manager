@@ -23,7 +23,7 @@ struct LogsView: View {
                         Image(systemName: file.kind == .session ? "terminal" : "play.rectangle")
                         Text(file.kind.title)
                         Spacer()
-                        Text(ByteCountFormatter.string(fromByteCount: Int64(file.size), countStyle: .file))
+                        Text(Format.bytes(UInt64(max(0, file.size))))
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }

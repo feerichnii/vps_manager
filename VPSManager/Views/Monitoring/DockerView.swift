@@ -30,7 +30,7 @@ struct DockerView: View {
                 ContentUnavailableView {
                     Label("Мониторинг выключен", systemImage: "shippingbox")
                 } description: {
-                    Text("Список контейнеров и сервисов собирается вместе с метриками.")
+                    Text("Список контейнеров и служб собирается вместе с метриками.")
                 } actions: {
                     Button("Включить мониторинг") { server.monitoringEnabled = true }
                         .buttonStyle(.borderedProminent)
@@ -60,54 +60,152 @@ struct DockerView: View {
 
     // MARK: Content
 
-    @ViewBuilder
     private func content(_ state: ServerMonitorState) -> some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 14) {
-                HStack {
-                    Text(state.lastUpdate.map { "Обновлено в \($0.formatted(date: .omitted, time: .standard))" } ?? "Нет данных")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                    Spacer()
-                    Button {
-                        services.monitoring.refreshNow(server.id)
-                    } label: {
-                        Label("Обновить", systemImage: "arrow.clockwise")
-                    }
-                }
+            VStack(alignment: .leading, spacing: Theme.spacing) {
+                header(state)
 
                 if state.status.isOffline {
-                    Label("Сервер недоступен — показаны последние известные данные", systemImage: "wifi.slash")
-                        .foregroundStyle(.orange)
+                    NoticeBanner(
+                        health: .warning,
+                        title: "Сервер недоступен",
+                        message: "Показаны последние известные данные. Действия станут доступны после восстановления связи.",
+                        systemImage: "wifi.slash"
+                    )
                 }
 
-                SectionCard(title: "Docker-контейнеры") {
-                    containers(state)
-                }
-                SectionCard(title: "Упавшие сервисы systemd") {
-                    units(state)
+                dockerSections(state)
+                systemdSection(state)
+            }
+            .padding(20)
+        }
+    }
+
+    private func header(_ state: ServerMonitorState) -> some View {
+        HStack {
+            Text(state.lastUpdate.map { "Обновлено в \($0.formatted(date: .omitted, time: .standard))" } ?? "Нет данных")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            Spacer()
+            Button {
+                services.monitoring.refreshNow(server.id)
+            } label: {
+                Label("Обновить", systemImage: "arrow.clockwise")
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+        }
+    }
+
+    // MARK: Docker
+
+    @ViewBuilder
+    private func dockerSections(_ state: ServerMonitorState) -> some View {
+        switch state.dockerAvailability {
+        case .unknown:
+            SectionCard(title: "Контейнеры Docker", systemImage: "shippingbox") {
+                HStack(spacing: 10) {
+                    ProgressView().controlSize(.small)
+                    Text("Данные собираются…").foregroundStyle(.secondary)
                 }
             }
-            .padding(16)
+        case .notInstalled:
+            SectionCard(title: "Контейнеры Docker", systemImage: "shippingbox") {
+                PanelEmptyState(
+                    title: "Docker не установлен",
+                    message: "На этом сервере не найдена команда docker. Установите Docker, и контейнеры появятся здесь.",
+                    systemImage: "shippingbox"
+                )
+            }
+        case .unavailable(let message):
+            SectionCard(title: "Контейнеры Docker", systemImage: "shippingbox", tint: .orange) {
+                PanelEmptyState(
+                    title: "Docker недоступен",
+                    message: "\(message)\nПроверьте, что демон запущен и пользователь входит в группу docker.",
+                    systemImage: "exclamationmark.triangle.fill",
+                    health: .warning
+                )
+            }
+        case .available:
+            summaryCards(state.containers)
+            let problems = DockerPresentation.problems(in: state.containers)
+            if !problems.isEmpty { problemsBlock(problems) }
+            SectionCard(title: "Контейнеры", systemImage: "shippingbox") {
+                containerList(state.containers)
+            }
+        }
+    }
+
+    private func summaryCards(_ containers: [DockerContainer]) -> some View {
+        let summary = DockerPresentation.summary(of: containers)
+        let failed = DockerPresentation.problems(in: containers).filter(\.display.isFailed).count
+        return LazyVGrid(
+            columns: [GridItem(.adaptive(minimum: 220), spacing: Theme.gridSpacing)],
+            spacing: Theme.gridSpacing
+        ) {
+            MetricCard(
+                title: "Работают",
+                systemImage: "play.circle.fill",
+                value: "\(summary.running)",
+                detail: "из \(summary.total) \(Format.plural(summary.total, "контейнера", "контейнеров", "контейнеров"))",
+                iconTint: summary.running > 0 ? .green : .secondary
+            )
+            MetricCard(
+                title: "Остановлены",
+                systemImage: "stop.circle.fill",
+                value: "\(summary.stopped)",
+                detail: failed > 0 ? "с ошибкой: \(failed)" : "штатно",
+                health: failed > 0 ? .critical : .neutral,
+                iconTint: .secondary
+            )
+            MetricCard(
+                title: "Перезапускаются",
+                systemImage: "arrow.triangle.2.circlepath.circle.fill",
+                value: "\(summary.restarting)",
+                detail: summary.restarting > 0 ? "нужно проверить" : "нет",
+                health: summary.restarting > 0 ? .warning : .neutral,
+                iconTint: .secondary
+            )
+        }
+    }
+
+    private func problemsBlock(_ problems: [(container: DockerContainer, display: DockerDisplay)]) -> some View {
+        let hasFailed = problems.contains { $0.display.isFailed }
+        return SectionCard(
+            title: "Требуют внимания",
+            systemImage: "exclamationmark.triangle.fill",
+            tint: hasFailed ? .red : .orange
+        ) {
+            ForEach(problems, id: \.container.id) { item in
+                HStack(spacing: 12) {
+                    Image(systemName: item.display.health.symbol)
+                        .foregroundStyle(item.display.health.color)
+                        .frame(width: 20)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(item.container.name).font(.callout.weight(.semibold))
+                        Text(item.display.problemText ?? "")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer(minLength: 12)
+                    ToneButton(title: "Логи", systemImage: "doc.text") {
+                        logTarget = LogTarget(kind: .container, id: item.container.id, title: "Логи: \(item.container.name)")
+                    }
+                }
+            }
         }
     }
 
     @ViewBuilder
-    private func containers(_ state: ServerMonitorState) -> some View {
-        switch state.dockerAvailability {
-        case .unknown:
-            Text("Данные ещё не собраны").foregroundStyle(.secondary)
-        case .notInstalled:
-            Text("Docker не установлен на этом сервере").foregroundStyle(.secondary)
-        case .unavailable(let message):
-            Label(message, systemImage: "exclamationmark.triangle").foregroundStyle(.orange)
-            Text("Проверьте, что пользователь входит в группу docker.")
-                .font(.caption).foregroundStyle(.secondary)
-        case .available:
-            if state.containers.isEmpty {
-                Text("Контейнеров нет").foregroundStyle(.secondary)
-            }
-            ForEach(state.containers) { container in
+    private func containerList(_ containers: [DockerContainer]) -> some View {
+        if containers.isEmpty {
+            PanelEmptyState(
+                title: "Контейнеров нет",
+                message: "Запустите первый контейнер командой docker run или docker compose up -d, и он появится в списке.",
+                systemImage: "shippingbox"
+            )
+        } else {
+            ForEach(containers) { container in
                 ContainerRow(container: container, busy: busy.contains(container.id)) { action in
                     if action == .stop {
                         confirmStop = PendingStop(id: container.id, title: container.name, isContainer: true)
@@ -117,41 +215,48 @@ struct DockerView: View {
                 } showLogs: {
                     logTarget = LogTarget(kind: .container, id: container.id, title: "Логи: \(container.name)")
                 }
-                if container.id != state.containers.last?.id { Divider() }
+                if container.id != containers.last?.id { Divider() }
             }
         }
     }
 
-    @ViewBuilder
-    private func units(_ state: ServerMonitorState) -> some View {
-        if let failed = state.failedUnits {
-            if failed.isEmpty {
-                Label("Упавших сервисов нет", systemImage: "checkmark.circle").foregroundStyle(.green)
-            }
-            ForEach(failed) { unit in
-                HStack {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(unit.name).font(.callout.weight(.medium))
-                        if !unit.description.isEmpty {
-                            Text(unit.description).font(.caption).foregroundStyle(.secondary)
+    // MARK: systemd
+
+    private func systemdSection(_ state: ServerMonitorState) -> some View {
+        let failed = state.failedUnits
+        let hasFailed = !(failed?.isEmpty ?? true)
+        return SectionCard(
+            title: "Службы systemd",
+            systemImage: hasFailed ? "xmark.octagon.fill" : "gearshape.2",
+            tint: hasFailed ? .red : nil
+        ) {
+            if let failed {
+                if failed.isEmpty {
+                    StateRow(health: .normal, text: "Упавших служб нет")
+                } else {
+                    Text("Упавших служб: \(failed.count)")
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                    ForEach(failed) { unit in
+                        UnitRow(unit: unit, busy: busy.contains(unit.name)) {
+                            runUnit(.restart, name: unit.name)
+                        } reset: {
+                            resetUnit(unit.name)
+                        } showLogs: {
+                            logTarget = LogTarget(kind: .unit, id: unit.name, title: "journalctl: \(unit.name)")
                         }
+                        if unit.id != failed.last?.id { Divider() }
                     }
-                    Spacer()
-                    if busy.contains(unit.name) { ProgressView().controlSize(.small) }
-                    Button("Перезапустить") { runUnit(.restart, name: unit.name) }
-                    Button("Сбросить") { resetUnit(unit.name) }
-                        .help("systemctl reset-failed")
-                    Button("Логи") {
-                        logTarget = LogTarget(kind: .unit, id: unit.name, title: "journalctl: \(unit.name)")
-                    }
+                    Label("Для действий нужен root или sudo без пароля.", systemImage: "info.circle")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
                 }
-                .disabled(busy.contains(unit.name))
-                if unit.id != failed.last?.id { Divider() }
+            } else {
+                HStack(spacing: 10) {
+                    ProgressView().controlSize(.small)
+                    Text("Данные собираются…").foregroundStyle(.secondary)
+                }
             }
-            Text("Для действий нужен root или sudo без пароля.")
-                .font(.caption).foregroundStyle(.secondary)
-        } else {
-            Text("Данные ещё не собраны").foregroundStyle(.secondary)
         }
     }
 
@@ -198,6 +303,8 @@ struct DockerView: View {
     }
 }
 
+// MARK: - Rows
+
 private struct ContainerRow: View {
     let container: DockerContainer
     let busy: Bool
@@ -205,33 +312,94 @@ private struct ContainerRow: View {
     let showLogs: () -> Void
 
     var body: some View {
-        HStack {
-            Circle().fill(color).frame(width: 9, height: 9)
-            VStack(alignment: .leading, spacing: 2) {
-                Text(container.name).font(.callout.weight(.medium))
-                Text("\(container.image) · \(container.status)")
-                    .font(.caption).foregroundStyle(.secondary).lineLimit(1)
+        let display = DockerPresentation.display(for: container)
+        HStack(alignment: .center, spacing: 12) {
+            Image(systemName: icon(display))
+                .font(.title3)
+                .foregroundStyle(display.health.color)
+                .frame(width: 22)
+
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(spacing: 8) {
+                    Text(container.name)
+                        .font(.callout.weight(.semibold))
+                        .lineLimit(1)
+                    StatusPill(text: display.stateTitle, health: display.health)
+                    if let check = display.healthCheck {
+                        StatusPill(text: check.title, health: check.health)
+                    }
+                }
+                Text(container.image)
+                    .font(.caption.monospaced())
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                Text(display.detail)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
             }
-            Spacer()
-            if busy { ProgressView().controlSize(.small) }
-            if container.isRunning {
-                Button("Стоп") { act(.stop) }
-                Button("Рестарт") { act(.restart) }
-            } else {
-                Button("Запустить") { act(.start) }
+
+            Spacer(minLength: 12)
+
+            HStack(spacing: 8) {
+                if busy { ProgressView().controlSize(.small) }
+                if container.isRunning || container.state == "restarting" {
+                    ToneButton(title: "Стоп", systemImage: "stop.fill", tone: .stop) { act(.stop) }
+                    ToneButton(title: "Перезапуск", systemImage: "arrow.clockwise") { act(.restart) }
+                } else {
+                    ToneButton(title: "Запустить", systemImage: "play.fill", tone: .start) { act(.start) }
+                }
+                ToneButton(title: "Логи", systemImage: "doc.text", action: showLogs)
             }
-            Button("Логи", action: showLogs)
         }
+        .padding(.vertical, 4)
         .disabled(busy)
     }
 
-    private var color: Color {
+    private func icon(_ display: DockerDisplay) -> String {
         switch container.state {
-        case "running": .green
-        case "restarting", "paused": .orange
-        case "exited", "dead": .red
-        default: .gray
+        case "running": "play.circle.fill"
+        case "restarting": "arrow.triangle.2.circlepath.circle.fill"
+        case "paused": "pause.circle.fill"
+        case "dead": "xmark.octagon.fill"
+        default: display.isFailed ? "xmark.circle.fill" : "stop.circle.fill"
         }
+    }
+}
+
+private struct UnitRow: View {
+    let unit: FailedUnit
+    let busy: Bool
+    let restart: () -> Void
+    let reset: () -> Void
+    let showLogs: () -> Void
+
+    var body: some View {
+        HStack(alignment: .center, spacing: 12) {
+            Image(systemName: "xmark.octagon.fill")
+                .foregroundStyle(Health.critical.color)
+                .frame(width: 22)
+            VStack(alignment: .leading, spacing: 3) {
+                Text(unit.name).font(.callout.weight(.semibold)).lineLimit(1)
+                if !unit.description.isEmpty {
+                    Text(unit.description)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(2)
+                }
+            }
+            Spacer(minLength: 12)
+            HStack(spacing: 8) {
+                if busy { ProgressView().controlSize(.small) }
+                ToneButton(title: "Перезапустить", systemImage: "arrow.clockwise", action: restart)
+                ToneButton(title: "Сбросить", systemImage: "arrow.uturn.backward", action: reset)
+                    .help("systemctl reset-failed")
+                ToneButton(title: "Логи", systemImage: "doc.text", action: showLogs)
+            }
+        }
+        .padding(.vertical, 4)
+        .disabled(busy)
     }
 }
 

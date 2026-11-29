@@ -18,7 +18,7 @@ final class AppServices {
 
     @ObservationIgnored private var workspaces: [UUID: TerminalWorkspace] = [:]
 
-    init(container: ModelContainer) {
+    init(container: ModelContainer, demo: Bool = false) {
         let keychain = KeychainStore.shared
         let prompts = HostKeyPromptCenter()
         let context = container.mainContext
@@ -43,7 +43,7 @@ final class AppServices {
         self.pool = pool
         self.keyManager = KeyManager(context: context, keychain: keychain, pool: pool)
         self.logStore = .shared
-        self.monitoring = MonitoringService(pool: pool)
+        self.monitoring = MonitoringService(pool: pool, demo: demo)
         self.serviceControl = ServiceControl(pool: pool)
         let systemNotifier = SystemNotifier()
         let alerts = AlertCenter(context: context, notifier: systemNotifier, systemNotifier: systemNotifier)
