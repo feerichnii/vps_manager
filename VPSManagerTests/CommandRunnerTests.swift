@@ -4,8 +4,8 @@ import XCTest
 
 @MainActor
 final class CommandRunnerTests: XCTestCase {
-    private var sshd: LocalSSHD!
-    private var logRoot: URL!
+    nonisolated(unsafe) private var sshd: LocalSSHD!
+    nonisolated(unsafe) private var logRoot: URL!
     private let user = NSUserName()
 
     override func setUpWithError() throws {

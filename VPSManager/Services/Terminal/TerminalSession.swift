@@ -1,5 +1,5 @@
 import AppKit
-import Citadel
+@preconcurrency import Citadel
 import Foundation
 import NIOCore
 import NIOSSH
@@ -173,28 +173,31 @@ final class TerminalSession: Identifiable {
             )
 
             state = .connected
-            try await connection.client.withPTY(request) { [weak self] inbound, outbound in
+            let sessionLogger = logger
+            try await connection.client.withPTY(request) { @Sendable [weak self] rawInbound, rawOutbound in
                 guard let self else { return }
+                let inbound = UncheckedSendable(rawInbound)
+                let outbound = UncheckedSendable(rawOutbound)
                 // The view may have been resized while connecting: sync the remote PTY once.
                 let current = await MainActor.run { () -> (Int, Int) in
-                    self.writer = outbound
+                    self.writer = outbound.value
                     return (self.size.cols, self.size.rows)
                 }
-                try? await outbound.changeSize(cols: current.0, rows: current.1, pixelWidth: 0, pixelHeight: 0)
+                try? await outbound.value.changeSize(cols: current.0, rows: current.1, pixelWidth: 0, pixelHeight: 0)
                 try await withThrowingTaskGroup(of: Void.self) { group in
                     group.addTask {
-                        for try await chunk in inbound {
+                        for try await chunk in inbound.value {
                             switch chunk {
                             case .stdout(let buffer), .stderr(let buffer):
                                 let data = Data(buffer.readableBytesView)
-                                logger?.write(output: data)
+                                sessionLogger?.write(output: data)
                                 await MainActor.run { self.terminalView.feed(byteArray: ArraySlice(data)) }
                             }
                         }
                     }
                     group.addTask {
                         for await data in input {
-                            try await outbound.write(ByteBuffer(bytes: data))
+                            try await outbound.value.write(ByteBuffer(bytes: data))
                         }
                     }
                     // Whichever side finishes first (remote exit or local close) ends the session.
@@ -234,4 +237,13 @@ final class TerminalSession: Identifiable {
         let color = error ? "31" : "2"
         terminalView.feed(text: "\r\n\u{1b}[\(color)m\(text)\u{1b}[0m\r\n")
     }
+}
+
+
+/// Carries a Citadel stream object into the two child tasks of a session (one only reads, one only writes).
+/// `@unchecked Sendable`: the underlying NIO channel handlers are thread-safe, and each object is used by exactly
+/// one of the child tasks; the library just does not declare its types `Sendable`.
+struct UncheckedSendable<Value>: @unchecked Sendable {
+    let value: Value
+    init(_ value: Value) { self.value = value }
 }

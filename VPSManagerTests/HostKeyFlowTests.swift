@@ -18,6 +18,7 @@ final class HostKeyPromptCenterTests: XCTestCase {
 
     func testIdenticalChallengesShareOneQuestionAndOneAnswer() async {
         let center = HostKeyPromptCenter()
+        let challenge = self.challenge
         async let first = center.prompt(challenge)
         async let second = center.prompt(challenge)
         try? await Task.sleep(for: .milliseconds(100))
@@ -30,8 +31,8 @@ final class HostKeyPromptCenterTests: XCTestCase {
 
     func testDifferentFingerprintsAreSeparateQuestions() async {
         let center = HostKeyPromptCenter()
-        var other = challenge
-        other = HostKeyChallenge(host: challenge.host, port: 22, keyLine: "x", keyType: "t", fingerprint: "SHA256:other")
+        let challenge = self.challenge
+        let other = HostKeyChallenge(host: challenge.host, port: 22, keyLine: "x", keyType: "t", fingerprint: "SHA256:other")
         async let first = center.prompt(challenge)
         async let second = center.prompt(other)
         try? await Task.sleep(for: .milliseconds(100))
@@ -44,6 +45,7 @@ final class HostKeyPromptCenterTests: XCTestCase {
 
     func testAttentionCallbackFiresOncePerQuestion() async {
         let center = HostKeyPromptCenter()
+        let challenge = self.challenge
         var calls = 0
         center.onNeedsAttention = { _ in calls += 1 }
         async let a = center.prompt(challenge)

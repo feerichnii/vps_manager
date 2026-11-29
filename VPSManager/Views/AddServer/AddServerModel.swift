@@ -142,7 +142,9 @@ final class AddServerModel {
                     existingRecord = record
                 }
 
-                let output = try await ServerProvisioner().provision(
+                var provisioner = ServerProvisioner()
+                provisioner.knownHosts = services.knownHosts
+                let output = try await provisioner.provision(
                     ServerProvisioner.Input(
                         host: host,
                         port: port,

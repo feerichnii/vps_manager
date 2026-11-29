@@ -1,4 +1,4 @@
-import Citadel
+@preconcurrency import Citadel
 import Crypto
 import Foundation
 

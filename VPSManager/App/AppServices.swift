@@ -13,6 +13,7 @@ final class AppServices {
     let pool: SSHConnectionPool
     let keyManager: KeyManager
     let logStore: LogStore
+    let knownHosts: KnownHostsLookup?
     let monitoring: MonitoringService
     let serviceControl: ServiceControl
     let alerts: AlertCenter
@@ -21,6 +22,11 @@ final class AppServices {
 
     init(container: ModelContainer, demo: Bool = false) {
         let keychain = KeychainStore.shared
+        // Reuse host keys already trusted in ~/.ssh/known_hosts (not in demo mode and not under XCTest).
+        var knownHosts: KnownHostsLookup?
+        if !demo, ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil {
+            knownHosts = { SystemKnownHosts.lookup(host: $0, port: $1) }
+        }
         let prompts = HostKeyPromptCenter()
         let context = container.mainContext
 
@@ -28,18 +34,21 @@ final class AppServices {
             keyProvider: { try keychain.key(id: $0) },
             prompter: { challenge in await prompts.prompt(challenge) },
             onHostKeyLearned: { serverID, keyLine in
+                // The ModelContext belongs to the main actor: touch it only from there (the container is Sendable).
                 await MainActor.run {
-                    let descriptor = FetchDescriptor<Server>(predicate: #Predicate { $0.id == serverID })
-                    if let server = try? context.fetch(descriptor).first {
+                    let context = container.mainContext
+                    if let server = try? context.fetch(FetchDescriptor<Server>()).first(where: { $0.id == serverID }) {
                         server.hostKey = keyLine
                         try? context.save()
                     }
                 }
-            }
+            },
+            knownHosts: knownHosts
         )
 
         self.container = container
         self.keychain = keychain
+        self.knownHosts = knownHosts
         self.hostKeyPrompts = prompts
         self.pool = pool
         self.keyManager = KeyManager(context: context, keychain: keychain, pool: pool)

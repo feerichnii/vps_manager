@@ -12,6 +12,8 @@ final class LogPolicyTests: XCTestCase {
         try? FileManager.default.removeItem(at: root)
     }
 
+    private static func fixed(_ settings: LogSettings) -> @Sendable () -> LogSettings { { settings } }
+
     private func server(id: UUID = UUID()) -> ServerConfig {
         ServerConfig(
             id: id, name: "S", host: "h", port: 22, username: "u", keyID: nil, hostKey: nil,
@@ -44,7 +46,7 @@ final class LogPolicyTests: XCTestCase {
     func testBackupExclusionCanBeTurnedOff() throws {
         var settings = LogSettings()
         settings.excludeFromBackup = false
-        let store = LogStore(root: root, settings: { settings })
+        let store = LogStore(root: root, settings: Self.fixed(settings))
         _ = store.directory(for: server())
         let values = try root.resourceValues(forKeys: [.isExcludedFromBackupKey])
         XCTAssertNotEqual(values.isExcludedFromBackup, true)
@@ -56,7 +58,7 @@ final class LogPolicyTests: XCTestCase {
         var settings = LogSettings()
         settings.retentionDays = 7
         settings.maxMegabytesPerServer = 0
-        let store = LogStore(root: root, settings: { settings })
+        let store = LogStore(root: root, settings: Self.fixed(settings))
         let dir = store.directory(for: server())
         let old = try write("old.log", bytes: 10, age: 10 * 86_400, in: dir)
         let fresh = try write("fresh.log", bytes: 10, age: 3_600, in: dir)
@@ -71,7 +73,7 @@ final class LogPolicyTests: XCTestCase {
         var settings = LogSettings()
         settings.retentionDays = 0
         settings.maxMegabytesPerServer = 0
-        let store = LogStore(root: root, settings: { settings })
+        let store = LogStore(root: root, settings: Self.fixed(settings))
         let dir = store.directory(for: server())
         let ancient = try write("ancient.log", bytes: 10, age: 900 * 86_400, in: dir)
         XCTAssertEqual(store.prune().removedTotal, 0)
@@ -82,7 +84,7 @@ final class LogPolicyTests: XCTestCase {
         var settings = LogSettings()
         settings.retentionDays = 0
         settings.maxMegabytesPerServer = 1
-        let store = LogStore(root: root, settings: { settings })
+        let store = LogStore(root: root, settings: Self.fixed(settings))
         let dir = store.directory(for: server())
         let half = 400_000
         let oldest = try write("a.log", bytes: half, age: 3 * 3_600, in: dir)
@@ -112,7 +114,7 @@ final class LogPolicyTests: XCTestCase {
     func testDisabledLoggingCreatesNoFilesForCommands() throws {
         var settings = LogSettings()
         settings.enabled = false
-        let store = LogStore(root: root, settings: { settings })
+        let store = LogStore(root: root, settings: Self.fixed(settings))
         let url = CommandLogWriter.write(
             command: "echo hi", server: server(), startedAt: .now,
             outcome: .success(ExecResult(stdout: "hi\n", stderr: "", exitCode: 0, duration: 0.1, truncated: false)),
@@ -127,7 +129,7 @@ final class LogPolicyTests: XCTestCase {
         let on = server()
         var settings = LogSettings()
         settings.disabledServers = [off.id]
-        let store = LogStore(root: root, settings: { settings })
+        let store = LogStore(root: root, settings: Self.fixed(settings))
         XCTAssertFalse(store.isLogging(for: off))
         XCTAssertTrue(store.isLogging(for: on))
     }

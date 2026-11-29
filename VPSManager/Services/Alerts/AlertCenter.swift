@@ -8,6 +8,9 @@ protocol AlertNotifier: Sendable {
 }
 
 /// macOS notifications through `UNUserNotificationCenter`.
+///
+/// `@unchecked Sendable`: the class has no mutable state; `UNUserNotificationCenter` is safe to use from any thread
+/// and is only needed because `NSObject` subclasses cannot get an automatic `Sendable` conformance.
 final class SystemNotifier: NSObject, AlertNotifier, UNUserNotificationCenterDelegate, @unchecked Sendable {
     override init() {
         super.init()

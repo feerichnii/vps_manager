@@ -262,25 +262,25 @@ final class KnownHostsVerificationTests: XCTestCase {
 
     override func tearDown() {
         sshd?.stop()
-        HostKeyVerifier.systemKnownHosts = nil
     }
 
-    private func connect(prompter: HostKeyPrompter?) async throws -> SSHConnection {
+    private func connect(prompter: HostKeyPrompter?, knownHosts: KnownHostsLookup?) async throws -> SSHConnection {
         try await SSHConnection.connect(
             host: "127.0.0.1",
             port: sshd.port,
             username: NSUserName(),
             auth: .key(KeyMaterial(pem: TestKeys.ed25519PEM)),
             pinnedHostKey: nil,
-            prompter: prompter
+            prompter: prompter,
+            knownHosts: knownHosts
         )
     }
 
     func testMatchingKnownHostSkipsPrompt() async throws {
         let key = try OpenSSHPublicInfo(authorizedKeysLine: try sshd.hostKeyLine)
-        HostKeyVerifier.systemKnownHosts = { _, _ in KnownHostsMatch(keys: [key]) }
+        let lookup: KnownHostsLookup = { _, _ in KnownHostsMatch(keys: [key]) }
         let asked = Box<Bool>(false)
-        let connection = try await connect(prompter: { _ in asked.value = true; return false })
+        let connection = try await connect(prompter: { _ in asked.value = true; return false }, knownHosts: lookup)
         defer { Task { await connection.close() } }
         XCTAssertFalse(asked.value)
         XCTAssertNotNil(connection.acceptedHostKey, "the key must be pinned for later connections")
@@ -288,9 +288,9 @@ final class KnownHostsVerificationTests: XCTestCase {
 
     func testDifferentKnownKeyShowsWarning() async throws {
         let other = try KeyMaterial.generateEd25519(comment: "other").publicInfo
-        HostKeyVerifier.systemKnownHosts = { _, _ in KnownHostsMatch(keys: [other]) }
+        let lookup: KnownHostsLookup = { _, _ in KnownHostsMatch(keys: [other]) }
         let seen = Box<HostKeyChallenge?>(nil)
-        let connection = try await connect(prompter: { challenge in seen.value = challenge; return true })
+        let connection = try await connect(prompter: { challenge in seen.value = challenge; return true }, knownHosts: lookup)
         defer { Task { await connection.close() } }
         let warning = try XCTUnwrap(seen.value?.warning)
         XCTAssertTrue(warning.contains(other.fingerprint))
@@ -298,10 +298,10 @@ final class KnownHostsVerificationTests: XCTestCase {
 
     func testRevokedKeyIsRefusedWithoutPrompt() async throws {
         let key = try OpenSSHPublicInfo(authorizedKeysLine: try sshd.hostKeyLine)
-        HostKeyVerifier.systemKnownHosts = { _, _ in KnownHostsMatch(revoked: [key]) }
+        let lookup: KnownHostsLookup = { _, _ in KnownHostsMatch(revoked: [key]) }
         let asked = Box<Bool>(false)
         do {
-            _ = try await connect(prompter: { _ in asked.value = true; return true })
+            _ = try await connect(prompter: { _ in asked.value = true; return true }, knownHosts: lookup)
             XCTFail("expected refusal")
         } catch let error as SSHError {
             XCTAssertEqual(error, .hostKeyRejected)
@@ -310,9 +310,9 @@ final class KnownHostsVerificationTests: XCTestCase {
     }
 
     func testUnknownHostStillPrompts() async throws {
-        HostKeyVerifier.systemKnownHosts = { _, _ in KnownHostsMatch() }
+        let lookup: KnownHostsLookup = { _, _ in KnownHostsMatch() }
         let seen = Box<HostKeyChallenge?>(nil)
-        let connection = try await connect(prompter: { challenge in seen.value = challenge; return true })
+        let connection = try await connect(prompter: { challenge in seen.value = challenge; return true }, knownHosts: lookup)
         defer { Task { await connection.close() } }
         XCTAssertNotNil(seen.value)
         XCTAssertNil(seen.value?.warning)

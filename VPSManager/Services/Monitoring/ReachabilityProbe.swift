@@ -29,6 +29,7 @@ enum ReachabilityProbe {
     }
 }
 
+/// `@unchecked Sendable`: the only mutable state (`claimed`) is read and written under `lock`.
 private final class ResumeGate: @unchecked Sendable {
     private let lock = NSLock()
     private var claimed = false

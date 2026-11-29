@@ -22,6 +22,7 @@ typealias HostKeyPrompter = @Sendable (HostKeyChallenge) async -> Bool
 /// * If nothing is pinned, `~/.ssh/known_hosts` is consulted (when a lookup is configured): a matching key is
 ///   accepted silently, a revoked key is refused, a different key is shown to the user with a warning.
 /// * Otherwise the `prompter` is asked (TOFU). Without a prompter the connection is refused.
+/// `@unchecked Sendable`: all immutable configuration is set in `init`; the two mutable results are guarded by `lock`.
 final class HostKeyVerifier: NIOSSHClientServerAuthenticationDelegate, @unchecked Sendable {
     private let host: String
     private let port: Int
@@ -37,9 +38,6 @@ final class HostKeyVerifier: NIOSSHClientServerAuthenticationDelegate, @unchecke
     private let prompter: HostKeyPrompter?
     private let knownHosts: KnownHostsLookup?
 
-    /// Set once at app launch (not in tests) so that every connection can reuse the system's trusted host keys.
-    nonisolated(unsafe) static var systemKnownHosts: KnownHostsLookup?
-
     private let lock = NSLock()
     private var _acceptedKeyLine: String?
     private var _failure: SSHError?
@@ -49,7 +47,7 @@ final class HostKeyVerifier: NIOSSHClientServerAuthenticationDelegate, @unchecke
         port: Int,
         pinnedKeyLine: String?,
         prompter: HostKeyPrompter?,
-        knownHosts: KnownHostsLookup? = HostKeyVerifier.systemKnownHosts
+        knownHosts: KnownHostsLookup? = nil
     ) {
         self.knownHosts = knownHosts
         self.host = host

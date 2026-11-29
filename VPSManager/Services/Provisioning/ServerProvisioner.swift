@@ -30,6 +30,9 @@ struct ServerProvisioner: Sendable {
     /// Prefix prepended to remote scripts (e.g. `HOME=/tmp/x`). Only used by tests.
     var commandPrefix = ""
 
+    /// Lookup in `~/.ssh/known_hosts` for the first, unpinned connection (nil: always ask the user).
+    var knownHosts: KnownHostsLookup?
+
     func provision(
         _ input: Input,
         prompter: @escaping HostKeyPrompter,
@@ -43,7 +46,8 @@ struct ServerProvisioner: Sendable {
             auth: input.initialAuth,
             pinnedHostKey: nil,
             prompter: prompter,
-            compatibilityMode: input.compatibilityMode
+            compatibilityMode: input.compatibilityMode,
+            knownHosts: knownHosts
         )
         guard let hostKey = first.acceptedHostKey else {
             await first.close()

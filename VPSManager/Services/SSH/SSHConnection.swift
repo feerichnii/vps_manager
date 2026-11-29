@@ -1,4 +1,4 @@
-import Citadel
+@preconcurrency import Citadel
 import Foundation
 import NIOCore
 
@@ -33,6 +33,9 @@ enum SSHAuth: Sendable {
 }
 
 /// One established, authenticated SSH connection.
+///
+/// `@unchecked Sendable`: both stored properties are immutable. `SSHClient` (Citadel) is not declared `Sendable`,
+/// but it is a thin handle over a NIO channel whose operations are thread-safe.
 final class SSHConnection: @unchecked Sendable {
     let client: SSHClient
     /// Host key accepted during the handshake (`ssh-ed25519 AAAA...`).
@@ -54,7 +57,8 @@ final class SSHConnection: @unchecked Sendable {
         prompter: HostKeyPrompter?,
         connectTimeout: Int64 = 15,
         handshakeTimeout: TimeInterval = 30,
-        compatibilityMode: Bool = false
+        compatibilityMode: Bool = false,
+        knownHosts: KnownHostsLookup? = nil
     ) async throws -> SSHConnection {
         // RSA user keys sign with SHA-1 `ssh-rsa`, which is only registered in compatibility mode.
         if !compatibilityMode, case .key(let material) = auth, (try? material.publicInfo.type) == "ssh-rsa" {
@@ -64,13 +68,13 @@ final class SSHConnection: @unchecked Sendable {
         // reading the fingerprint prompt does not count against it.
         let clock = HandshakeClock(budget: handshakeTimeout)
         let timedPrompter: HostKeyPrompter? = prompter.map { ask in
-            { challenge in
+            { @Sendable challenge in
                 clock.pause()
                 defer { clock.resume() }
                 return await ask(challenge)
             }
         }
-        let verifier = HostKeyVerifier(host: host, port: port, pinnedKeyLine: pinnedHostKey, prompter: timedPrompter)
+        let verifier = HostKeyVerifier(host: host, port: port, pinnedKeyLine: pinnedHostKey, prompter: timedPrompter, knownHosts: knownHosts)
         let factory: @Sendable () -> SSHAuthenticationMethod
         do {
             factory = try auth.factory(username: username)
@@ -90,8 +94,9 @@ final class SSHConnection: @unchecked Sendable {
         if compatibilityMode { settings.algorithms = .all }
         settings.connectTimeout = .seconds(connectTimeout)
 
+        let finalSettings = settings
         do {
-            let client = try await clock.race { try await SSHClient.connect(to: settings) } cleanup: { late in
+            let client = try await clock.race { try await SSHClient.connect(to: finalSettings) } cleanup: { late in
                 // The deadline already fired; do not leak a connection that finished afterwards.
                 Task { try? await late.close() }
             }

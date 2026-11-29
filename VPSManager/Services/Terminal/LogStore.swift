@@ -50,7 +50,7 @@ struct LogStore: Sendable {
 
     // MARK: Permissions
 
-    private static let privateDirectory: [FileAttributeKey: Any] = [.posixPermissions: 0o700]
+    private static var privateDirectory: [FileAttributeKey: Any] { [.posixPermissions: 0o700] }
 
     /// Creates the log root (owner-only) and applies the backup-exclusion setting.
     func prepareRoot() {

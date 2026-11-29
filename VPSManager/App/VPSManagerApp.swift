@@ -11,10 +11,6 @@ struct VPSManagerApp: App {
         do {
             // `--demo`: in-memory store with fake servers, so the UI can be reviewed without touching real data.
             let demo = DemoData.isEnabled
-            // Reuse host keys already trusted in ~/.ssh/known_hosts (not in demo mode and not under XCTest).
-            if !demo, ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil {
-                HostKeyVerifier.systemKnownHosts = SystemKnownHosts.lookup
-            }
             let configuration = demo ? ModelConfiguration(isStoredInMemoryOnly: true) : ModelConfiguration()
             let container = try ModelContainer(for: schema, configurations: configuration)
             if demo { DemoData.seed(container.mainContext) }

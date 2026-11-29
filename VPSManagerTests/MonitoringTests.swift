@@ -133,7 +133,7 @@ final class MetricsParserTests: XCTestCase {
 
 @MainActor
 final class MonitoringServiceTests: XCTestCase {
-    private var sshd: LocalSSHD!
+    nonisolated(unsafe) private var sshd: LocalSSHD!
     private let user = NSUserName()
 
     override func setUpWithError() throws {

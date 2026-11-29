@@ -16,6 +16,8 @@ actor SSHConnectionPool {
     private let keyProvider: KeyProvider
     private let prompter: HostKeyPrompter?
     private let onHostKeyLearned: HostKeyLearned?
+    /// Lookup in the system's `~/.ssh/known_hosts`; nil in tests and demo mode.
+    private let knownHosts: KnownHostsLookup?
 
     private var connections: [UUID: SSHConnection] = [:]
     private var pending: [UUID: Pending] = [:]
@@ -29,8 +31,10 @@ actor SSHConnectionPool {
     init(
         keyProvider: @escaping KeyProvider,
         prompter: HostKeyPrompter? = nil,
-        onHostKeyLearned: HostKeyLearned? = nil
+        onHostKeyLearned: HostKeyLearned? = nil,
+        knownHosts: KnownHostsLookup? = nil
     ) {
+        self.knownHosts = knownHosts
         self.keyProvider = keyProvider
         self.prompter = prompter
         self.onHostKeyLearned = onHostKeyLearned
@@ -123,7 +127,8 @@ actor SSHConnectionPool {
             auth: .key(material),
             pinnedHostKey: learnedHostKeys[server.id] ?? server.hostKey,
             prompter: nil,
-            compatibilityMode: server.compatibilityMode
+            compatibilityMode: server.compatibilityMode,
+            knownHosts: knownHosts
         )
         let check: ExecResult
         do {
@@ -194,7 +199,8 @@ actor SSHConnectionPool {
             auth: .key(material),
             pinnedHostKey: pinned,
             prompter: askUser,
-            compatibilityMode: server.compatibilityMode
+            compatibilityMode: server.compatibilityMode,
+            knownHosts: knownHosts
         )
         if pinned == nil, let accepted = connection.acceptedHostKey, generation[server.id, default: 0] == gen {
             learnedHostKeys[server.id] = accepted

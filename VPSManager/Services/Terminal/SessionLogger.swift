@@ -1,6 +1,9 @@
 import Foundation
 
 /// Appends timestamped, ANSI-free lines to a log file. Thread-safe; writes happen on a private queue.
+///
+/// `@unchecked Sendable`: every mutable property (formatter, masker, handle, counters) is touched only on `queue`;
+/// `url` is immutable.
 final class SessionLogger: @unchecked Sendable {
     let url: URL
     private let queue = DispatchQueue(label: "com.feerichnii.VPSManager.SessionLogger")

@@ -170,6 +170,7 @@ final class SSHIntegrationTests: XCTestCase {
     }
 }
 
+/// Test helper. `@unchecked Sendable`: `_value` is only accessed under `lock`.
 final class Box<T>: @unchecked Sendable {
     private let lock = NSLock()
     private var _value: T
