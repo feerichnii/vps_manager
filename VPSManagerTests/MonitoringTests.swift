@@ -271,3 +271,13 @@ final class ServiceControlTests: XCTestCase {
         await pool.disconnectAll()
     }
 }
+
+final class FormatTests: XCTestCase {
+    func testZeroRateAndBytesAreNotLabelledZero() {
+        XCTAssertEqual(Format.rate(0), "0 Б/с")
+        XCTAssertEqual(Format.rate(0.4), "0 Б/с")
+        XCTAssertEqual(Format.bytes(0), "0 Б")
+        XCTAssertFalse(Format.rate(0).contains("Zero"))
+        XCTAssertTrue(Format.rate(2048).hasSuffix("/с"))
+    }
+}

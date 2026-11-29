@@ -43,12 +43,15 @@ struct SectionCard<Content: View>: View {
 }
 
 enum Format {
+    // `ByteCountFormatter` prints "Zero KB" for 0, so zero is handled explicitly.
     static func bytes(_ value: UInt64) -> String {
-        ByteCountFormatter.string(fromByteCount: Int64(clamping: value), countStyle: .binary)
+        if value == 0 { return "0 Б" }
+        return ByteCountFormatter.string(fromByteCount: Int64(clamping: value), countStyle: .binary)
     }
 
     static func rate(_ bytesPerSecond: Double?) -> String {
         guard let bytesPerSecond else { return "—" }
+        if bytesPerSecond < 1 { return "0 Б/с" }
         return ByteCountFormatter.string(fromByteCount: Int64(bytesPerSecond), countStyle: .binary) + "/с"
     }
 
