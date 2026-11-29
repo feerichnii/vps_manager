@@ -50,7 +50,10 @@ struct ServerDetailView: View {
         }
         .pickerStyle(.segmented)
         .labelsHidden()
-        .padding(10)
+        .controlSize(.large)
+        .frame(maxWidth: 720)
+        .padding(.horizontal, 14)
+        .padding(.vertical, 11)
     }
 }
 

@@ -32,7 +32,8 @@ struct ContentView: View {
                         .tag(SidebarItem.alerts)
                 }
             }
-            .navigationSplitViewColumnWidth(min: 200, ideal: 240)
+            .listStyle(.sidebar)
+            .navigationSplitViewColumnWidth(min: 220, ideal: 250, max: 300)
             .toolbar {
                 ToolbarItem {
                     Button {
@@ -40,6 +41,7 @@ struct ContentView: View {
                     } label: {
                         Label("Добавить сервер", systemImage: "plus")
                     }
+                    .help("Добавить сервер")
                 }
             }
         } detail: {
@@ -93,14 +95,18 @@ struct ServerRow: View {
 
     var body: some View {
         let state = services.monitoring.state(for: server.id)
-        HStack {
+        HStack(spacing: 10) {
             StatusDot(status: state.status, monitored: server.monitoringEnabled)
-            VStack(alignment: .leading, spacing: 2) {
+            VStack(alignment: .leading, spacing: 3) {
                 Text(server.name)
+                    .font(.body.weight(.medium))
+                    .lineLimit(1)
                 Text(server.config.address)
-                    .font(.caption)
+                    .font(.caption2.monospaced())
                     .foregroundStyle(.secondary)
+                    .lineLimit(1)
             }
         }
+        .padding(.vertical, 3)
     }
 }
