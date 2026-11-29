@@ -24,9 +24,12 @@ packages:
     url: https://github.com/migueldeicaza/SwiftTerm.git
     from: 1.99.4
   # Transitive dependencies that the app imports directly.
+  # Third-party fork that Citadel itself depends on. Pinned to an exact version (commit d88989f, recorded in
+  # Package.resolved): the SSH stack is the most sensitive part of the app. Compare changes against
+  # apple/swift-nio-ssh before bumping.
   swift-nio-ssh:
     url: https://github.com/Wellz26/swift-nio-ssh.git
-    minorVersion: 0.3.4
+    exactVersion: 0.3.7
   swift-nio:
     url: https://github.com/apple/swift-nio.git
     from: 2.81.0

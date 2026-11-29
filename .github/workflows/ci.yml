@@ -1,0 +1,23 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install XcodeGen
+        run: brew install xcodegen
+      - name: Cache Swift packages
+        uses: actions/cache@v4
+        with:
+          path: build/SourcePackages
+          key: spm-${{ hashFiles('Package.resolved') }}
+          restore-keys: spm-
+      # Uses the committed Package.resolved (-onlyUsePackageVersionsFromResolvedFile is set in the Makefile).
+      - name: Build and test
+        run: make test

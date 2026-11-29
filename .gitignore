@@ -13,3 +13,11 @@ build/
 
 # Local tooling
 .cursor/
+
+# Editors and stray tooling
+.vscode/
+.idea/
+*.swp
+package-lock.json
+node_modules/
+Local.xcconfig
