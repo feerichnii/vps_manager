@@ -14,7 +14,7 @@ final class LocalSSHD {
         }
     }
 
-    init(authorizedKeys: [String], authorizedKeysFile: URL? = nil) throws {
+    init(authorizedKeys: [String], authorizedKeysFile: URL? = nil, extraConfig: String = "") throws {
         guard FileManager.default.isExecutableFile(atPath: "/usr/sbin/sshd") else {
             throw XCTSkip("sshd недоступен")
         }
@@ -46,6 +46,7 @@ final class LocalSSHD {
         PubkeyAuthentication yes
         UsePAM no
         StrictModes no
+        \(extraConfig)
         """
         let configURL = directory.appendingPathComponent("sshd_config")
         try config.write(to: configURL, atomically: true, encoding: .utf8)

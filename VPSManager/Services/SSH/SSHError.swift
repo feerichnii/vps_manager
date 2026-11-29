@@ -12,15 +12,20 @@ enum SSHError: LocalizedError, Equatable {
     case timeout(String)
     case keyUnavailable(String)
     case noKeyConfigured
+    case pinnedHostKeyCorrupted
+    case hostKeyRejectedEarlier
+    case rsaRequiresCompatibilityMode
 
     var errorDescription: String? {
         switch self {
         case .hostKeyMismatch(let expected, let actual):
             "Отпечаток host key изменился! Ожидался \(expected), получен \(actual). Это может быть атака «человек посередине» либо переустановка сервера. Если вы уверены — сбросьте host key в настройках сервера."
         case .hostKeyRejected:
-            "Host key сервера не подтверждён."
+            "Host key сервера не подтверждён: вы отклонили отпечаток или не ответили за 2 минуты."
         case .hostKeyUnverifiable:
-            "Для сервера не сохранён host key, а подтвердить его некому."
+            "Ключ хоста не подтверждён. Мониторинг сам ничего не принимает: откройте сервер и подтвердите отпечаток."
+        case .hostKeyRejectedEarlier:
+            "Ключ хоста был отклонён. Приложение не подключается, пока вы не нажмёте «Повторить проверку»."
         case .authenticationFailed:
             "Аутентификация не удалась: неверный пароль либо ключ не принят сервером."
         case .passwordAuthNotAllowed:
@@ -35,6 +40,10 @@ enum SSHError: LocalizedError, Equatable {
             "SSH-ключ недоступен: \(message)"
         case .noKeyConfigured:
             "Для сервера не выбран SSH-ключ."
+        case .pinnedHostKeyCorrupted:
+            "Сохранённый host key сервера повреждён и не читается. Подключение отклонено, чтобы не принять чужой ключ. Сбросьте host key в настройках сервера и подтвердите отпечаток заново."
+        case .rsaRequiresCompatibilityMode:
+            "RSA-ключи подписывают через устаревший SHA-1 (ssh-rsa), современные серверы такой вход отклоняют. Включите «Режим совместимости» в настройках сервера или перейдите на ключ ed25519."
         }
     }
 

@@ -16,6 +16,8 @@ struct ServerProvisioner: Sendable {
         var initialAuth: SSHAuth
         var keyMaterial: KeyMaterial
         var publicKeyLine: String
+        /// Allow legacy SSH algorithms for old servers (see `SSHConnection.connect`).
+        var compatibilityMode = false
     }
 
     struct Output: Sendable {
@@ -40,7 +42,8 @@ struct ServerProvisioner: Sendable {
             username: input.username,
             auth: input.initialAuth,
             pinnedHostKey: nil,
-            prompter: prompter
+            prompter: prompter,
+            compatibilityMode: input.compatibilityMode
         )
         guard let hostKey = first.acceptedHostKey else {
             await first.close()
@@ -71,7 +74,8 @@ struct ServerProvisioner: Sendable {
             username: input.username,
             auth: .key(input.keyMaterial),
             pinnedHostKey: hostKey,
-            prompter: nil
+            prompter: nil,
+            compatibilityMode: input.compatibilityMode
         )
         defer { Task { await verification.close() } }
         let check = try await verification.run("echo vpsmanager-ok", timeout: 15)

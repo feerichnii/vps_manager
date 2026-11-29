@@ -47,6 +47,8 @@ struct ServerSettingsView: View {
                 LabeledContent("Host key сервера") {
                     if let line = server.hostKey, let info = try? OpenSSHPublicInfo(authorizedKeysLine: line) {
                         Text(info.fingerprint).font(.caption.monospaced()).textSelection(.enabled)
+                    } else if server.hostKey != nil {
+                        Text("повреждён — сбросьте и подтвердите заново").foregroundStyle(Health.warning.color)
                     } else {
                         Text("не сохранён").foregroundStyle(.secondary)
                     }
@@ -54,6 +56,11 @@ struct ServerSettingsView: View {
                 Button("Сбросить host key…") { confirmResetHostKey = true }
                     .disabled(server.hostKey == nil)
                 Text("Сбрасывайте только если сервер переустановили: при следующем подключении отпечаток нужно будет подтвердить заново.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+
+                Toggle("Режим совместимости (устаревшие алгоритмы)", isOn: $server.compatibilityMode)
+                Text("Включайте только для очень старых серверов или RSA-ключей: разрешаются SHA-1 ssh-rsa, DH group14 и AES-CTR. Это расширяет поверхность атак на понижение алгоритмов. Эти алгоритмы включаются на уровне процесса, поэтому после первого такого подключения они остаются доступными до перезапуска приложения.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
 
@@ -78,6 +85,11 @@ struct ServerSettingsView: View {
         .onChange(of: server.name) { _, _ in try? context.save() }
         .onChange(of: server.monitoringEnabled) { _, _ in try? context.save() }
         .onChange(of: server.monitoringInterval) { _, _ in try? context.save() }
+        .onChange(of: server.compatibilityMode) { _, _ in
+            try? context.save()
+            let id = server.id
+            Task { await services.pool.forget(id) }
+        }
         .confirmationDialog("Сбросить host key?", isPresented: $confirmResetHostKey, titleVisibility: .visible) {
             Button("Сбросить", role: .destructive) {
                 server.hostKey = nil

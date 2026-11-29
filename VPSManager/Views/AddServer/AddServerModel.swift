@@ -25,6 +25,7 @@ final class AddServerModel {
     var password = ""
     var keyChoice: KeyChoice = .generate
     var newKeyName = ""
+    var compatibilityMode = false
 
     /// Hosts from `~/.ssh/config` offered for quick fill.
     let configHosts: [SSHConfigHost]
@@ -118,6 +119,7 @@ final class AddServerModel {
         let username = username.trimmingCharacters(in: .whitespaces)
         let password = password
         let choice = keyChoice
+        let compatibility = compatibilityMode
 
         task = Task { [weak self] in
             guard let self else { return }
@@ -147,7 +149,8 @@ final class AddServerModel {
                         username: username,
                         initialAuth: .password(password),
                         keyMaterial: material,
-                        publicKeyLine: publicLine
+                        publicKeyLine: publicLine,
+                        compatibilityMode: compatibility
                     ),
                     prompter: { [weak self] challenge in
                         await self?.askHostKey(challenge) ?? false
@@ -219,7 +222,8 @@ final class AddServerModel {
             port: port,
             username: username,
             keyID: record.id,
-            hostKey: output.hostKey
+            hostKey: output.hostKey,
+            compatibilityMode: compatibilityMode
         )
         context.insert(server)
         if !record.installedOn.contains(server.id) { record.installedOn.append(server.id) }

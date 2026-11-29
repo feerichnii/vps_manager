@@ -169,22 +169,44 @@ final class KeyManager {
     func rotate(server: Server, to newKey: SSHKeyRecord) async throws -> RotationResult {
         guard server.keyID != newKey.id else { throw KeyManagerError.sameKey }
 
+        // The proof login below pins the host key and cannot ask the user. Make sure a key is known *before*
+        // anything is installed, otherwise a failed check would leave an extra key in authorized_keys.
+        var hostKeyLine = server.hostKey
+        if hostKeyLine == nil {
+            _ = try await pool.connection(for: server.config) // trust-on-first-use through the pool's prompter
+            hostKeyLine = await pool.learnedHostKey(for: server.id) ?? server.hostKey
+        }
+        guard let hostKeyLine else { throw SSHError.hostKeyUnverifiable }
+
+        let wasInstalled = newKey.installedOn.contains(server.id)
         try await install(newKey, on: server)
 
-        // Prove the new key really works before abandoning the old one.
-        let material = try keychain.key(id: newKey.id)
-        let probe = try await SSHConnection.connect(
-            host: server.host,
-            port: server.port,
-            username: server.username,
-            auth: .key(material),
-            pinnedHostKey: server.hostKey,
-            prompter: nil
-        )
-        let check = try await probe.run("echo vpsmanager-ok", timeout: 15)
-        await probe.close()
-        guard check.succeeded, check.stdout.contains("vpsmanager-ok") else {
-            throw KeyManagerError.remoteFailed(check.combinedOutput)
+        // Prove the new key really works before abandoning the old one; undo the installation if it does not.
+        do {
+            let material = try keychain.key(id: newKey.id)
+            let probe = try await SSHConnection.connect(
+                host: server.host,
+                port: server.port,
+                username: server.username,
+                auth: .key(material),
+                pinnedHostKey: hostKeyLine,
+                prompter: nil,
+                compatibilityMode: server.compatibilityMode
+            )
+            let check: ExecResult
+            do {
+                check = try await probe.run("echo vpsmanager-ok", timeout: 15)
+            } catch {
+                await probe.close()
+                throw error
+            }
+            await probe.close()
+            guard check.succeeded, check.stdout.contains("vpsmanager-ok") else {
+                throw KeyManagerError.remoteFailed(check.combinedOutput)
+            }
+        } catch {
+            if !wasInstalled { await rollbackInstall(newKey, on: server) }
+            throw error
         }
 
         let oldID = server.keyID
@@ -210,6 +232,15 @@ final class KeyManager {
             result.warning = "Не удалось удалить старый ключ с сервера: \(describe(error))"
         }
         return result
+    }
+
+    /// Best effort: removes a just-installed key through the still-working old login.
+    private func rollbackInstall(_ key: SSHKeyRecord, on server: Server) async {
+        guard let script = try? AuthorizedKeys.revokeScript(publicKeyLine: key.publicKey) else { return }
+        if let result = try? await pool.run(script, on: server.config, timeout: 20), result.succeeded {
+            key.installedOn.removeAll { $0 == server.id }
+            try? context.save()
+        }
     }
 
     // MARK: Helpers

@@ -52,9 +52,25 @@ final class SSHConnection: @unchecked Sendable {
         auth: SSHAuth,
         pinnedHostKey: String?,
         prompter: HostKeyPrompter?,
-        connectTimeout: Int64 = 15
+        connectTimeout: Int64 = 15,
+        handshakeTimeout: TimeInterval = 30,
+        compatibilityMode: Bool = false
     ) async throws -> SSHConnection {
-        let verifier = HostKeyVerifier(host: host, port: port, pinnedKeyLine: pinnedHostKey, prompter: prompter)
+        // RSA user keys sign with SHA-1 `ssh-rsa`, which is only registered in compatibility mode.
+        if !compatibilityMode, case .key(let material) = auth, (try? material.publicInfo.type) == "ssh-rsa" {
+            throw SSHError.rsaRequiresCompatibilityMode
+        }
+        // The whole connect (TCP, key exchange, auth) gets one budget, but the time the user spends
+        // reading the fingerprint prompt does not count against it.
+        let clock = HandshakeClock(budget: handshakeTimeout)
+        let timedPrompter: HostKeyPrompter? = prompter.map { ask in
+            { challenge in
+                clock.pause()
+                defer { clock.resume() }
+                return await ask(challenge)
+            }
+        }
+        let verifier = HostKeyVerifier(host: host, port: port, pinnedKeyLine: pinnedHostKey, prompter: timedPrompter)
         let factory: @Sendable () -> SSHAuthenticationMethod
         do {
             factory = try auth.factory(username: username)
@@ -68,11 +84,17 @@ final class SSHConnection: @unchecked Sendable {
             authenticationMethod: factory,
             hostKeyValidator: .custom(verifier)
         )
-        settings.algorithms = .all
+        // Default algorithms only (curve25519/ECDH, ed25519/ECDSA, AES-GCM, ChaCha20-Poly1305).
+        // `.all` would add SHA-1 ssh-rsa, DH group14 and AES-CTR; those stay behind the per-server compatibility mode.
+        // Note: public key algorithms are registered process-wide in NIOSSH and cannot be unregistered again.
+        if compatibilityMode { settings.algorithms = .all }
         settings.connectTimeout = .seconds(connectTimeout)
 
         do {
-            let client = try await SSHClient.connect(to: settings)
+            let client = try await clock.race { try await SSHClient.connect(to: settings) } cleanup: { late in
+                // The deadline already fired; do not leak a connection that finished afterwards.
+                Task { try? await late.close() }
+            }
             return SSHConnection(client: client, acceptedHostKey: verifier.acceptedKeyLine)
         } catch {
             // Prefer the precise host-key failure over NIO's generic error.
@@ -143,5 +165,86 @@ final class SSHConnection: @unchecked Sendable {
 
     func close() async {
         try? await client.close()
+    }
+}
+
+
+/// A pausable deadline for the SSH handshake. Pausing is reference counted so several prompts may overlap.
+final class HandshakeClock: @unchecked Sendable { // all mutable state is guarded by `lock`
+    private let lock = NSLock()
+    private var remaining: TimeInterval
+    private var paused = 0
+    private var lastTick = Date()
+
+    init(budget: TimeInterval) { remaining = budget }
+
+    func pause() {
+        lock.lock(); defer { lock.unlock() }
+        tick()
+        paused += 1
+    }
+
+    func resume() {
+        lock.lock(); defer { lock.unlock() }
+        tick()
+        paused = max(0, paused - 1)
+    }
+
+    /// Consumes elapsed time unless paused. Call with the lock held.
+    private func tick() {
+        let now = Date()
+        if paused == 0 { remaining -= now.timeIntervalSince(lastTick) }
+        lastTick = now
+    }
+
+    private func expired() -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        tick()
+        return remaining <= 0
+    }
+
+    private func sleepUntilExpired() async {
+        while !expired() {
+            if Task.isCancelled { return }
+            try? await Task.sleep(for: .milliseconds(50))
+        }
+    }
+
+    /// Runs `operation`; fails with `SSHError.timeout` if the budget runs out first.
+    /// `cleanup` receives the result if the operation completes after the deadline has already fired.
+    func race<T: Sendable>(
+        _ operation: @escaping @Sendable () async throws -> T,
+        cleanup: @escaping @Sendable (T) -> Void
+    ) async throws -> T {
+        let gate = RaceGate()
+        return try await withCheckedThrowingContinuation { continuation in
+            let work = Task {
+                do {
+                    let value = try await operation()
+                    if gate.claim() { continuation.resume(returning: value) } else { cleanup(value) }
+                } catch {
+                    if gate.claim() { continuation.resume(throwing: error) }
+                }
+            }
+            Task {
+                await self.sleepUntilExpired()
+                if gate.claim() {
+                    work.cancel()
+                    continuation.resume(throwing: SSHError.timeout("подключение не завершилось вовремя"))
+                }
+            }
+        }
+    }
+}
+
+/// First caller wins; used so a continuation is resumed exactly once.
+private final class RaceGate: @unchecked Sendable { // guarded by `lock`
+    private let lock = NSLock()
+    private var taken = false
+    func claim() -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        if taken { return false }
+        taken = true
+        return true
     }
 }

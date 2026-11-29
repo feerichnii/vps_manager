@@ -9,9 +9,11 @@ struct OverviewView: View {
         let state = services.monitoring.state(for: server.id)
         ScrollView {
             VStack(alignment: .leading, spacing: Theme.spacing) {
-                StatusSummary(server: server, state: state) {
+                StatusSummary(server: server, state: state, refresh: {
                     services.monitoring.refreshNow(server.id)
-                }
+                }, verifyKey: {
+                    services.verifyHostKey(of: server)
+                })
 
                 if !server.monitoringEnabled {
                     SectionCard(title: "Мониторинг", systemImage: "chart.xyaxis.line") {
@@ -45,12 +47,21 @@ private struct StatusSummary: View {
     let server: Server
     let state: ServerMonitorState
     let refresh: () -> Void
+    let verifyKey: () -> Void
+
+    private var keyIssue: HostKeyIssue? { server.monitoringEnabled ? state.hostKeyIssue : nil }
 
     var body: some View {
         NoticeBanner(health: health, title: title, message: message, systemImage: symbol) {
             HStack(spacing: 10) {
                 if state.isRefreshing { ProgressView().controlSize(.small) }
-                if server.monitoringEnabled {
+                if let keyIssue {
+                    Button(action: verifyKey) {
+                        Label(keyIssue == .rejected ? "Повторить проверку" : "Подтвердить ключ", systemImage: "lock.shield")
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+                } else if server.monitoringEnabled {
                     Button(action: refresh) {
                         Label("Обновить", systemImage: "arrow.clockwise")
                     }
@@ -61,10 +72,14 @@ private struct StatusSummary: View {
         }
     }
 
-    private var health: Health { server.monitoringEnabled ? state.status.health : .neutral }
+    private var health: Health {
+        guard server.monitoringEnabled else { return .neutral }
+        return keyIssue == nil ? state.status.health : .warning
+    }
 
     private var symbol: String? {
         guard server.monitoringEnabled else { return "pause.circle.fill" }
+        if keyIssue != nil { return "lock.trianglebadge.exclamationmark.fill" }
         switch state.status {
         case .unknown: return "clock"
         case .online: return "checkmark.circle.fill"
@@ -74,6 +89,11 @@ private struct StatusSummary: View {
 
     private var title: String {
         guard server.monitoringEnabled else { return "Мониторинг выключен" }
+        switch keyIssue {
+        case .notConfirmed: return "Ключ хоста не подтверждён"
+        case .rejected: return "Ключ хоста отклонён"
+        case nil: break
+        }
         switch state.status {
         case .unknown: return "Ожидание данных"
         case .online: return "Сервер онлайн"
@@ -83,6 +103,13 @@ private struct StatusSummary: View {
 
     private var message: String? {
         guard server.monitoringEnabled else { return nil }
+        switch keyIssue {
+        case .notConfirmed:
+            return "Мониторинг не подключается к серверу, пока вы не подтвердили его отпечаток: сам он ничего не принимает."
+        case .rejected:
+            return "Вы отклонили отпечаток (или не ответили вовремя). Подключений нет, пока вы не повторите проверку."
+        case nil: break
+        }
         switch state.status {
         case .offline(let reason, let reachable):
             var text = reachable ? "Порт отвечает, но подключиться по SSH не удалось: \(reason)" : "Порт не отвечает: \(reason)"

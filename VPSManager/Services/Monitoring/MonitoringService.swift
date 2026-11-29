@@ -2,6 +2,14 @@ import Foundation
 import Observation
 
 /// Everything the UI (and alert evaluator) knows about one monitored server.
+/// Why monitoring cannot proceed until the user acts on the server's host key.
+enum HostKeyIssue: Sendable, Equatable {
+    /// No key is pinned yet; monitoring never asks the user by itself.
+    case notConfirmed
+    /// The user refused (or ignored) the fingerprint.
+    case rejected
+}
+
 struct ServerMonitorState: Sendable {
     var status: ServerStatus = .unknown
     var latest: MetricsSample?
@@ -17,6 +25,7 @@ struct ServerMonitorState: Sendable {
     /// When the current offline streak started.
     var offlineSince: Date?
     var isRefreshing = false
+    var hostKeyIssue: HostKeyIssue?
 }
 
 /// Polls enabled servers over SSH while the app is running.
@@ -109,6 +118,7 @@ final class MonitoringService {
         if var state = states[id] {
             state.isRefreshing = false
             state.status = .unknown
+            state.hostKeyIssue = nil
             state.consecutiveFailures = 0
             state.offlineSince = nil
             states[id] = state
@@ -149,7 +159,8 @@ final class MonitoringService {
 
             do {
                 let command = MetricsScript.command(extended: extended)
-                let result = try await pool.run(command, on: config, timeout: min(30, interval + 15))
+                // Background work never raises a host key prompt: an unconfirmed key becomes a status instead.
+                let result = try await pool.run(command, on: config, timeout: min(30, interval + 15), interactive: false)
                 if Task.isCancelled { return }
                 guard result.succeeded else {
                     throw MonitorFailure.scriptFailed(result.combinedOutput)
@@ -167,7 +178,10 @@ final class MonitoringService {
                 counters = nil // counters may have reset while we were offline
                 let reachable = await probe(config.host, config.port)
                 if Task.isCancelled { return }
-                recordFailure(describe(error), hostReachable: reachable, failures: failures, for: id)
+                recordFailure(
+                    describe(error), hostReachable: reachable, failures: failures, for: id,
+                    hostKeyIssue: Self.hostKeyIssue(for: error)
+                )
             }
 
             tick += 1
@@ -186,6 +200,7 @@ final class MonitoringService {
     private func apply(_ parsed: MetricsParser.Parsed, sample: MetricsSample, to id: UUID) {
         mutate(id) { state in
             state.status = .online
+            state.hostKeyIssue = nil
             state.latest = sample
             state.lastUpdate = sample.date
             state.consecutiveFailures = 0
@@ -209,8 +224,19 @@ final class MonitoringService {
         }
     }
 
-    private func recordFailure(_ reason: String, hostReachable: Bool, failures: Int, for id: UUID) {
+    nonisolated static func hostKeyIssue(for error: Error) -> HostKeyIssue? {
+        switch error as? SSHError {
+        case .hostKeyUnverifiable: .notConfirmed
+        case .hostKeyRejectedEarlier, .hostKeyRejected: .rejected
+        default: nil
+        }
+    }
+
+    private func recordFailure(
+        _ reason: String, hostReachable: Bool, failures: Int, for id: UUID, hostKeyIssue: HostKeyIssue? = nil
+    ) {
         mutate(id) { state in
+            state.hostKeyIssue = hostKeyIssue
             state.status = .offline(reason: reason, hostReachable: hostReachable)
             state.consecutiveFailures = failures
             if state.offlineSince == nil { state.offlineSince = Date() }

@@ -25,7 +25,15 @@ typealias HostKeyPrompter = @Sendable (HostKeyChallenge) async -> Bool
 final class HostKeyVerifier: NIOSSHClientServerAuthenticationDelegate, @unchecked Sendable {
     private let host: String
     private let port: Int
-    private let pinned: OpenSSHPublicInfo?
+    /// "No key pinned" and "a key is pinned but cannot be read" must never be confused:
+    /// the latter would silently fall back to trust-on-first-use.
+    private enum Pin {
+        case none
+        case key(OpenSSHPublicInfo)
+        case corrupted
+    }
+
+    private let pin: Pin
     private let prompter: HostKeyPrompter?
     private let knownHosts: KnownHostsLookup?
 
@@ -46,7 +54,15 @@ final class HostKeyVerifier: NIOSSHClientServerAuthenticationDelegate, @unchecke
         self.knownHosts = knownHosts
         self.host = host
         self.port = port
-        self.pinned = pinnedKeyLine.flatMap { try? OpenSSHPublicInfo(authorizedKeysLine: $0) }
+        if let pinnedKeyLine, !pinnedKeyLine.trimmingCharacters(in: .whitespaces).isEmpty {
+            if let info = try? OpenSSHPublicInfo(authorizedKeysLine: pinnedKeyLine) {
+                self.pin = .key(info)
+            } else {
+                self.pin = .corrupted
+            }
+        } else {
+            self.pin = .none
+        }
         self.prompter = prompter
     }
 
@@ -62,7 +78,11 @@ final class HostKeyVerifier: NIOSSHClientServerAuthenticationDelegate, @unchecke
             return
         }
 
-        if let pinned {
+        switch pin {
+        case .corrupted:
+            fail(.pinnedHostKeyCorrupted, promise: validationCompletePromise)
+            return
+        case .key(let pinned):
             if pinned.blob == presented.blob {
                 accept(line: line, promise: validationCompletePromise)
             } else {
@@ -70,6 +90,8 @@ final class HostKeyVerifier: NIOSSHClientServerAuthenticationDelegate, @unchecke
                      promise: validationCompletePromise)
             }
             return
+        case .none:
+            break
         }
 
         var warning: String?

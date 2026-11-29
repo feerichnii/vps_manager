@@ -16,6 +16,8 @@ final class Server {
     /// Seconds between monitoring ticks.
     var monitoringInterval: Int
     var createdAt: Date
+    /// Allows legacy SSH algorithms (SHA-1 `ssh-rsa`, DH group14, AES-CTR) for old servers. Off by default.
+    var compatibilityMode: Bool = false
 
     init(
         id: UUID = UUID(),
@@ -27,7 +29,8 @@ final class Server {
         hostKey: String? = nil,
         monitoringEnabled: Bool = true,
         monitoringInterval: Int = 10,
-        createdAt: Date = .now
+        createdAt: Date = .now,
+        compatibilityMode: Bool = false
     ) {
         self.id = id
         self.name = name
@@ -39,6 +42,7 @@ final class Server {
         self.monitoringEnabled = monitoringEnabled
         self.monitoringInterval = monitoringInterval
         self.createdAt = createdAt
+        self.compatibilityMode = compatibilityMode
     }
 
     var config: ServerConfig {
@@ -51,7 +55,8 @@ final class Server {
             keyID: keyID,
             hostKey: hostKey,
             monitoringEnabled: monitoringEnabled,
-            monitoringInterval: monitoringInterval
+            monitoringInterval: monitoringInterval,
+            compatibilityMode: compatibilityMode
         )
     }
 }
@@ -67,6 +72,7 @@ struct ServerConfig: Identifiable, Hashable, Sendable {
     let hostKey: String?
     let monitoringEnabled: Bool
     let monitoringInterval: Int
+    var compatibilityMode: Bool = false
 
     var address: String { port == 22 ? "\(username)@\(host)" : "\(username)@\(host):\(port)" }
 }

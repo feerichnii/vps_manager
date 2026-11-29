@@ -65,6 +65,8 @@ struct AddServerWizard: View {
                     TextField("Порт SSH", text: $model.portText)
                     TextField("Пользователь", text: $model.username)
                     SecureField("Пароль", text: $model.password)
+                    Toggle("Режим совместимости (старый сервер)", isOn: $model.compatibilityMode)
+                        .help("Разрешает устаревшие алгоритмы SSH: SHA-1 ssh-rsa, DH group14, AES-CTR. Включайте, только если без этого не подключается.")
                     Text("Пароль нужен один раз — чтобы установить ключ. Он нигде не сохраняется.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
