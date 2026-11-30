@@ -20,11 +20,11 @@ enum RulesdError: LocalizedError, Equatable {
             }
             return "rulesd не ответил JSON: \(output.isEmpty ? "пустой вывод" : output)"
         case .apiMismatch(let server, let app):
-            server > app
+            return server > app
                 ? "Серверная часть новее приложения (api \(server), приложение знает \(app)). Обновите VPS Manager."
                 : "Серверная часть устарела (api \(server), нужен \(app)). Обновите узел из раздела «Цепочка»."
         case .notInstalled:
-            "rulesd на сервере не установлен"
+            return "rulesd на сервере не установлен"
         }
     }
 
