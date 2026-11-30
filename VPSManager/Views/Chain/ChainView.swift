@@ -225,7 +225,18 @@ struct ChainView: View {
         case .unknown:
             rows.append(("Трафик", .neutral, services.tunnel.state.isUp ? "проверка через минуту" : "—"))
         case let .ok(ip, latencyMS, _):
-            rows.append(("Трафик", .normal, "IP \(ip) · \(latencyMS) мс"))
+            let activeNode = status.activeEgress.flatMap { active in
+                config.egress.first(where: { $0.linkName == active.member })
+            }
+            switch TrafficProbe.EgressCheck.evaluate(observed: ip, expected: activeNode?.expectedEgressIP) {
+            case .unchecked:
+                rows.append((name: "Трафик", health: Health.normal, text: "IP \(ip) · \(latencyMS) мс · ожидаемый IP не задан"))
+            case .match:
+                rows.append((name: "Трафик", health: Health.normal, text: "IP \(ip) · \(latencyMS) мс · совпадает с ожидаемым"))
+            case .mismatch(let expected, let observed):
+                let node = activeNode?.linkName ?? "egress"
+                rows.append((name: "Трафик", health: Health.critical, text: "IP \(observed), ожидался \(expected) для \(node). Если правило отправило проверку напрямую, здесь адрес ingress."))
+            }
         case .failed(.unreachable(let why)):
             rows.append((name: "Трафик", health: Health.critical, text: "маршрут не проходит: \(why)"))
         case .failed(.probeUnavailable(let why)):

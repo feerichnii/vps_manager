@@ -17,6 +17,7 @@ struct ChainWizard: View {
     @State private var ingressID: UUID?
     @State private var egressIDs: [UUID] = []
     @State private var proxyURL = ""
+    @State private var expectedIPs: [UUID: String] = [:]
     @State private var localPort = 1080
     @State private var autoStart = true
     @State private var error: String?
@@ -62,6 +63,25 @@ struct ChainWizard: View {
                 } footer: {
                     Text("Порядок выбора = порядок в группе fallback: работает первый живой, остальные — резерв.")
                 }
+                if !egressIDs.isEmpty {
+                    Section {
+                        ForEach(egressIDs, id: \.self) { id in
+                            if let server = servers.first(where: { $0.id == id }) {
+                                TextField(server.name, text: expectedBinding(id), prompt: Text("например 203.0.113.10"))
+                                    .font(.body.monospaced())
+                            }
+                        }
+                        if hasInvalidExpectedIP {
+                            Text("Адрес не похож на IPv4 или IPv6.")
+                                .font(.caption)
+                                .foregroundStyle(.red)
+                        }
+                    } header: {
+                        Text("Ожидаемый выходной IP")
+                    } footer: {
+                        Text("Адрес, с которым сайты видят egress: это IP прокси, а не VPS. Поле пустое — проверка не сравнивает IP.")
+                    }
+                }
                 Section {
                     SecureField("http://user:pass@host:port или socks5://…", text: $proxyURL)
                 } header: {
@@ -91,7 +111,7 @@ struct ChainWizard: View {
                     .keyboardShortcut(.cancelAction)
                 Button(chain == nil ? "Создать и установить" : "Сохранить и обновить") { save() }
                     .keyboardShortcut(.defaultAction)
-                    .disabled(ingressID == nil || egressIDs.isEmpty || name.trimmingCharacters(in: .whitespaces).isEmpty)
+                    .disabled(ingressID == nil || egressIDs.isEmpty || hasInvalidExpectedIP || name.trimmingCharacters(in: .whitespaces).isEmpty)
             }
             .padding(20)
         }
@@ -103,6 +123,20 @@ struct ChainWizard: View {
     /// Only servers whose host key is confirmed: the deploy and the tunnel never ask about keys in the background.
     private var eligible: [Server] { servers.filter { $0.hostKey != nil } }
     private var hiddenServers: [Server] { servers.filter { $0.hostKey == nil } }
+
+    private var hasInvalidExpectedIP: Bool {
+        egressIDs.contains { id in
+            let trimmed = (expectedIPs[id] ?? "").trimmingCharacters(in: .whitespaces)
+            return !trimmed.isEmpty && !TrafficProbe.EgressCheck.isValidAddress(trimmed)
+        }
+    }
+
+    private func expectedBinding(_ id: UUID) -> Binding<String> {
+        Binding(
+            get: { expectedIPs[id] ?? "" },
+            set: { expectedIPs[id] = $0 }
+        )
+    }
 
     private func egressBinding(_ id: UUID) -> Binding<Bool> {
         Binding(
@@ -121,6 +155,9 @@ struct ChainWizard: View {
         let nodes = (try? context.fetch(FetchDescriptor<ChainNode>()))?.filter { $0.chainID == chain.id } ?? []
         ingressID = nodes.first { $0.role == .ingress }?.serverID
         egressIDs = nodes.filter { $0.role == .egress }.sorted { $0.order < $1.order }.map(\.serverID)
+        for node in nodes where node.role == .egress {
+            if let ip = node.expectedEgressIP { expectedIPs[node.serverID] = ip }
+        }
         proxyURL = services.proxyURL(for: chain.id) ?? ""
     }
 
@@ -148,7 +185,10 @@ struct ChainWizard: View {
                 link = "egress-\(n)"
                 used.insert(link!)
             }
-            context.insert(ChainNode(chainID: target.id, serverID: serverID, role: .egress, order: index, linkName: link))
+            let node = ChainNode(chainID: target.id, serverID: serverID, role: .egress, order: index, linkName: link)
+            let expected = expectedIPs[serverID]?.trimmingCharacters(in: .whitespaces) ?? ""
+            node.expectedEgressIP = expected.isEmpty ? nil : expected
+            context.insert(node)
         }
         do {
             try context.save()
