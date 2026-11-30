@@ -29,9 +29,11 @@ packages:
   Citadel:
     url: https://github.com/orlandos-nl/Citadel.git
     from: 0.12.0
+  # 1.99.2+ не собирается Xcode 26.3 (Swift 6.2.4): PowerlineRenderer.swift:386, выражение слишком сложно для
+  # type checker. Снять закрепление, когда выйдет исправленный релиз.
   SwiftTerm:
     url: https://github.com/migueldeicaza/SwiftTerm.git
-    from: 1.99.4
+    exactVersion: 1.99.1
   # Transitive dependencies that the app imports directly.
   # Third-party fork that Citadel itself depends on. Pinned to an exact version (commit d88989f, recorded in
   # Package.resolved): the SSH stack is the most sensitive part of the app. Compare changes against

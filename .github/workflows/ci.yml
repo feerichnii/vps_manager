@@ -10,6 +10,15 @@ jobs:
     runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
+      # Зависимости из Package.resolved требуют Swift tools 6.2+, а Xcode по умолчанию на раннере старее:
+      # берём самый новый из установленных.
+      - name: Select newest Xcode
+        run: |
+          latest="$(ls -d /Applications/Xcode_*.app | sort -V | tail -1)"
+          echo "Using $latest"
+          sudo xcode-select -s "$latest"
+          xcodebuild -version
+          swift --version
       - name: Install XcodeGen
         run: brew install xcodegen
       - name: Cache Swift packages
