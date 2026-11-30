@@ -88,16 +88,38 @@ struct RulesEditorView: View {
                 )
                 .panel()
             } else {
-                List {
-                    ForEach(Array(rules.enumerated()), id: \.element.id) { index, rule in
-                        RuleRow(index: index, rule: binding(for: rule), targets: targets) {
-                            rules.removeAll { $0.id == rule.id }
-                        }
+                VStack(spacing: 0) {
+                    HStack(spacing: 10) {
+                        Text("#").frame(width: 22, alignment: .trailing)
+                        Text("Тип").frame(width: 140, alignment: .leading)
+                        Text("Значение")
+                        Spacer()
+                        Text("Маршрут").frame(width: 150, alignment: .leading)
+                        Color.clear.frame(width: 24)
                     }
-                    .onMove { rules.move(fromOffsets: $0, toOffset: $1) }
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 8)
+                    .background(Theme.surfaceRaised)
+
+                    List {
+                        ForEach(Array(rules.enumerated()), id: \.element.id) { index, rule in
+                            RuleRow(index: index, rule: binding(for: rule), targets: targets) {
+                                rules.removeAll { $0.id == rule.id }
+                            }
+                        }
+                        .onMove { rules.move(fromOffsets: $0, toOffset: $1) }
+                    }
+                    .listStyle(.inset(alternatesRowBackgrounds: true))
+                    .scrollContentBackground(.hidden)
+                    .frame(minHeight: 220)
                 }
-                .listStyle(.inset(alternatesRowBackgrounds: true))
-                .frame(minHeight: 220)
+                .background(Theme.surface, in: RoundedRectangle(cornerRadius: Theme.cornerRadius, style: .continuous))
+                .overlay {
+                    RoundedRectangle(cornerRadius: Theme.cornerRadius, style: .continuous)
+                        .strokeBorder(Theme.border, lineWidth: 1)
+                }
                 .clipShape(RoundedRectangle(cornerRadius: Theme.cornerRadius, style: .continuous))
             }
         }

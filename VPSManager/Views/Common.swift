@@ -25,15 +25,19 @@ extension View {
 
 /// Shared metrics so every panel, card and banner looks the same.
 enum Theme {
-    static let cornerRadius: CGFloat = 12
+    static let cornerRadius: CGFloat = 10
     static let panelPadding: CGFloat = 16
-    /// Gap between panels on a screen.
     static let spacing: CGFloat = 16
-    /// Gap between cards inside a grid.
-    static let gridSpacing: CGFloat = 12
+    static let gridSpacing: CGFloat = 10
     static let cardHeight: CGFloat = 112
-    /// Neutral accent for icons and chart series. Explicit blue (not the system accent) keeps palettes predictable.
-    static let accent = Color.blue
+
+    static let windowBackground = Color(red: 0.075, green: 0.09, blue: 0.115)
+    static let sidebarBackground = Color(red: 0.105, green: 0.125, blue: 0.16)
+    static let surface = Color(red: 0.125, green: 0.14, blue: 0.155)
+    static let surfaceRaised = Color(red: 0.17, green: 0.18, blue: 0.19)
+    static let sidebarSelection = Color(red: 0.28, green: 0.31, blue: 0.37)
+    static let border = Color.white.opacity(0.12)
+    static let accent = Color(red: 0.24, green: 0.58, blue: 0.96)
 }
 
 /// Semantic state of a metric or object: green = normal, orange = warning, red = problem, gray = no data.
@@ -84,12 +88,12 @@ private struct PanelModifier: ViewModifier {
         let shape = RoundedRectangle(cornerRadius: Theme.cornerRadius, style: .continuous)
         content
             .padding(padding)
-            .background(.regularMaterial, in: shape)
-            .background {
+            .background(shape.fill(Theme.surface))
+            .overlay {
                 if let tint { shape.fill(tint.opacity(0.07)) }
             }
             .overlay {
-                shape.strokeBorder(tint?.opacity(0.30) ?? Color(nsColor: .separatorColor), lineWidth: 1)
+                shape.strokeBorder(tint?.opacity(0.38) ?? Theme.border, lineWidth: 1)
             }
     }
 }
@@ -111,7 +115,7 @@ struct SectionCard<Content: View>: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             Label {
-                Text(title).font(.headline)
+                Text(title).font(.headline.weight(.semibold))
             } icon: {
                 if let systemImage {
                     Image(systemName: systemImage).foregroundStyle(tint ?? Theme.accent)
@@ -151,7 +155,7 @@ struct NoticeBanner<Trailing: View>: View {
                 .foregroundStyle(health.color)
                 .frame(width: 26)
             VStack(alignment: .leading, spacing: 3) {
-                Text(title).font(.headline)
+                Text(title).font(.headline.weight(.semibold))
                 if let message {
                     Text(message)
                         .font(.caption)
@@ -202,6 +206,7 @@ struct MetricCard: View {
             }
             Text(value)
                 .font(.title2.monospacedDigit().weight(.semibold))
+                .foregroundStyle(.white)
                 .lineLimit(1)
                 .minimumScaleFactor(0.7)
             Group {
