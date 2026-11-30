@@ -86,10 +86,10 @@ final class TunnelEngine: @unchecked Sendable {
     }
 
     private func accept(_ inbound: Channel) -> EventLoopFuture<Void> {
-        let (connection, port, admitted) = lock.withLock { () -> (SSHConnection?, Int, Bool) in
-            guard openConnections < maxConnections else { return (connection, remotePort, false) }
+        let (sshConnection, port, admitted) = lock.withLock { () -> (SSHConnection?, Int, Bool) in
+            guard openConnections < maxConnections else { return (self.connection, self.remotePort, false) }
             openConnections += 1
-            return (connection, remotePort, true)
+            return (self.connection, self.remotePort, true)
         }
         guard admitted else { return inbound.close() }
         inbound.closeFuture.whenComplete { [weak self] _ in
@@ -97,7 +97,7 @@ final class TunnelEngine: @unchecked Sendable {
             self.lock.withLock { self.openConnections -= 1 }
         }
         // Fail closed: while the SSH link is down, connections are refused rather than sent around the chain.
-        guard let connection, connection.isConnected else { return inbound.close() }
+        guard let connection = sshConnection, connection.isConnected else { return inbound.close() }
 
         let originator = inbound.remoteAddress ?? (try? SocketAddress(ipAddress: "127.0.0.1", port: 0))
         guard let originator else { return inbound.close() }
