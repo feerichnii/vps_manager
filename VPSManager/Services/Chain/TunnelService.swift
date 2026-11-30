@@ -174,7 +174,7 @@ final class TunnelService {
     enum TrafficState: Equatable {
         case unknown
         case ok(ip: String, latencyMS: Int, at: Date)
-        case failed(String)
+        case failed(TrafficProbe.Failure)
     }
 
     private(set) var state: State = .stopped
@@ -237,6 +237,11 @@ final class TunnelService {
                 self?.setState(.failed(Self.serviceInstalledMessage))
                 return
             }
+            let foreign = await ListenerInspector.listenerPIDs(port: localPort)
+            if !foreign.isEmpty {
+                self?.setState(.failed("порт \(localPort) занят процессом \(foreign.map { String($0) }.joined(separator: ", ")) — не встроенным туннелем и не службой"))
+                return
+            }
             do {
                 try await engine.listen(port: localPort)
             } catch {
@@ -276,12 +281,22 @@ final class TunnelService {
             }
             while !Task.isCancelled {
                 let started = Date()
-                let listening = await TunnelProbe.isListening(port: localPort)
+                let owner = await ListenerInspector.owner(port: localPort)
                 guard !Task.isCancelled else { break }
-                if listening {
-                    self?.setState(.up(latencyMS: Int(Date().timeIntervalSince(started) * 1000)))
-                } else {
-                    self?.setState(.reconnecting("служба не отвечает на 127.0.0.1:\(localPort)"))
+                switch owner {
+                case .service:
+                    let listening = await TunnelProbe.isListening(port: localPort)
+                    if listening {
+                        self?.setState(.up(latencyMS: Int(Date().timeIntervalSince(started) * 1000)))
+                    } else {
+                        self?.setState(.reconnecting("служба записана как владелец порта, но не принимает соединения"))
+                    }
+                case .none:
+                    self?.setState(.reconnecting("служба не слушает 127.0.0.1:\(localPort)"))
+                case .serviceNotRunning(let pids):
+                    self?.setState(.reconnecting("служба не запущена, порт занят процессом \(pids.map { String($0) }.joined(separator: ", "))"))
+                case .foreign(let pids):
+                    self?.setState(.failed("порт \(localPort) занят чужим процессом \(pids.map { String($0) }.joined(separator: ", ")), служба его не получила"))
                 }
                 await kicker.wait(seconds: Self.healthInterval)
             }
@@ -314,7 +329,7 @@ final class TunnelService {
             let result = try await TrafficProbe.run(socksPort: port)
             outcome = .ok(ip: result.ip, latencyMS: result.latencyMS, at: .now)
         } catch {
-            outcome = .failed(describe(error))
+            outcome = .failed(TrafficProbe.failure(for: error))
         }
         guard state.isUp else { return }
         traffic = outcome

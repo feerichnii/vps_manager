@@ -133,4 +133,18 @@ final class ChainLogicTests: XCTestCase {
         XCTAssertNil(TrafficProbe.parseIP("fl=1\nts=1\n"))
         XCTAssertNil(TrafficProbe.parseIP("ip=\n"))
     }
+
+    func testListenerOwnerParsingReadsLsofAndLaunchctl() {
+        XCTAssertEqual(ListenerInspector.parseLsofPIDs("p123\nf4\np456\nf5\n"), [123, 456])
+        XCTAssertEqual(ListenerInspector.parseLsofPIDs(""), [])
+        XCTAssertEqual(ListenerInspector.parseLaunchctlPID("gui/501/x = {\n\tstate = running\n\tpid = 4321\n}"), 4321)
+        XCTAssertNil(ListenerInspector.parseLaunchctlPID("state = not running"))
+    }
+
+    func testTrafficFailureSeparatesChainFromProbeEndpoint() {
+        guard case .unreachable = TrafficProbe.failure(for: URLError(.timedOut)) else { return XCTFail("timeout through the chain is unreachable") }
+        guard case .probeUnavailable = TrafficProbe.failure(for: TrafficProbe.ProbeError.badStatus(503)) else {
+            return XCTFail("HTTP error from the check endpoint is probe-unavailable")
+        }
+    }
 }

@@ -8,6 +8,18 @@ enum TrafficProbe {
         let latencyMS: Int
     }
 
+    /// `unreachable`: the request did not get through the chain (SOCKS refused, timed out, connection lost).
+    /// `probeUnavailable`: the chain carried the request, but the check endpoint did not answer usefully.
+    enum Failure: Equatable, Sendable {
+        case unreachable(String)
+        case probeUnavailable(String)
+    }
+
+    static func failure(for error: Error) -> Failure {
+        if error is URLError { return .unreachable(describe(error)) }
+        return .probeUnavailable(describe(error))
+    }
+
     enum ProbeError: LocalizedError {
         case badStatus(Int)
         case noAddress

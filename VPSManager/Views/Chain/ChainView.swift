@@ -226,8 +226,10 @@ struct ChainView: View {
             rows.append(("Трафик", .neutral, services.tunnel.state.isUp ? "проверка через минуту" : "—"))
         case let .ok(ip, latencyMS, _):
             rows.append(("Трафик", .normal, "IP \(ip) · \(latencyMS) мс"))
-        case .failed(let why):
-            rows.append(("Трафик", .critical, why))
+        case .failed(.unreachable(let why)):
+            rows.append((name: "Трафик", health: Health.critical, text: "маршрут не проходит: \(why)"))
+        case .failed(.probeUnavailable(let why)):
+            rows.append((name: "Трафик", health: Health.warning, text: "маршрут не проверен, проверочный адрес недоступен: \(why)"))
         }
         return rows
     }
