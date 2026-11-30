@@ -175,13 +175,14 @@ actor SSHConnectionPool {
 
         let pinned = learnedHostKeys[server.id] ?? server.hostKey
         let serverID = server.id
-        let askUser: HostKeyPrompter? = interactive ? prompter.map { prompter in
-            { [weak self] challenge in
+        var askUser: HostKeyPrompter?
+        if interactive, let prompter {
+            askUser = { [weak self] challenge in
                 let accepted = await prompter(challenge)
                 if !accepted { await self?.rememberRejection(serverID, fingerprint: challenge.fingerprint, generation: gen) }
                 return accepted
             }
-        } : nil
+        }
 
         let connection = try await SSHConnection.connect(
             host: server.host,

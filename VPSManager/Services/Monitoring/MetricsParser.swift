@@ -90,8 +90,8 @@ enum MetricsParser {
                 if parts.count >= 2, let kb = UInt64(parts[1]) { info[String(parts[0])] = kb * 1024 }
             }
             let total = info["MemTotal"] ?? 0
-            let available = info["MemAvailable"]
-                ?? ((info["MemFree"] ?? 0) + (info["Buffers"] ?? 0) + (info["Cached"] ?? 0) + (info["SReclaimable"] ?? 0))
+            let reclaimable: UInt64 = (info["MemFree"] ?? 0) + (info["Buffers"] ?? 0) + (info["Cached"] ?? 0) + (info["SReclaimable"] ?? 0)
+            let available: UInt64 = info["MemAvailable"] ?? reclaimable
             parsed.memTotal = total
             parsed.memUsed = total > available ? total - available : 0
             parsed.swapTotal = info["SwapTotal"] ?? 0
