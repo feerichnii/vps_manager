@@ -9,7 +9,7 @@ jobs:
   test:
     runs-on: macos-15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       # Зависимости из Package.resolved требуют Swift tools 6.2+, а Xcode по умолчанию на раннере старее:
       # берём самый новый из установленных.
       - name: Select newest Xcode
