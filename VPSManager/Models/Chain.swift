@@ -54,6 +54,9 @@ final class ChainNode {
     /// Release reported by `rulesd install` the last time the app deployed this node.
     var installedRelease: String?
     var lastDeployAt: Date?
+    /// Public address that traffic leaving this egress must show in the end-to-end check; nil — not checked.
+    /// Set by hand because egress exits through `PROXY_URL`, so the server's own address is not the exit address.
+    var expectedEgressIP: String?
 
     init(chainID: UUID, serverID: UUID, role: ChainRole, order: Int = 0, linkName: String? = nil) {
         self.id = UUID()
@@ -75,6 +78,7 @@ struct ChainConfig: Identifiable, Hashable, Sendable {
         let role: ChainRole
         let order: Int
         let linkName: String?
+        var expectedEgressIP: String? = nil
     }
 
     let id: UUID
@@ -101,7 +105,14 @@ extension Chain {
             localSocksPort: localSocksPort,
             nodes: mine.compactMap { node in
                 guard let server = byID[node.serverID] else { return nil }
-                return ChainConfig.Node(id: node.id, server: server.config, role: node.role, order: node.order, linkName: node.linkName)
+                return ChainConfig.Node(
+                    id: node.id,
+                    server: server.config,
+                    role: node.role,
+                    order: node.order,
+                    linkName: node.linkName,
+                    expectedEgressIP: node.expectedEgressIP
+                )
             },
             tunnelAsService: tunnelAsService
         )
