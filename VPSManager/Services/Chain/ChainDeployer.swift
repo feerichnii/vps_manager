@@ -88,7 +88,7 @@ final class ChainDeployer {
                     try await client.linkAuthorize(name: name, publicKey: key.publicKey, on: node.server)
                 }
                 guard let hostKey = auth.hostKey ?? node.server.hostKey else { throw DeployError.noHostKey(node.server.name) }
-                _ = try await step(ingress.server.name, "Связь \(name) → \(node.server.name)", summary: { "порт \($0.localPort)" }) {
+                _ = try await step(ingress.server.name, "Связь \(name) → \(node.server.name)", summary: { (added: LinkAdded) in "порт \(added.localPort)" }) {
                     let added = try await client.linkAdd(
                         name: name, egress: node.server, hostKey: hostKey, group: Self.egressGroup, on: ingress.server
                     )
