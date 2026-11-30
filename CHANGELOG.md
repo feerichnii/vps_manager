@@ -4,6 +4,9 @@
 
 ## [Не выпущено] — цепочка Mac → ingress → egress
 
+### Удалено
+- `rulesd serve` и пакет `internal/web` (веб-дашборд). `rulesd` без подкоманды завершается с кодом использования `2`, а не запускает веб-сервер.
+
 ### Добавлено
 - `server/`: бывший route_to_hell (`rulesd`, Go) с сохранённой историей; собирается `make server` и встраивается в бандл.
 - `rulesd secret status|set|unset` — `PROXY_URL` на egress из файла, значения не выводятся.
