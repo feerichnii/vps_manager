@@ -13,13 +13,16 @@ final class Chain {
     var localSocksPort: Int = 1080
     /// Start the tunnel when the app launches.
     var tunnelAutoStart: Bool = false
+    /// Run the tunnel as a LaunchAgent (survives closing the app) instead of inside the app.
+    var tunnelAsService: Bool = false
     var createdAt: Date = Date.now
 
-    init(id: UUID = UUID(), name: String, localSocksPort: Int = 1080, tunnelAutoStart: Bool = false) {
+    init(id: UUID = UUID(), name: String, localSocksPort: Int = 1080, tunnelAutoStart: Bool = false, tunnelAsService: Bool = false) {
         self.id = id
         self.name = name
         self.localSocksPort = localSocksPort
         self.tunnelAutoStart = tunnelAutoStart
+        self.tunnelAsService = tunnelAsService
         self.createdAt = .now
     }
 }
@@ -78,6 +81,7 @@ struct ChainConfig: Identifiable, Hashable, Sendable {
     let name: String
     let localSocksPort: Int
     let nodes: [Node]
+    var tunnelAsService: Bool = false
 
     var ingress: Node? { nodes.first { $0.role == .ingress } }
     var egress: [Node] { nodes.filter { $0.role == .egress }.sorted { $0.order < $1.order } }
@@ -98,7 +102,8 @@ extension Chain {
             nodes: mine.compactMap { node in
                 guard let server = byID[node.serverID] else { return nil }
                 return ChainConfig.Node(id: node.id, server: server.config, role: node.role, order: node.order, linkName: node.linkName)
-            }
+            },
+            tunnelAsService: tunnelAsService
         )
     }
 }

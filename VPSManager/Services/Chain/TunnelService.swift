@@ -158,10 +158,18 @@ final class TunnelService {
         }
     }
 
+    /// `.app`: the tunnel lives in this process and stops with it. `.service`: a LaunchAgent holds the tunnel and
+    /// outlives the app; this object only installs it and watches the local port.
+    enum Mode: Equatable, Sendable {
+        case app
+        case service
+    }
+
     private(set) var state: State = .stopped
     private(set) var activeConnections = 0
     private(set) var localPort = 1080
     private(set) var chainID: UUID?
+    @ObservationIgnored var onStateChange: (@MainActor (State) -> Void)?
 
     @ObservationIgnored private let pool: SSHConnectionPool
     @ObservationIgnored private let engine = TunnelEngine()
@@ -170,6 +178,9 @@ final class TunnelService {
     @ObservationIgnored private var pathMonitor: NWPathMonitor?
     @ObservationIgnored private var wakeObserver: NSObjectProtocol?
     @ObservationIgnored private var statsTimer: Timer?
+    @ObservationIgnored private let agent = TunnelAgent()
+    @ObservationIgnored private var agentQueue: Task<Void, Never>?
+    @ObservationIgnored private var serviceActive = false
 
     static let healthInterval: TimeInterval = 15
 
@@ -178,15 +189,19 @@ final class TunnelService {
     }
 
     /// Starts (or restarts) the tunnel to `ingress`; `remotePort` is mihomo's SOCKS port there.
-    func start(chainID: UUID, ingress: ServerConfig, localPort: Int, remotePort: Int) {
+    func start(chainID: UUID, ingress: ServerConfig, localPort: Int, remotePort: Int, mode: Mode = .app) {
         stop()
         self.chainID = chainID
         self.localPort = localPort
-        state = .connecting
+        setState(.connecting)
 
         let kicker = TunnelKicker()
         self.kicker = kicker
         observeSystemEvents()
+        if mode == .service {
+            startService(ingress: ingress, localPort: localPort, remotePort: remotePort, kicker: kicker)
+            return
+        }
         statsTimer = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated { self?.activeConnections = self?.engine.activeConnections ?? 0 }
         }
@@ -197,18 +212,78 @@ final class TunnelService {
             do {
                 try await engine.listen(port: localPort)
             } catch {
-                self?.state = .failed(describe(error))
+                self?.setState(.failed(describe(error)))
                 return
             }
             await Self.supervise(engine: engine, pool: pool, ingress: ingress, remotePort: remotePort, kicker: kicker) { @MainActor state in
-                self?.state = state
+                self?.setState(state)
             }
         }
+    }
+
+    private func startService(ingress: ServerConfig, localPort: Int, remotePort: Int, kicker: TunnelKicker) {
+        serviceActive = true
+        let spec: TunnelAgentSpec
+        do {
+            spec = try TunnelAgentSpec(
+                ingress: ingress, localPort: localPort, remotePort: remotePort, agentSocket: SSHAgentClient.defaultSocketPath()
+            )
+        } catch {
+            setState(.failed(describe(error)))
+            return
+        }
+        let agent = agent
+        let installing = enqueueAgent { () async -> String? in
+            do {
+                try await agent.install(spec)
+                return nil
+            } catch {
+                return describe(error)
+            }
+        }
+        supervisor = Task { [weak self] in
+            if let failure = await installing.value {
+                self?.setState(.failed(failure))
+                return
+            }
+            while !Task.isCancelled {
+                let started = Date()
+                let listening = await TunnelProbe.isListening(port: localPort)
+                guard !Task.isCancelled else { break }
+                if listening {
+                    self?.setState(.up(latencyMS: Int(Date().timeIntervalSince(started) * 1000)))
+                } else {
+                    self?.setState(.reconnecting("служба не отвечает на 127.0.0.1:\(localPort)"))
+                }
+                await kicker.wait(seconds: Self.healthInterval)
+            }
+        }
+    }
+
+    /// Runs agent operations one after another in call order: a stop right after a start must not race the install.
+    private func enqueueAgent<T: Sendable>(_ operation: @escaping @Sendable () async -> T) -> Task<T, Never> {
+        let previous = agentQueue
+        let task = Task<T, Never> {
+            await previous?.value
+            return await operation()
+        }
+        agentQueue = Task { _ = await task.value }
+        return task
+    }
+
+    private func setState(_ new: State) {
+        state = new
+        onStateChange?(new)
     }
 
     func stop() {
         supervisor?.cancel()
         supervisor = nil
+        if serviceActive {
+            serviceActive = false
+            let agent = agent
+            _ = enqueueAgent { () async -> Void in await agent.remove() }
+        }
         let kicker = kicker
         Task { await kicker.kick() } // wake a sleeping supervisor so it sees the cancellation
         pathMonitor?.cancel()
@@ -219,7 +294,7 @@ final class TunnelService {
         statsTimer = nil
         engine.setConnection(nil, remotePort: 0)
         engine.stopListening()
-        state = .stopped
+        setState(.stopped)
         activeConnections = 0
     }
 

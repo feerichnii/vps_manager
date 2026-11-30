@@ -67,6 +67,8 @@ final class AppServices {
         self.tunnel = TunnelService(pool: pool)
         self.deployer = ChainDeployer(pool: pool, components: components)
         self.chainStatus = ChainStatusService(pool: pool, notifier: demo ? nil : systemNotifier)
+        let status = self.chainStatus
+        tunnel.onStateChange = { state in status.tunnelChanged(state) }
 
         if !demo, KeychainStore.currentBacking == .dataProtection {
             // One-time move of keys from the login keychain; items that fail to copy stay where they are.
@@ -133,7 +135,13 @@ final class AppServices {
     func startTunnel(_ chain: ChainConfig) {
         guard let ingress = chain.ingress else { return }
         // mihomo on the ingress listens on the default SOCKS port that `rulesd install` writes into node.yaml.
-        tunnel.start(chainID: chain.id, ingress: ingress.server, localPort: chain.localSocksPort, remotePort: 1080)
+        tunnel.start(
+            chainID: chain.id,
+            ingress: ingress.server,
+            localPort: chain.localSocksPort,
+            remotePort: 1080,
+            mode: chain.tunnelAsService ? .service : .app
+        )
     }
 
     func proxyURL(for chainID: UUID) -> String? {

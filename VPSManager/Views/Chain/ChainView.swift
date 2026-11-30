@@ -126,6 +126,20 @@ struct ChainView: View {
                 LabeledContent("Порт", value: "127.0.0.1:\(chain.localSocksPort)")
                 LabeledContent("Соединений", value: "\(services.tunnel.activeConnections)")
             }
+            Toggle(isOn: Binding(
+                get: { chain.tunnelAsService },
+                set: { on in
+                    chain.tunnelAsService = on
+                    try? context.save()
+                    services.chainDidChange()
+                }
+            )) {
+                Text("Работать как служба")
+            }
+            .toggleStyle(.switch)
+            Text("Туннель живёт в LaunchAgent и переживает закрытие приложения. Нужен ssh-agent с ключом для ingress; ключ на диск не копируется. Приложение только ставит службу и следит за портом.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
             if case .reconnecting(let why) = services.tunnel.state {
                 StateRow(health: .warning, text: why)
             }

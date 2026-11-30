@@ -43,4 +43,82 @@ final class ChainLogicTests: XCTestCase {
         let manifest = try JSONDecoder().decode(ComponentStore.BundleManifest.self, from: Data(json.utf8))
         XCTAssertEqual(manifest.files["amd64"]?.file, "rulesd_linux_amd64")
     }
+
+    private func ingress(port: Int = 22, host: String = "203.0.113.5", agent: String? = "SHA256:abc") -> ServerConfig {
+        ServerConfig(
+            id: UUID(), name: "ingress", host: host, port: port, username: "root", keyID: nil,
+            hostKey: "ssh-ed25519 AAAAC3Nza comment", monitoringEnabled: false, monitoringInterval: 10,
+            agentKeyFingerprint: agent
+        )
+    }
+
+    func testTunnelAgentSpecBuildsSSHArgumentsAndPlist() throws {
+        let spec = try TunnelAgentSpec(ingress: ingress(port: 2222), localPort: 1080, remotePort: 1080, agentSocket: "/tmp/agent.sock")
+        XCTAssertEqual(spec.knownHostsLine, "[203.0.113.5]:2222 ssh-ed25519 AAAAC3Nza")
+
+        let args = spec.sshArguments(knownHostsPath: "/tmp/known_hosts")
+        XCTAssertTrue(args.contains("-N"))
+        XCTAssertTrue(args.contains("ExitOnForwardFailure=yes"))
+        XCTAssertTrue(args.contains("StrictHostKeyChecking=yes"))
+        XCTAssertTrue(args.contains("IdentityAgent=/tmp/agent.sock"))
+        XCTAssertEqual(Array(args.suffix(3)), ["-L", "127.0.0.1:1080:127.0.0.1:1080", "root@203.0.113.5"])
+        XCTAssertEqual(args[args.firstIndex(of: "-p")! + 1], "2222")
+
+        let data = try spec.plistData(knownHostsPath: "/tmp/known_hosts", logPath: "/tmp/tunnel.log")
+        let plist = try XCTUnwrap(PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any])
+        XCTAssertEqual(plist["Label"] as? String, TunnelAgentPaths.label)
+        XCTAssertEqual(plist["ProgramArguments"] as? [String], ["/usr/bin/ssh"] + args)
+        XCTAssertEqual(plist["KeepAlive"] as? Bool, true)
+        XCTAssertEqual(plist["RunAtLoad"] as? Bool, true)
+    }
+
+    func testTunnelAgentKnownHostsLineUsesBarePortTwentyTwo() throws {
+        let spec = try TunnelAgentSpec(ingress: ingress(), localPort: 1080, remotePort: 1080, agentSocket: "/tmp/agent.sock")
+        XCTAssertEqual(spec.knownHostsLine, "203.0.113.5 ssh-ed25519 AAAAC3Nza")
+    }
+
+    func testTunnelAgentRefusesWithoutAgentKeyOrHostKeyOrSocket() {
+        XCTAssertThrowsError(try TunnelAgentSpec(ingress: ingress(agent: nil), localPort: 1080, remotePort: 1080, agentSocket: "/tmp/a")) {
+            guard case TunnelAgentError.needsAgentKey = $0 else { return XCTFail("\($0)") }
+        }
+        XCTAssertThrowsError(try TunnelAgentSpec(ingress: ingress(), localPort: 1080, remotePort: 1080, agentSocket: nil)) {
+            guard case TunnelAgentError.noAgentSocket = $0 else { return XCTFail("\($0)") }
+        }
+        let noHostKey = ServerConfig(
+            id: UUID(), name: "ingress", host: "203.0.113.5", port: 22, username: "root", keyID: nil,
+            hostKey: nil, monitoringEnabled: false, monitoringInterval: 10, agentKeyFingerprint: "SHA256:abc"
+        )
+        XCTAssertThrowsError(try TunnelAgentSpec(ingress: noHostKey, localPort: 1080, remotePort: 1080, agentSocket: "/tmp/a")) {
+            guard case TunnelAgentError.noHostKey = $0 else { return XCTFail("\($0)") }
+        }
+    }
+
+    func testTunnelAgentRejectsOptionLikeHost() {
+        XCTAssertThrowsError(try TunnelAgentSpec(ingress: ingress(host: "-oProxyCommand=x"), localPort: 1080, remotePort: 1080, agentSocket: "/tmp/a")) {
+            guard case TunnelAgentError.invalidTarget = $0 else { return XCTFail("\($0)") }
+        }
+    }
+
+    func testChainAlertTrackerFiresOnlyOnTransitions() {
+        var tunnel = ChainAlertTracker()
+        XCTAssertEqual(tunnel.tunnel(.up), [])
+        XCTAssertEqual(tunnel.tunnel(.down("нет ответа")), [.tunnelDown(reason: "нет ответа")])
+        XCTAssertEqual(tunnel.tunnel(.down("всё ещё нет")), [])
+        XCTAssertEqual(tunnel.tunnel(.up), [.tunnelRestored])
+        XCTAssertEqual(tunnel.tunnel(.stopped), [])
+        XCTAssertEqual(tunnel.tunnel(.down("после остановки")), [], "a fresh start is a new baseline")
+
+        var links = ChainAlertTracker()
+        XCTAssertNil(links.link(name: "egress-1", alive: false), "first reading is a baseline")
+        XCTAssertEqual(links.link(name: "egress-1", alive: true), .linkRestored(name: "egress-1"))
+        XCTAssertEqual(links.link(name: "egress-1", alive: false), .linkDown(name: "egress-1"))
+
+        var egress = ChainAlertTracker()
+        XCTAssertNil(egress.egress(member: "primary", primary: "primary"))
+        XCTAssertEqual(egress.egress(member: "backup", primary: "primary"), .fallbackActive(member: "backup"))
+        XCTAssertEqual(egress.egress(member: "primary", primary: "primary"), .fallbackRestored(member: "primary"))
+        XCTAssertNil(egress.egress(member: nil, primary: "primary"))
+        XCTAssertTrue(ChainAlert.tunnelRestored.isRecovery)
+        XCTAssertFalse(ChainAlert.fallbackActive(member: "backup").isRecovery)
+    }
 }

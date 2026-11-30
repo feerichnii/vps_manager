@@ -62,6 +62,19 @@ rulesd uninstall --purge             # удалить всё, что стави�
 
 Если туннель на Mac не поднимается из-за занятого порта: `lsof -nP -iTCP:1080 -sTCP:LISTEN` покажет, кто его держит; порт меняется в «Изменить цепочку».
 
+## Если туннель-служба на Mac не отвечает или мешает
+
+Служба туннеля (включается переключателем «Работать как служба» в разделе «Туннель для Surge») — это LaunchAgent `com.feerichnii.VPSManager.tunnel`. Она переживает закрытие приложения, поэтому остановить её одним выключателем в приложении может быть недостаточно, если приложение не запущено.
+
+```sh
+launchctl print gui/$(id -u)/com.feerichnii.VPSManager.tunnel     # состояние
+tail -n 100 ~/Library/Logs/VPSManager/tunnel.log                  # причина, например отказ ключа
+launchctl bootout gui/$(id -u)/com.feerichnii.VPSManager.tunnel   # остановить
+rm ~/Library/LaunchAgents/com.feerichnii.VPSManager.tunnel.plist  # чтобы не вернулась при входе
+```
+
+Служба входит на ingress только по ключу из ssh-agent: если агент перезапущен без ключа, `ssh` в логе напишет `Permission denied`. Добавьте ключ (`ssh-add`) и перезапустите службу выключателем в приложении или командой `launchctl kickstart -k gui/$(id -u)/com.feerichnii.VPSManager.tunnel`.
+
 ## Если приложение не запускается или данные повреждены
 
 Данные лежат в `~/Library/Application Support/` (SwiftData, `VPSManager/logs`). Закройте приложение и переименуйте папку с данными, чтобы начать с чистого состояния. Ключи в Keychain останутся, их можно будет выбрать заново.

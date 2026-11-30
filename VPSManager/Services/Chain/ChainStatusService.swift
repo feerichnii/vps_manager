@@ -2,7 +2,7 @@ import Foundation
 import Observation
 
 /// Health of one chain, refreshed every 30 s while the app runs: `rulesd status` and `rulesd diff` on every node.
-/// Sends a notification when a link goes down or comes back and when the fallback group switches egress.
+/// Sends a notification when the tunnel, a link or the fallback group changes (see `ChainAlert`).
 @MainActor
 @Observable
 final class ChainStatusService {
@@ -28,8 +28,7 @@ final class ChainStatusService {
     @ObservationIgnored private let notifier: AlertNotifier?
     @ObservationIgnored private var loop: Task<Void, Never>?
     @ObservationIgnored private var config: ChainConfig?
-    @ObservationIgnored private var lastAlive: [String: Bool] = [:]
-    @ObservationIgnored private var lastActiveEgress: String?
+    @ObservationIgnored private var tracker = ChainAlertTracker()
 
     static let interval: TimeInterval = 30
 
@@ -44,8 +43,7 @@ final class ChainStatusService {
         config = chain
         chainID = chain?.id
         nodes = [:]
-        lastAlive = [:]
-        lastActiveEgress = nil
+        tracker = ChainAlertTracker()
         guard let chain else { return }
         loop = Task { [weak self] in
             while !Task.isCancelled {
@@ -92,6 +90,19 @@ final class ChainStatusService {
         return .ok
     }
 
+    /// Called by the tunnel on every state change; `connecting` is ignored because it is not a verdict.
+    func tunnelChanged(_ state: TunnelService.State) {
+        let reading: TunnelReading
+        switch state {
+        case .connecting: return
+        case .stopped: reading = .stopped
+        case .up: reading = .up
+        case .reconnecting(let reason), .failed(let reason): reading = .down(reason)
+        }
+        guard let config else { return }
+        for alert in tracker.tunnel(reading) { send(alert, chain: config) }
+    }
+
     private func refresh(_ chain: ChainConfig) async {
         let client = RulesdClient(pool: pool)
         for node in chain.nodes {
@@ -105,26 +116,25 @@ final class ChainStatusService {
             guard config?.id == chain.id else { return }
             nodes[node.id] = state
         }
-        await notifyChanges(chain)
+        notifyChanges(chain)
     }
 
-    private func notifyChanges(_ chain: ChainConfig) async {
-        guard let notifier, let ingress = chain.ingress, let status = nodes[ingress.id]?.status else { return }
+    private func notifyChanges(_ chain: ChainConfig) {
+        guard let ingress = chain.ingress, let status = nodes[ingress.id]?.status else { return }
         for link in status.links {
             let alive = link.alive ?? (link.unit == "active" && link.listening)
-            if let before = lastAlive[link.name], before != alive {
-                await notifier.send(
-                    title: alive ? "Связь \(link.name) восстановлена" : "Связь \(link.name) недоступна",
-                    body: "\(chain.name): \(ingress.server.name) → \(link.host)"
-                )
-            }
-            lastAlive[link.name] = alive
+            if let alert = tracker.link(name: link.name, alive: alive) { send(alert, chain: chain) }
         }
-        if let active = activeEgress?.member {
-            if let before = lastActiveEgress, before != active {
-                await notifier.send(title: "Цепочка переключилась на \(active)", body: "\(chain.name): раньше работал \(before)")
-            }
-            lastActiveEgress = active
+        if let alert = tracker.egress(member: activeEgress?.member, primary: chain.egress.first?.linkName) {
+            send(alert, chain: chain)
         }
+    }
+
+    private func send(_ alert: ChainAlert, chain: ChainConfig) {
+        guard let notifier, AlertSettings.enabled else { return }
+        if alert.isRecovery, !AlertSettings.notifyOnRecovery { return }
+        let body = [chain.name, alert.detail].compactMap { $0 }.joined(separator: " · ")
+        let title = alert.title
+        Task { await notifier.send(title: title, body: body) }
     }
 }
