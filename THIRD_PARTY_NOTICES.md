@@ -17,7 +17,7 @@ VPS Manager распространяется по лицензии MIT (файл
 | [swift-nio-ssh](https://github.com/Wellz26/swift-nio-ssh) | 0.3.7 | Apache-2.0 | прямая зависимость |
 | [swift-png](https://github.com/tayloraswift/swift-png) | 4.5.2 | Apache-2.0 | только на этапе сборки (инструменты SwiftTerm) |
 | [swift-system](https://github.com/apple/swift-system) | 1.9.0 | Apache-2.0 | транзитивная зависимость |
-| [SwiftTerm](https://github.com/migueldeicaza/SwiftTerm) | 1.99.4 | MIT | прямая зависимость |
+| [SwiftTerm](https://github.com/migueldeicaza/SwiftTerm) | 1.99.1 | MIT | прямая зависимость |
 
 ## BigInt 5.7.0 (MIT)
 
@@ -392,7 +392,7 @@ for the full list of contributors, please see
 
 Источник: https://github.com/apple/swift-system.git
 
-## SwiftTerm 1.99.4 (MIT)
+## SwiftTerm 1.99.1 (MIT)
 
 Источник: https://github.com/migueldeicaza/SwiftTerm.git
 
