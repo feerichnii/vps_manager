@@ -147,4 +147,25 @@ final class ChainLogicTests: XCTestCase {
             return XCTFail("HTTP error from the check endpoint is probe-unavailable")
         }
     }
+
+    func testEgressCheckComparesAddressesNotStrings() {
+        XCTAssertEqual(TrafficProbe.EgressCheck.evaluate(observed: "203.0.113.10", expected: nil), .unchecked)
+        XCTAssertEqual(TrafficProbe.EgressCheck.evaluate(observed: "203.0.113.10", expected: ""), .unchecked)
+        XCTAssertEqual(TrafficProbe.EgressCheck.evaluate(observed: "203.0.113.10", expected: "203.0.113.10"), .match)
+        XCTAssertEqual(
+            TrafficProbe.EgressCheck.evaluate(observed: "2001:DB8:0::1", expected: "2001:db8::1"),
+            .match
+        )
+        XCTAssertEqual(
+            TrafficProbe.EgressCheck.evaluate(observed: "198.51.100.7", expected: "203.0.113.10"),
+            .mismatch(expected: "203.0.113.10", observed: "198.51.100.7")
+        )
+    }
+
+    func testExpectedEgressIPValidation() {
+        XCTAssertTrue(TrafficProbe.EgressCheck.isValidAddress("203.0.113.10"))
+        XCTAssertTrue(TrafficProbe.EgressCheck.isValidAddress("2001:db8::1"))
+        XCTAssertFalse(TrafficProbe.EgressCheck.isValidAddress("proxy.example"))
+        XCTAssertFalse(TrafficProbe.EgressCheck.isValidAddress("203.0.113.300"))
+    }
 }
