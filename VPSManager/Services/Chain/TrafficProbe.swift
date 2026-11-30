@@ -1,4 +1,5 @@
 import Foundation
+import Network
 
 /// End-to-end check of the chain: an HTTPS request through the local SOCKS port, so it crosses the tunnel, the ingress
 /// and the egress the same way traffic from Surge does. A listening port alone proves none of that.
@@ -18,6 +19,32 @@ enum TrafficProbe {
     static func failure(for error: Error) -> Failure {
         if error is URLError { return .unreachable(describe(error)) }
         return .probeUnavailable(describe(error))
+    }
+
+    /// Whether the address seen by the check is the one expected for the egress that should carry the traffic.
+    enum EgressCheck: Equatable, Sendable {
+        case unchecked
+        case match
+        case mismatch(expected: String, observed: String)
+
+        static func evaluate(observed: String, expected: String?) -> EgressCheck {
+            guard let expected, !expected.isEmpty else { return .unchecked }
+            return sameAddress(observed, expected) ? .match : .mismatch(expected: expected, observed: observed)
+        }
+
+        static func isValidAddress(_ text: String) -> Bool {
+            IPv4Address(text) != nil || IPv6Address(text) != nil
+        }
+
+        /// Compares binary forms, so `2001:DB8::1` and `2001:db8:0::1` count as the same address.
+        static func sameAddress(_ a: String, _ b: String) -> Bool {
+            guard let x = address(a), let y = address(b) else { return a == b }
+            return x == y
+        }
+
+        private static func address(_ text: String) -> Data? {
+            IPv4Address(text)?.rawValue ?? IPv6Address(text)?.rawValue
+        }
     }
 
     enum ProbeError: LocalizedError {

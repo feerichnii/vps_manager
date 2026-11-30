@@ -95,18 +95,13 @@ func Main(args []string, env Env) int {
 	ctx := &Context{Env: env, Paths: paths.Paths{Root: root}}
 
 	if len(args) == 0 {
-		fmt.Fprintln(env.Stderr, "rulesd: подкоманда не указана, запускаю serve (устарело: используйте `rulesd serve`)")
-		return runServe(ctx, nil)
+		return fail(env, usageError{"подкоманда не указана\n" + usageText})
 	}
 	if strings.HasPrefix(args[0], "-") && args[0] != "-h" && args[0] != "--help" {
-		fmt.Fprintln(env.Stderr, "rulesd: флаги без подкоманды — устаревший режим serve; используйте `rulesd serve`")
-		return runServe(ctx, args)
+		return fail(env, usageError{"флаги без подкоманды не поддерживаются\n" + usageText})
 	}
 
 	cmd, rest := args[0], args[1:]
-	if cmd == "serve" {
-		return runServe(ctx, rest)
-	}
 	res, err := dispatch(ctx, cmd, rest)
 	if err != nil {
 		return fail(env, err)
@@ -203,8 +198,7 @@ const usageText = `rulesd <команда> [--json]
   link keygen | link authorize --name N --public-key KEY | link revoke --name N
   link add --name N --host H --host-key-file F [...] | link remove --name N
   secret status | secret set --name PROXY_URL --file F | secret unset --name PROXY_URL
-  status
-  serve   (устаревший веб-интерфейс)`
+  status`
 
 type errorBody struct {
 	Error *apperr.Error `json:"error"`
