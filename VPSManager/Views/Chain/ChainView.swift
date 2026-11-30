@@ -251,6 +251,9 @@ struct ChainView: View {
             if let failure = services.deployer.lastError {
                 StateRow(health: .critical, text: failure)
             }
+            if !services.deployer.isRunning, let operation = services.deployer.operation, let text = RecoveryPlan.text(for: operation) {
+                StateRow(health: operation.status == .interrupted ? .warning : .critical, text: text)
+            }
             if !services.deployer.log.isEmpty {
                 VStack(alignment: .leading, spacing: 4) {
                     ForEach(services.deployer.log) { line in
