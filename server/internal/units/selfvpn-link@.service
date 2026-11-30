@@ -1,6 +1,6 @@
 [Unit]
 Description=selfvpn: SSH link %i
-Documentation=https://github.com/feerichnii/vps_manager/server
+Documentation=https://github.com/feerichnii/vps_manager/tree/main/server
 After=network-online.target
 Wants=network-online.target
 StartLimitIntervalSec=0
