@@ -147,4 +147,60 @@ final class ChainLogicTests: XCTestCase {
             return XCTFail("HTTP error from the check endpoint is probe-unavailable")
         }
     }
+
+    func testRecoveryPlanNamesFinishedAndPendingNodes() {
+        let operation = DeployOperation(
+            id: UUID(),
+            chainID: UUID(),
+            startedAt: .now,
+            finishedAt: .now,
+            status: .failed,
+            plannedServers: ["ingress", "egress-a", "egress-b"],
+            steps: [
+                DeployOperation.Step(server: "egress-a", title: "Установка", state: .done, detail: nil),
+                DeployOperation.Step(server: "egress-a", title: RecoveryPlan.applyStep, state: .done, detail: nil),
+                DeployOperation.Step(server: "ingress", title: "Установка", state: .done, detail: nil),
+                DeployOperation.Step(server: "ingress", title: RecoveryPlan.applyStep, state: .failed, detail: "нет связи"),
+            ]
+        )
+        let text = RecoveryPlan.text(for: operation) ?? ""
+        XCTAssertTrue(text.contains("«Применить» на ingress"))
+        XCTAssertTrue(text.contains("Полностью обновлены: egress-a"))
+        XCTAssertTrue(text.contains("Не обновлялись: egress-b"))
+        XCTAssertTrue(text.contains("Сбой при применении"))
+    }
+
+    func testRecoveryPlanIsSilentWhenDeployCompletedOrIsStillRunning() {
+        let base = DeployOperation(id: UUID(), chainID: UUID(), startedAt: .now, finishedAt: nil, status: .running, plannedServers: ["a"], steps: [])
+        XCTAssertNil(RecoveryPlan.text(for: base))
+        var done = base
+        done.status = .succeeded
+        XCTAssertNil(RecoveryPlan.text(for: done))
+        var interrupted = base
+        interrupted.status = .interrupted
+        XCTAssertNotNil(RecoveryPlan.text(for: interrupted))
+    }
+
+    func testOperationStoreKeepsNewestAndMarksInterruptedDeploys() throws {
+        let directory = FileManager.default.temporaryDirectory.appending(path: "ops-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = OperationStore(directory: directory, keep: 2)
+        for offset in 0..<3 {
+            try store.save(DeployOperation(
+                id: UUID(),
+                chainID: UUID(),
+                startedAt: Date(timeIntervalSince1970: TimeInterval(1000 + offset)),
+                finishedAt: nil,
+                status: offset == 2 ? .running : .succeeded,
+                plannedServers: [],
+                steps: []
+            ))
+        }
+        store.recoverInterrupted()
+        store.prune()
+        let kept = store.loadAll()
+        XCTAssertEqual(kept.count, 2)
+        XCTAssertEqual(kept.first?.status, .interrupted)
+        XCTAssertEqual(kept.last?.status, .succeeded)
+    }
 }
