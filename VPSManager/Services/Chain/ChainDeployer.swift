@@ -31,16 +31,23 @@ final class ChainDeployer {
     private(set) var log: [DeployLogLine] = []
     private(set) var isRunning = false
     private(set) var lastError: String?
+    /// The latest deploy, including one that was interrupted by a previous app session.
+    private(set) var operation: DeployOperation?
 
     @ObservationIgnored private let pool: SSHConnectionPool
     @ObservationIgnored private let components: ComponentStore
+    @ObservationIgnored private let store: OperationStore
+    @ObservationIgnored private var current: DeployOperation?
 
     /// Name of the fallback group on the ingress that rules and the default route point to.
     static let egressGroup = "egress"
 
-    init(pool: SSHConnectionPool, components: ComponentStore = ComponentStore()) {
+    init(pool: SSHConnectionPool, components: ComponentStore = ComponentStore(), store: OperationStore = .standard) {
         self.pool = pool
         self.components = components
+        self.store = store
+        store.recoverInterrupted()
+        operation = store.loadAll().first
     }
 
     struct Outcome: Sendable {
@@ -57,6 +64,18 @@ final class ChainDeployer {
         lastError = nil
         log = []
         defer { isRunning = false }
+
+        store.prune()
+        current = DeployOperation(
+            id: UUID(),
+            chainID: chain.id,
+            startedAt: .now,
+            finishedAt: nil,
+            status: .running,
+            plannedServers: ((chain.ingress.map { [$0] } ?? []) + chain.egress).map(\.server.name),
+            steps: []
+        )
+        persist()
 
         let client = RulesdClient(pool: pool)
         var outcome = Outcome()
@@ -119,15 +138,17 @@ final class ChainDeployer {
             }
 
             for node in chain.egress + [ingress] {
-                _ = try await step(node.server.name, "Применить", summary: { $0 }) {
+                _ = try await step(node.server.name, RecoveryPlan.applyStep, summary: { $0 }) {
                     let result = try await client.apply(on: node.server)
                     let warnings = result.warnings.isEmpty ? "" : " · " + result.warnings.joined(separator: "; ")
                     return (result.changed ? "применено" : "без изменений") + warnings
                 }
             }
+            persist(.succeeded)
             return outcome
         } catch {
             lastError = describe(error)
+            persist(.failed)
             return nil
         }
     }
@@ -211,17 +232,45 @@ final class ChainDeployer {
 
     private func append(_ server: String, _ step: String, status: DeployLogLine.Status, detail: String?) {
         log.append(DeployLogLine(serverName: server, step: step, status: status, detail: detail))
+        persist()
     }
 
     private func finishLast(_ status: DeployLogLine.Status, detail: String?) {
         guard !log.isEmpty else { return }
         log[log.count - 1].status = status
         if let detail { log[log.count - 1].detail = detail }
+        persist()
+    }
+
+    /// Mirrors the in-memory log into the operation and writes it to disk. Progress updates skip this on purpose.
+    private func persist(_ status: DeployOperation.Status? = nil) {
+        guard var record = current else { return }
+        if let status {
+            record.status = status
+            record.finishedAt = .now
+        }
+        record.steps = log.map { line in
+            DeployOperation.Step(server: line.serverName, title: line.step, state: line.status.journalState, detail: line.detail)
+        }
+        current = record
+        operation = record
+        try? store.save(record)
     }
 
     private func updateLast(detail: String) {
         guard !log.isEmpty else { return }
         log[log.count - 1].detail = detail
+    }
+}
+
+private extension DeployLogLine.Status {
+    var journalState: DeployOperation.StepState {
+        switch self {
+        case .running: .running
+        case .done: .done
+        case .skipped: .skipped
+        case .failed: .failed
+        }
     }
 }
 
