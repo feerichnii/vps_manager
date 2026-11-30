@@ -174,3 +174,13 @@ func TestUnknownCommand(t *testing.T) {
 	}
 	decodeError(t, out)
 }
+
+func TestNoCommandIsUsageError(t *testing.T) {
+	for _, args := range [][]string{{}, {"serve"}, {"--listen", "127.0.0.1:8080"}} {
+		code, out := run(t, t.TempDir(), args...)
+		if code != exitUsage {
+			t.Fatalf("args %v: код %d, нужен exitUsage", args, code)
+		}
+		decodeError(t, out)
+	}
+}
