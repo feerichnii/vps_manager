@@ -153,9 +153,15 @@ actor TunnelAgent {
 
 enum Launchctl {
     static func run(_ arguments: [String]) async -> (status: Int32, output: String) {
+        await ToolRunner.run("/bin/launchctl", arguments)
+    }
+}
+
+enum ToolRunner {
+    static func run(_ executable: String, _ arguments: [String]) async -> (status: Int32, output: String) {
         await Task.detached { () -> (status: Int32, output: String) in
             let process = Process()
-            process.executableURL = URL(fileURLWithPath: "/bin/launchctl")
+            process.executableURL = URL(fileURLWithPath: executable)
             process.arguments = arguments
             let pipe = Pipe()
             process.standardOutput = pipe
@@ -201,5 +207,49 @@ enum TunnelProbe {
             _ = getsockopt(fd, SOL_SOCKET, SO_ERROR, &socketError, &length)
             return socketError == 0
         }.value
+    }
+}
+
+/// Who holds the local tunnel port. `connect()` alone proves only that something listens, so the owner is checked
+/// against the launchd job the app installed.
+enum ListenerOwner: Equatable, Sendable {
+    case none
+    case service(pid: Int32)
+    case foreign(pids: [Int32])
+    case serviceNotRunning(pids: [Int32])
+}
+
+enum ListenerInspector {
+    static func owner(port: Int) async -> ListenerOwner {
+        let pids = await listenerPIDs(port: port)
+        guard !pids.isEmpty else { return .none }
+        guard let job = await jobPID() else { return .serviceNotRunning(pids: pids) }
+        return pids.contains(job) && pids.count == 1 ? .service(pid: job) : .foreign(pids: pids)
+    }
+
+    static func listenerPIDs(port: Int) async -> [Int32] {
+        let result = await ToolRunner.run("/usr/sbin/lsof", ["-nP", "-iTCP:\(port)", "-sTCP:LISTEN", "-Fp"])
+        return parseLsofPIDs(result.output)
+    }
+
+    static func jobPID() async -> Int32? {
+        let result = await Launchctl.run(["print", "gui/\(getuid())/\(TunnelAgentPaths.label)"])
+        guard result.status == 0 else { return nil }
+        return parseLaunchctlPID(result.output)
+    }
+
+    /// `lsof -Fp` prints one `p<pid>` line per process.
+    static func parseLsofPIDs(_ output: String) -> [Int32] {
+        output.split(whereSeparator: \.isNewline)
+            .filter { $0.hasPrefix("p") }
+            .compactMap { Int32($0.dropFirst()) }
+    }
+
+    static func parseLaunchctlPID(_ output: String) -> Int32? {
+        for line in output.split(whereSeparator: \.isNewline) {
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            if trimmed.hasPrefix("pid = ") { return Int32(trimmed.dropFirst(6)) }
+        }
+        return nil
     }
 }

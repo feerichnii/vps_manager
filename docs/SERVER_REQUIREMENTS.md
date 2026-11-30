@@ -34,6 +34,34 @@ Ed25519 поддерживается полностью. RSA работает т
 | Свободные порты `127.0.0.1:1080`, `9090` и `16100+` | SOCKS-вход mihomo, его контроллер, локальные концы связей |
 | Исполняемый `$HOME` пользователя SSH | файлы загружаются в `~/.cache/vpsmanager-upload/<uuid>` (0700) и оттуда один раз запускается `rulesd install`; `/tmp` часто смонтирован `noexec` |
 
+## Права sudo для не-root пользователя
+
+Команды `rulesd` приложение запускает как `sudo -n /usr/local/bin/rulesd <команда> --json`. Аргументы в правилах sudo не проверяются, поэтому `rulesd *` или `ALL` выдавать нельзя: это фактически root.
+
+Минимальный образец для чтения состояния (без изменений на сервере):
+
+```
+<user> ALL=(root) NOPASSWD: \
+    /usr/local/bin/rulesd status --json, \
+    /usr/local/bin/rulesd diff --json, \
+    /usr/local/bin/rulesd doctor --json, \
+    /usr/local/bin/rulesd history --json, \
+    /usr/local/bin/rulesd rules show --json, \
+    /usr/local/bin/rulesd node show --json, \
+    /usr/local/bin/rulesd secret status --json
+```
+
+Изменяющие команды (`apply`, `rollback`, `rules replace`, `route`, `install`, `uninstall`, `link …`, `secret set|unset`) добавляются отдельной строкой, и только если пользователь осознанно принимает их без пароля. Файл кладётся в `/etc/sudoers.d/` через `visudo -cf`.
+
+Проверка на сервере (от имени пользователя приложения):
+
+```
+sudo -n -l
+sudo -n /usr/local/bin/rulesd status --json
+```
+
+`sudo -l` должен показать только перечисленные строки, а вторая команда вернуть JSON без запроса пароля. Если в выводе есть `ALL` или `rulesd *`, права шире, чем нужно.
+
 ## Что меняет приложение на сервере
 
 - `~/.ssh/authorized_keys` — добавление и удаление ключей, установленных из приложения.

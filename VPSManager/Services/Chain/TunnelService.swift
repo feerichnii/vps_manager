@@ -147,6 +147,11 @@ final class TunnelService {
             }
         }
 
+        var isUp: Bool {
+            if case .up = self { return true }
+            return false
+        }
+
         var title: String {
             switch self {
             case .stopped: "Выключен"
@@ -165,7 +170,15 @@ final class TunnelService {
         case service
     }
 
+    /// Result of the last end-to-end probe through the local port. Only meaningful while the tunnel is up.
+    enum TrafficState: Equatable {
+        case unknown
+        case ok(ip: String, latencyMS: Int, at: Date)
+        case failed(TrafficProbe.Failure)
+    }
+
     private(set) var state: State = .stopped
+    private(set) var traffic: TrafficState = .unknown
     private(set) var activeConnections = 0
     private(set) var localPort = 1080
     private(set) var chainID: UUID?
@@ -181,8 +194,11 @@ final class TunnelService {
     @ObservationIgnored private let agent = TunnelAgent()
     @ObservationIgnored private var agentQueue: Task<Void, Never>?
     @ObservationIgnored private var serviceActive = false
+    @ObservationIgnored private var trafficTask: Task<Void, Never>?
 
     static let healthInterval: TimeInterval = 15
+    static let trafficInterval: TimeInterval = 60
+    static let serviceInstalledMessage = "служба туннеля уже установлена (LaunchAgent). Выключите «Работать как служба», прежде чем запускать туннель внутри приложения: два листенера на одном порту дают неясную картину."
 
     init(pool: SSHConnectionPool) {
         self.pool = pool
@@ -198,6 +214,13 @@ final class TunnelService {
         let kicker = TunnelKicker()
         self.kicker = kicker
         observeSystemEvents()
+        trafficTask = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(Self.trafficInterval))
+                guard !Task.isCancelled, let self else { return }
+                await self.probeTraffic()
+            }
+        }
         if mode == .service {
             startService(ingress: ingress, localPort: localPort, remotePort: remotePort, kicker: kicker)
             return
@@ -209,6 +232,16 @@ final class TunnelService {
         let engine = engine
         let pool = pool
         supervisor = Task { [weak self] in
+            await self?.agentQueue?.value
+            if FileManager.default.fileExists(atPath: TunnelAgentPaths.plist.path(percentEncoded: false)) {
+                self?.setState(.failed(Self.serviceInstalledMessage))
+                return
+            }
+            let foreign = await ListenerInspector.listenerPIDs(port: localPort)
+            if !foreign.isEmpty {
+                self?.setState(.failed("порт \(localPort) занят процессом \(foreign.map { String($0) }.joined(separator: ", ")) — не встроенным туннелем и не службой"))
+                return
+            }
             do {
                 try await engine.listen(port: localPort)
             } catch {
@@ -248,12 +281,22 @@ final class TunnelService {
             }
             while !Task.isCancelled {
                 let started = Date()
-                let listening = await TunnelProbe.isListening(port: localPort)
+                let owner = await ListenerInspector.owner(port: localPort)
                 guard !Task.isCancelled else { break }
-                if listening {
-                    self?.setState(.up(latencyMS: Int(Date().timeIntervalSince(started) * 1000)))
-                } else {
-                    self?.setState(.reconnecting("служба не отвечает на 127.0.0.1:\(localPort)"))
+                switch owner {
+                case .service:
+                    let listening = await TunnelProbe.isListening(port: localPort)
+                    if listening {
+                        self?.setState(.up(latencyMS: Int(Date().timeIntervalSince(started) * 1000)))
+                    } else {
+                        self?.setState(.reconnecting("служба записана как владелец порта, но не принимает соединения"))
+                    }
+                case .none:
+                    self?.setState(.reconnecting("служба не слушает 127.0.0.1:\(localPort)"))
+                case .serviceNotRunning(let pids):
+                    self?.setState(.reconnecting("служба не запущена, порт занят процессом \(pids.map { String($0) }.joined(separator: ", "))"))
+                case .foreign(let pids):
+                    self?.setState(.failed("порт \(localPort) занят чужим процессом \(pids.map { String($0) }.joined(separator: ", ")), служба его не получила"))
                 }
                 await kicker.wait(seconds: Self.healthInterval)
             }
@@ -276,9 +319,28 @@ final class TunnelService {
         onStateChange?(new)
     }
 
+    /// Sends one probe through the chain now. Ignored while the tunnel is not up; a result that arrives after the
+    /// tunnel went down is dropped.
+    func probeTraffic() async {
+        guard state.isUp else { return }
+        let port = localPort
+        let outcome: TrafficState
+        do {
+            let result = try await TrafficProbe.run(socksPort: port)
+            outcome = .ok(ip: result.ip, latencyMS: result.latencyMS, at: .now)
+        } catch {
+            outcome = .failed(TrafficProbe.failure(for: error))
+        }
+        guard state.isUp else { return }
+        traffic = outcome
+    }
+
     func stop() {
         supervisor?.cancel()
         supervisor = nil
+        trafficTask?.cancel()
+        trafficTask = nil
+        traffic = .unknown
         if serviceActive {
             serviceActive = false
             let agent = agent

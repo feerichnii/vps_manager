@@ -140,6 +140,18 @@ struct ChainView: View {
             Text("Туннель живёт в LaunchAgent и переживает закрытие приложения. Нужен ssh-agent с ключом для ingress; ключ на диск не копируется. Приложение только ставит службу и следит за портом.")
                 .font(.caption)
                 .foregroundStyle(.secondary)
+            VStack(alignment: .leading, spacing: 6) {
+                ForEach(Array(layerRows(config).enumerated()), id: \.offset) { _, row in
+                    StateRow(health: row.health, text: "\(row.name): \(row.text)")
+                }
+            }
+            HStack {
+                Button("Проверить трафик сейчас") { Task { await services.tunnel.probeTraffic() } }
+                    .disabled(!services.tunnel.state.isUp)
+                Text("Проверка идёт через локальный порт, то есть через весь путь: туннель, ingress, связь, egress.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
             if case .reconnecting(let why) = services.tunnel.state {
                 StateRow(health: .warning, text: why)
             }
@@ -162,6 +174,64 @@ struct ChainView: View {
                 }
             }
         }
+    }
+
+    /// One line per layer of the path, so a failure shows where it is: control plane, tunnel, ingress, links, egress,
+    /// and the end-to-end probe. A running tunnel with a failed probe is not "working".
+    private func layerRows(_ config: ChainConfig) -> [(name: String, health: Health, text: String)] {
+        let status = services.chainStatus
+        var rows: [(name: String, health: Health, text: String)] = []
+
+        let failing = config.nodes.filter { status.nodes[$0.id]?.error != nil }
+        let unchecked = config.nodes.contains { status.nodes[$0.id] == nil }
+        if !failing.isEmpty {
+            rows.append(("Управление", .critical, "нет связи с \(failing.map(\.server.name).joined(separator: ", "))"))
+        } else if unchecked {
+            rows.append(("Управление", .neutral, "проверяется…"))
+        } else {
+            rows.append(("Управление", .normal, "rulesd отвечает на всех узлах"))
+        }
+
+        switch services.tunnel.state {
+        case .up(let ms): rows.append(("Туннель", .normal, "работает · \(ms) мс"))
+        case .connecting: rows.append(("Туннель", .neutral, "подключается"))
+        case .reconnecting(let why): rows.append(("Туннель", .warning, why))
+        case .failed(let why): rows.append(("Туннель", .critical, why))
+        case .stopped: rows.append(("Туннель", .neutral, "выключен"))
+        }
+
+        if let ingress = config.ingress, let node = status.nodes[ingress.id]?.status {
+            if node.mihomo.active {
+                rows.append((name: "Ingress", health: Health.normal, text: "mihomo запущен"))
+            } else {
+                rows.append((name: "Ingress", health: Health.critical, text: "mihomo не запущен"))
+            }
+            let alive = node.links.filter { $0.alive ?? ($0.unit == "active" && $0.listening) }.count
+            let total = node.links.count
+            let health: Health = alive == total ? .normal : (alive == 0 ? .critical : .warning)
+            rows.append(("Связи", health, "\(alive) из \(total) работают"))
+        }
+
+        if let active = status.activeEgress {
+            let primary = config.egress.first?.linkName
+            if active.member == primary {
+                rows.append((name: "Egress", health: Health.normal, text: "через \(active.member)"))
+            } else {
+                rows.append((name: "Egress", health: Health.warning, text: "резервный \(active.member)"))
+            }
+        }
+
+        switch services.tunnel.traffic {
+        case .unknown:
+            rows.append(("Трафик", .neutral, services.tunnel.state.isUp ? "проверка через минуту" : "—"))
+        case let .ok(ip, latencyMS, _):
+            rows.append(("Трафик", .normal, "IP \(ip) · \(latencyMS) мс"))
+        case .failed(.unreachable(let why)):
+            rows.append((name: "Трафик", health: Health.critical, text: "маршрут не проходит: \(why)"))
+        case .failed(.probeUnavailable(let why)):
+            rows.append((name: "Трафик", health: Health.warning, text: "маршрут не проверен, проверочный адрес недоступен: \(why)"))
+        }
+        return rows
     }
 
     private func deployPanel(_ config: ChainConfig) -> some View {
