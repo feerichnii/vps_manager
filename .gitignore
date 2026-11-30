@@ -27,3 +27,4 @@ Local.xcconfig
 
 # rulesd для серверов, собирается `make server`
 ServerBinaries/
+.env
