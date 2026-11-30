@@ -100,8 +100,16 @@ struct ComponentStore: Sendable {
         guard let asset = release.asset(for: arch) else {
             throw ComponentError.download("в релизе \(release.tag) нет файла для \(arch.rawValue)")
         }
-        let expected = try MihomoPin.sha256(for: arch, tag: release.tag) ?? asset.sha256
-        guard let expected else { throw ComponentError.noDigest(asset.name) }
+        let expected: String
+        if let pinned = try MihomoPin.sha256(for: arch, tag: release.tag) {
+            expected = pinned
+        } else if MihomoPin.tag != nil {
+            throw ComponentError.noDigest(asset.name)
+        } else if let digest = asset.sha256 {
+            expected = digest
+        } else {
+            throw ComponentError.noDigest(asset.name)
+        }
 
         let cached = cacheRoot.appendingPathComponent("mihomo/\(release.tag)/\(asset.name)")
         if let data = try? Data(contentsOf: cached), Self.sha256(data) == expected {
@@ -133,11 +141,15 @@ struct ComponentStore: Sendable {
 
 /// Which mihomo release the app installs.
 ///
-/// `tag` and `sha256` pin an exact build (preferred; update them with `scripts/pin_mihomo.py`). While they are
-/// empty, the latest release is used and verified against the SHA-256 digest GitHub publishes for each asset.
+/// `tag` and `sha256ByArch` pin an exact build; the hashes were computed from the downloaded assets, not taken
+/// from GitHub. While `tag` is set, a missing hash for an architecture is an error: the GitHub digest is not used.
+/// While it is empty, the latest release is used and verified against the digest GitHub publishes for the asset.
 enum MihomoPin {
-    static let tag: String? = nil
-    static let sha256ByArch: [ServerArch: String] = [:]
+    static let tag: String? = "v1.19.34"
+    static let sha256ByArch: [ServerArch: String] = [
+        .amd64: "2763f5b414527f7baf6dc57e3f82f3ab561eedf34bfd7c2f2cde1f7e592efe06",
+        .arm64: "daaf78a6240a282cdfd75bcbf98fe321f6bd52765cc29e79f344191198f0b50f",
+    ]
 
     struct Release: Sendable {
         struct Asset: Sendable {

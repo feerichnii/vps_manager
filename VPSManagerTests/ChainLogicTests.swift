@@ -121,4 +121,16 @@ final class ChainLogicTests: XCTestCase {
         XCTAssertTrue(ChainAlert.tunnelRestored.isRecovery)
         XCTAssertFalse(ChainAlert.fallbackActive(member: "backup").isRecovery)
     }
+
+    func testMihomoPinOnlyCoversTheExactTag() throws {
+        XCTAssertEqual(MihomoPin.tag, "v1.19.34")
+        XCTAssertEqual(try MihomoPin.sha256(for: .amd64, tag: "v1.19.34"), "2763f5b414527f7baf6dc57e3f82f3ab561eedf34bfd7c2f2cde1f7e592efe06")
+        XCTAssertNil(try MihomoPin.sha256(for: .amd64, tag: "v1.19.35"))
+    }
+
+    func testTrafficProbeReadsEgressAddressFromTrace() {
+        XCTAssertEqual(TrafficProbe.parseIP("fl=1\nip=203.0.113.9\nts=1\n"), "203.0.113.9")
+        XCTAssertNil(TrafficProbe.parseIP("fl=1\nts=1\n"))
+        XCTAssertNil(TrafficProbe.parseIP("ip=\n"))
+    }
 }
