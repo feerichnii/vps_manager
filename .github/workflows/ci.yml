@@ -22,7 +22,7 @@ jobs:
       - name: Install XcodeGen
         run: brew install xcodegen
       # rulesd (Go) собирается и встраивается в бандл: make test → make project → make server.
-      - uses: actions/setup-go@v5
+      - uses: actions/setup-go@v7
         with:
           go-version-file: server/go.mod
           cache-dependency-path: server/go.sum
