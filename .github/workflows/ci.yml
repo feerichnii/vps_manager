@@ -29,7 +29,7 @@ jobs:
       - name: Cache Swift packages
         uses: actions/cache@v4
         with:
-          path: build/SourcePackages
+          path: build.noindex/SourcePackages
           key: spm-${{ hashFiles('Package.resolved') }}
           restore-keys: spm-
       # Uses the committed Package.resolved (-onlyUsePackageVersionsFromResolvedFile is set in the Makefile).

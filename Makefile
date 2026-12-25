@@ -1,12 +1,14 @@
+# The .noindex suffix keeps Spotlight from listing build products next to the installed app.
+DERIVED = build.noindex
 SWIFTPM_DIR = VPSManager.xcodeproj/project.xcworkspace/xcshareddata/swiftpm
 
 # Versions come from the committed Package.resolved; builds never pick up newer dependencies silently.
 XCODEBUILD = xcodebuild -project VPSManager.xcodeproj -scheme VPSManager \
-	-destination 'platform=macOS,arch=arm64' -derivedDataPath build \
+	-destination 'platform=macOS,arch=arm64' -derivedDataPath $(DERIVED) \
 	-skipPackagePluginValidation -skipMacroValidation \
 	-onlyUsePackageVersionsFromResolvedFile
 
-.PHONY: project build test run clean resolve notices server server-test
+.PHONY: project build release install test run clean resolve notices server server-test
 
 GO ?= go
 SERVER_BIN = ServerBinaries
@@ -37,11 +39,19 @@ project: server
 build: project
 	$(XCODEBUILD) build
 
+release: project
+	$(XCODEBUILD) -configuration Release build
+
+install: release
+	rm -rf /Applications/VPSManager.app
+	cp -R $(DERIVED)/Build/Products/Release/VPSManager.app /Applications/VPSManager.app
+	@echo "Установлено в /Applications/VPSManager.app"
+
 test: project
 	$(XCODEBUILD) test
 
 run: build
-	open build/Build/Products/Debug/VPSManager.app
+	open $(DERIVED)/Build/Products/Debug/VPSManager.app
 
 # Update dependencies deliberately: re-resolve, then review and commit the Package.resolved diff.
 resolve:
@@ -51,10 +61,10 @@ resolve:
 	xcodebuild -project VPSManager.xcodeproj -scheme VPSManager -resolvePackageDependencies -skipPackagePluginValidation -skipMacroValidation
 	cp $(SWIFTPM_DIR)/Package.resolved Package.resolved
 
-# Regenerates THIRD_PARTY_NOTICES.md after dependency changes (needs resolved checkouts in build/).
+# Regenerates THIRD_PARTY_NOTICES.md after dependency changes (needs resolved checkouts in $(DERIVED)/).
 notices: resolve
-	xcodebuild -project VPSManager.xcodeproj -scheme VPSManager -derivedDataPath build -resolvePackageDependencies -skipPackagePluginValidation -skipMacroValidation
+	xcodebuild -project VPSManager.xcodeproj -scheme VPSManager -derivedDataPath $(DERIVED) -resolvePackageDependencies -skipPackagePluginValidation -skipMacroValidation
 	python3 scripts/generate_notices.py
 
 clean:
-	rm -rf build VPSManager.xcodeproj $(SERVER_BIN)
+	rm -rf $(DERIVED) build VPSManager.xcodeproj $(SERVER_BIN)

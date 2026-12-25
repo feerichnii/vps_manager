@@ -4,7 +4,9 @@
 xcuserdata/
 DerivedData/
 build/
+build.noindex/
 .build/
+build.noindex/
 .swiftpm/
 *.xcuserstate
 

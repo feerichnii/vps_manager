@@ -93,6 +93,7 @@ targets:
         PRODUCT_NAME: VPSManager
         GENERATE_INFOPLIST_FILE: NO
         COMBINE_HIDPI_IMAGES: YES
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
 
   VPSManagerTests:
     type: bundle.unit-test

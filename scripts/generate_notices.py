@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Regenerates THIRD_PARTY_NOTICES.md from Package.resolved and the resolved checkouts.
 
-Run `make project` (or `make resolve`) first so build/SourcePackages/checkouts exists, then `make notices`.
+Run `make project` (or `make resolve`) first so build.noindex/SourcePackages/checkouts exists, then `make notices`.
 """
 import json
 import pathlib
@@ -9,9 +9,9 @@ import sys
 
 root = pathlib.Path(__file__).resolve().parent.parent
 resolved = json.loads((root / "Package.resolved").read_text())
-checkouts = root / "build" / "SourcePackages" / "checkouts"
+checkouts = root / "build.noindex" / "SourcePackages" / "checkouts"
 if not checkouts.exists():
-    sys.exit("build/SourcePackages/checkouts не найден: сначала выполните `make resolve`")
+    sys.exit("build.noindex/SourcePackages/checkouts не найден: сначала выполните `make resolve`")
 
 # Direct dependencies of the app; everything else is transitive.
 DIRECT = {"citadel", "swiftterm", "swift-nio-ssh", "swift-nio", "swift-crypto"}
