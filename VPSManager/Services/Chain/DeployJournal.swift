@@ -1,0 +1,149 @@
+import Foundation
+
+/// One chain deploy as the Mac remembers it. Rewritten on every journal change, so a deploy cut off by a crash or a
+/// quit shows up on the next launch instead of disappearing. Holds server names, step titles and error text; the
+/// deployer never puts `PROXY_URL` into any of them.
+struct DeployOperation: Codable, Identifiable, Equatable, Sendable {
+    enum Status: String, Codable, Sendable {
+        case running
+        case succeeded
+        case failed
+        /// The app stopped while the deploy was running, so what reached the servers is unknown.
+        case interrupted
+    }
+
+    enum StepState: String, Codable, Sendable {
+        case running
+        case done
+        case skipped
+        case failed
+    }
+
+    struct Step: Codable, Equatable, Sendable {
+        var server: String
+        var title: String
+        var state: StepState
+        var detail: String?
+    }
+
+    /// Operation id: unique per deploy, so a journal entry can be matched with the app's logs.
+    let id: UUID
+    let chainID: UUID
+    let startedAt: Date
+    var finishedAt: Date?
+    var status: Status
+    /// Servers in the order the deploy visits them (ingress first).
+    var plannedServers: [String]
+    var steps: [Step]
+}
+
+/// What the user does after a deploy that did not finish. Built from the journal alone, so it reads the same after
+/// a restart. A deploy is reported as complete only when its status is `succeeded`.
+enum RecoveryPlan {
+    /// Title of the step that pushes rules to a node; a failure there can leave the route half-applied.
+    static let applyStep = "Применить"
+
+    static func text(for operation: DeployOperation) -> String? {
+        switch operation.status {
+        case .running, .succeeded:
+            return nil
+        case .interrupted:
+            return "Установка прервалась: приложение закрылось до конца, состояние серверов неизвестно. "
+                + "Нажмите «Установить / обновить»: шаги можно повторить. До повтора проверьте узлы в статусе цепочки."
+        case .failed:
+            return failedText(operation)
+        }
+    }
+
+    private static func failedText(_ operation: DeployOperation) -> String {
+        let stopped = operation.steps.last { $0.state == .failed }
+        var parts: [String] = []
+        if let stopped {
+            parts.append("Остановились на шаге «\(stopped.title)» на \(stopped.server).")
+        } else {
+            parts.append("Остановились до первого шага узла.")
+        }
+
+        let finished = operation.plannedServers.filter { isFinished($0, in: operation) }
+        if !finished.isEmpty {
+            parts.append("Полностью обновлены: \(finished.joined(separator: ", ")).")
+        }
+        let pending = operation.plannedServers.filter { !finished.contains($0) && $0 != stopped?.server }
+        if !pending.isEmpty {
+            parts.append("Не обновлялись: \(pending.joined(separator: ", ")).")
+        }
+
+        if stopped?.title == applyStep {
+            parts.append("Сбой при применении правил: rulesd откатывает свой apply, но связь между узлами могла уже измениться. Проверьте маршрут через статус цепочки.")
+        }
+        parts.append("Повтор «Установить / обновить» безопасен: все шаги идемпотентны.")
+        return parts.joined(separator: " ")
+    }
+
+    /// A server is finished when it has steps and every one of them is done or skipped.
+    private static func isFinished(_ server: String, in operation: DeployOperation) -> Bool {
+        let mine = operation.steps.filter { $0.server == server }
+        return !mine.isEmpty && mine.allSatisfy { $0.state == .done || $0.state == .skipped }
+    }
+}
+
+/// Keeps the most recent deploy journals as one JSON file each under Application Support.
+struct OperationStore {
+    let directory: URL
+    var keep = 20
+
+    static var standard: OperationStore {
+        let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+        return OperationStore(directory: support.appending(path: "VPSManager/operations"))
+    }
+
+    func save(_ operation: DeployOperation) throws {
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let url = fileURL(for: operation.id)
+        try Self.encoder.encode(operation).write(to: url, options: [.atomic])
+        try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path(percentEncoded: false))
+    }
+
+    /// Newest first. Files that cannot be read are skipped: one damaged journal must not hide the others.
+    func loadAll() -> [DeployOperation] {
+        let files = (try? FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)) ?? []
+        return files
+            .filter { $0.pathExtension == "json" }
+            .compactMap { url -> DeployOperation? in
+                guard let data = try? Data(contentsOf: url) else { return nil }
+                return try? Self.decoder.decode(DeployOperation.self, from: data)
+            }
+            .sorted { $0.startedAt > $1.startedAt }
+    }
+
+    /// A deploy still marked `running` belongs to a previous app session that ended before it finished.
+    func recoverInterrupted() {
+        for var operation in loadAll() where operation.status == .running {
+            operation.status = .interrupted
+            try? save(operation)
+        }
+    }
+
+    func prune() {
+        for operation in loadAll().dropFirst(keep) {
+            try? FileManager.default.removeItem(at: fileURL(for: operation.id))
+        }
+    }
+
+    private func fileURL(for id: UUID) -> URL {
+        directory.appending(path: "\(id.uuidString).json")
+    }
+
+    private static let encoder: JSONEncoder = {
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        encoder.outputFormatting = [.sortedKeys]
+        return encoder
+    }()
+
+    private static let decoder: JSONDecoder = {
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        return decoder
+    }()
+}
