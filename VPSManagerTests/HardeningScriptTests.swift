@@ -443,7 +443,8 @@ final class HardeningScriptTests: XCTestCase {
         XCTAssertNotEqual(host.configText, original)
 
         // The SSH session is gone: nobody commits. The detached timer must bring the old file back.
-        waitUntil { host.marker("restored", of: id) }
+        // The watchdog marks "restored" and only then releases the lock.
+        waitUntil { host.marker("restored", of: id) && !host.lockExists }
         XCTAssertTrue(host.marker("restored", of: id))
         XCTAssertEqual(host.configText, original)
         XCTAssertFalse(host.lockExists)
