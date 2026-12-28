@@ -168,7 +168,7 @@ final class ChainDeployer {
                 _ = try await step(node.server.name, RecoveryPlan.applyStep, summary: { $0 }) {
                     let result = try await client.apply(on: node.server)
                     let warnings = result.warnings.isEmpty ? "" : " · " + result.warnings.joined(separator: "; ")
-                    return (result.changed ? "применено" : "без изменений") + warnings
+                    return result.outcome + warnings
                 }
             }
             persist(.succeeded)

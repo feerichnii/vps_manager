@@ -6,5 +6,7 @@
   "warnings": [],
   "operation_id": "<operation-id>",
   "runtime_state": "healthy",
+  "config_changed": true,
+  "runtime_repaired": false,
   "restored_id": "<history-id>"
 }

@@ -195,6 +195,30 @@ final class RulesdContractTests: XCTestCase {
         }
     }
 
+    // MARK: - No-op apply (T11)
+
+    func testApplyReportsWhetherMihomoWasRestarted() throws {
+        let applied = try decode(ApplyResult.self, "apply")
+        XCTAssertEqual(applied.configChanged, true)
+        XCTAssertEqual(applied.runtimeRepaired, false)
+        XCTAssertEqual(applied.outcome, "применено")
+
+        let legacy = try decode(ApplyResult.self, "apply_legacy")
+        XCTAssertNil(legacy.configChanged)
+        XCTAssertNil(legacy.runtimeRepaired)
+        XCTAssertEqual(legacy.outcome, "применено")
+
+        let text = try result("apply").stdout
+        let noop = try decodeText(ApplyResult.self, text
+            .replacingOccurrences(of: "\"changed\": true", with: "\"changed\": false")
+            .replacingOccurrences(of: "\"config_changed\": true", with: "\"config_changed\": false"))
+        XCTAssertEqual(noop.outcome, "без изменений, mihomo не перезапускался")
+        let repaired = try decodeText(ApplyResult.self, text
+            .replacingOccurrences(of: "\"config_changed\": true", with: "\"config_changed\": false")
+            .replacingOccurrences(of: "\"runtime_repaired\": false", with: "\"runtime_repaired\": true"))
+        XCTAssertTrue(repaired.outcome.contains("перезапущен"))
+    }
+
     // MARK: - Secret generation (T10)
 
     func testSecretChangedIsAdditiveAndCounted() throws {

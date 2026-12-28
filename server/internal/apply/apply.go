@@ -48,6 +48,11 @@ type Config struct {
 	// runtime, а не новый. Unit не заполнен. Успех — только Healthy или Degraded; иначе откат.
 	Ready        func(ctx context.Context, s readiness.Spec) readiness.Report
 	ReadyTimeout time.Duration // 0 — DefaultReadyWait
+	// Check — одна проверка готовности без ожидания (readiness.Prober.Check) для no-op apply;
+	// nil — Ready. No-op возможен только при заданном Ready: без проверки runtime перезапуск обязателен.
+	Check func(ctx context.Context, s readiness.Spec) readiness.Report
+	// Force — перезапустить mihomo, даже если конфиг не изменился (например, сменился бинарь).
+	Force bool
 	// Running — работала ли служба до операции; nil — считать, что работала, если был конфиг.
 	Running func() (bool, error)
 	// Stop останавливает службу, когда откат возвращает её в «не работала»; nil — не умеем.
@@ -88,6 +93,10 @@ type Operation struct {
 	OperationID      string `json:"operation_id,omitempty"`
 	RuntimeState     string `json:"runtime_state,omitempty"` // healthy | starting | degraded | down
 	RecoveryRequired bool   `json:"recovery_required,omitempty"`
+	// ConfigChanged — заменён ли mihomo.yaml; RuntimeRepaired — mihomo перезапущен с тем же конфигом,
+	// потому что не работал. Оба false — no-op без перезапуска. Нет полей — старый сервер, неизвестно.
+	ConfigChanged   *bool `json:"config_changed,omitempty"`
+	RuntimeRepaired *bool `json:"runtime_repaired,omitempty"`
 }
 
 // Apply применяет узел и правила. Ошибки типизированы (*apperr.Error).
@@ -113,6 +122,20 @@ func Apply(cfg Config, n *node.Node, f *rules.File) (*Result, error) {
 		return nil, apperr.Wrap(apperr.Permission, "не удалось прочитать текущий конфиг mihomo, ничего не изменено", err)
 	}
 	res.Changed = !hadPrev || string(prev) != string(cfgYAML)
+	repair := false
+	if !res.Changed && cfg.Ready != nil && cfg.Reload != nil && !cfg.Force && !cfg.stuck() {
+		// Тот же конфиг (с тем же поколением секретов): перезапуск оборвал бы соединения зря.
+		r := cfg.probe(cfgYAML)
+		switch {
+		case r.State.Ready():
+			return cfg.unchanged(res, f, r), nil
+		case r.State == readiness.Unknown:
+			return nil, apperr.New(apperr.Internal, "конфиг не изменился, но работу mihomo доказать нельзя; ничего не перезапущено").WithDetail(r.Problem)
+		}
+		repair = true
+		res.Warnings = append(res.Warnings, "mihomo не работал ("+r.Problem+"): перезапущен с тем же конфигом")
+	}
+	res.ConfigChanged, res.RuntimeRepaired = &res.Changed, &repair
 	wasRunning := hadPrev
 	if cfg.Running != nil {
 		if wasRunning, err = cfg.Running(); err != nil {
@@ -195,6 +218,52 @@ func Apply(cfg Config, n *node.Node, f *rules.File) (*Result, error) {
 		pruneOps(ops)
 	}
 	return res, nil
+}
+
+// stuck — есть незакрытая операция (recovery_required): загруженный mihomo может работать не с тем
+// конфигом, что на диске, а готовность этого не различит. Тогда no-op нельзя — только перезапуск.
+func (cfg Config) stuck() bool {
+	if cfg.OpsDir == "" {
+		return false
+	}
+	ops, err := openOps(cfg.OpsDir, cfg.now)
+	return err != nil || len(unfinished(ops, "")) > 0
+}
+
+// probe — одна проверка runtime по конфигу; «запускается» дожидается вердикта.
+func (cfg Config) probe(conf []byte) readiness.Report {
+	if cfg.Check == nil {
+		return cfg.readyFor(conf)
+	}
+	rt, err := render.RuntimeOf(conf)
+	if err != nil {
+		return readiness.Report{State: readiness.Unknown, Problem: err.Error()}
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), cfg.readyTimeout())
+	defer cancel()
+	r := cfg.Check(ctx, readiness.Spec{SocksPort: rt.SocksPort, ControllerPort: rt.ControllerPort, ControllerSecret: rt.Secret})
+	if r.State == readiness.Starting {
+		return cfg.readyFor(conf)
+	}
+	return r
+}
+
+// unchanged — no-op: конфиг тот же, runtime готов. Ни журнала, ни перезапуска, ни новой записи истории.
+func (cfg Config) unchanged(res *Result, f *rules.File, r readiness.Report) *Result {
+	no := false
+	res.ConfigChanged, res.RuntimeRepaired = &no, &no
+	res.RuntimeState = string(r.State)
+	if r.State == readiness.Degraded {
+		res.Warnings = append(res.Warnings, r.Problem)
+	}
+	if cfg.HistoryDir != "" {
+		if id, err := recordHistory(cfg.HistoryDir, f, cfg.now()); err != nil {
+			res.Warnings = append(res.Warnings, "история не записана: "+err.Error())
+		} else {
+			res.HistoryID = id
+		}
+	}
+	return res
 }
 
 // recordHistory не дублирует запись, если последний применённый набор уже тот же.

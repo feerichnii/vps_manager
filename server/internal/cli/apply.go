@@ -53,7 +53,11 @@ func applyConfig(ctx *Context) (apply.Config, error) {
 			return prober.Wait(rctx, s)
 		},
 		ReadyTimeout: ctx.Env.PortWait,
-		Running:      func() (bool, error) { return prober.Running(paths.MihomoUnit) },
+		Check: func(rctx context.Context, s readiness.Spec) readiness.Report {
+			s.Unit = paths.MihomoUnit
+			return prober.Check(rctx, s)
+		},
+		Running: func() (bool, error) { return prober.Running(paths.MihomoUnit) },
 		Stop: func() ([]byte, error) {
 			return system.SystemctlTimeout(DefaultReloadTimeout, "stop", paths.MihomoUnit)
 		},
@@ -68,19 +72,23 @@ func readinessSpec(n *node.Node, secret string) readiness.Spec {
 	return readiness.Spec{Unit: paths.MihomoUnit, SocksPort: n.SocksPort, ControllerPort: n.ControllerPort, ControllerSecret: secret}
 }
 
+// cmdApply применяет желаемое состояние. Тот же конфиг при готовом mihomo — no-op без перезапуска;
+// mihomo не работает — перезапуск с тем же конфигом (runtime_repaired). --restart перезапускает всегда.
 func cmdApply(ctx *Context, args []string) (any, error) {
-	if len(args) != 0 {
-		return nil, usageError{"apply не принимает аргументов"}
+	fs := newFlags("apply")
+	restart := fs.Bool("restart", false, "перезапустить mihomo, даже если конфиг не изменился")
+	if err := fs.Parse(args); err != nil || fs.NArg() != 0 {
+		return nil, usageError{"apply [--restart]"}
 	}
 	unlock, err := ctx.lockForRepair()
 	if err != nil {
 		return nil, err
 	}
 	defer unlock()
-	return applyLocked(ctx)
+	return applyLocked(ctx, *restart)
 }
 
-func applyLocked(ctx *Context) (*apply.Result, error) {
+func applyLocked(ctx *Context, restart bool) (*apply.Result, error) {
 	n, err := loadNode(ctx)
 	if err != nil {
 		return nil, err
@@ -93,6 +101,7 @@ func applyLocked(ctx *Context) (*apply.Result, error) {
 	if err != nil {
 		return nil, err
 	}
+	cfg.Force = restart
 	return apply.Apply(cfg, n, f)
 }
 
@@ -170,7 +179,7 @@ func cmdRollback(ctx *Context, args []string) (any, error) {
 	if err := rules.Save(ctx.Paths.Rules(), f, n.Names()); err != nil {
 		return nil, apperr.Wrap(apperr.Internal, "не удалось записать rules.yaml", err)
 	}
-	res, err := applyLocked(ctx)
+	res, err := applyLocked(ctx, false)
 	if err != nil {
 		if rerr := restoreRules(ctx, old); rerr != nil {
 			return nil, rulesNotRestored(err, rerr)

@@ -433,9 +433,11 @@ func cmdInstall(ctx *Context, args []string) (any, error) {
 	st.add("release", relChanged || switched || binLinked, release)
 
 	// 8. применение конфигурации и запуск
-	needApply := relChanged || switched || unitsChanged || ctx.applyPending(n)
+	// Новый бинарь или юнит: тот же конфиг всё равно требует перезапуска, иначе работает старый mihomo.
+	restart := relChanged || switched || unitsChanged
+	needApply := restart || ctx.applyPending(n)
 	if needApply {
-		if _, err := applyLocked(ctx); err != nil {
+		if _, err := applyLocked(ctx, restart); err != nil {
 			if prev != "" && switched {
 				_, _ = replaceSymlink(p.Current(), prev)
 				_, _ = system.Systemctl("restart", paths.MihomoUnit)

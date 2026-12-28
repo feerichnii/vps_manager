@@ -243,6 +243,10 @@ func TestRollbackRestoresRulesOnFailure(t *testing.T) {
 
 	rev := revisionOf(t, e.root)
 	run(t, e.root, "rules", "replace", "--file", ruleFile(t, `{"default":"direct","rules":[]}`), "--if-revision", rev, "--json")
+	// второй набор применён: откат к первому — настоящее изменение, а не no-op (T11)
+	if code, out := run(t, e.root, "apply", "--json"); code != 0 {
+		t.Fatal(out)
+	}
 	before, _ := os.ReadFile(paths.Paths{Root: e.root}.Rules())
 
 	writeFile(t, paths.Paths{Root: e.root}.MihomoBin(), "#!/bin/sh\nexit 1\n", 0o755)
@@ -326,6 +330,9 @@ func TestRollbackRestoreFailureIsRecoveryRequired(t *testing.T) {
 	_ = json.Unmarshal([]byte(hist), &h)
 	rev := revisionOf(t, e.root)
 	run(t, e.root, "rules", "replace", "--file", ruleFile(t, `{"default":"direct","rules":[]}`), "--if-revision", rev, "--json")
+	if code, out := run(t, e.root, "apply", "--json"); code != 0 {
+		t.Fatal(out)
+	}
 
 	// mihomo -t падает и заодно закрывает каталог на запись: вернуть rules.yaml нельзя
 	writeFile(t, p.MihomoBin(), "#!/bin/sh\nchmod 500 "+p.Etc()+"\nexit 1\n", 0o755)

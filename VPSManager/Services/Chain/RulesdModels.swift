@@ -157,6 +157,8 @@ enum RulesdOperationKeys: String, CodingKey {
     case operationID = "operation_id"
     case runtimeState = "runtime_state"
     case recoveryRequired = "recovery_required"
+    case configChanged = "config_changed"
+    case runtimeRepaired = "runtime_repaired"
 }
 
 struct ApplyResult: Decodable, Sendable, Equatable {
@@ -171,6 +173,17 @@ struct ApplyResult: Decodable, Sendable, Equatable {
     var runtimeState: RulesdRuntimeState = .unknown
     /// nil — the server did not say (older rulesd).
     var recoveryRequired: Bool? = nil
+    /// mihomo.yaml was replaced. nil — older rulesd.
+    var configChanged: Bool? = nil
+    /// mihomo was not running and was restarted with the same config. nil — older rulesd.
+    var runtimeRepaired: Bool? = nil
+
+    /// One line for the deploy log: whether anything was restarted is what the user cares about.
+    var outcome: String {
+        if runtimeRepaired == true { return "mihomo не работал — перезапущен с тем же конфигом" }
+        if configChanged == false { return "без изменений, mihomo не перезапускался" }
+        return changed ? "применено" : "без изменений"
+    }
 
     enum CodingKeys: String, CodingKey {
         case revision, changed, warnings
@@ -193,6 +206,8 @@ extension ApplyResult {
         operationID = try op.decodeIfPresent(String.self, forKey: .operationID)
         runtimeState = try op.decodeIfPresent(RulesdRuntimeState.self, forKey: .runtimeState) ?? .unknown
         recoveryRequired = try op.decodeIfPresent(Bool.self, forKey: .recoveryRequired)
+        configChanged = try op.decodeIfPresent(Bool.self, forKey: .configChanged)
+        runtimeRepaired = try op.decodeIfPresent(Bool.self, forKey: .runtimeRepaired)
     }
 }
 

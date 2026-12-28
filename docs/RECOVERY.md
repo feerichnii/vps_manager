@@ -90,7 +90,10 @@ rulesd uninstall --purge             # удалить всё, что стави�
 ls -1 /etc/selfvpn/operations/                         # операции, старые первыми
 cat /etc/selfvpn/operations/<ID>/journal.json          # фаза и причина
 rulesd apply --json                                    # починка: применить желаемое состояние
+rulesd apply --restart --json                          # перезапустить mihomo, даже если конфиг не менялся
 ```
+
+Если конфиг не изменился (те же правила, узел и поколение секретов) и mihomo доказанно работает, `apply` ничего не перезапускает: `config_changed: false, runtime_repaired: false`, соединения не рвутся. Если mihomo при этом не работает, он перезапускается с тем же конфигом через журнал и проверку готовности (`runtime_repaired: true`). Если состояние доказать нельзя (`unknown`), apply завершается ошибкой и ничего не трогает. `install` с новым релизом перезапускает mihomo всегда.
 
 Секреты (`PROXY_URL`) меняйте через `rulesd secret set` и `rulesd secret unset`. Тогда в `/etc/selfvpn/env` в той же атомарной записи растёт счётчик `SELFVPN_SECRETS_GENERATION`. Это не хеш, о значениях он ничего не говорит. Apply пишет этот счётчик в заголовок `mihomo.yaml` и в журнал операции. По нему `diff` и `status` показывают `secret_changed`. Ручная правка `env` счётчик не меняет, и её `diff` не увидит, поэтому после ручной правки выполните `rulesd apply`. Узел, поставленный до появления счётчика, получает его при ближайшем apply. До этого `secret_changed` неизвестен, а `pending` равен `true`.
 
