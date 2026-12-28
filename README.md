@@ -31,6 +31,8 @@ make run
 
 `VPSManager.xcodeproj` генерируется из `project.yml` и в git не хранится.
 
+Личная установка подписывается ad-hoc (`Config/Base.xcconfig`). Распространение требует Developer ID и нотаризацию: `make signing-gate` завершается ошибкой, пока не заданы `DEVELOPER_ID_APPLICATION`, `APPLE_TEAM_ID` и `NOTARY_KEYCHAIN_PROFILE` или `NOTARY_API_KEY`. Ключи подписи в репозиторий не кладутся. Переход со старой подписи на новую и доступ к прежнему Keychain этим gate не проверяются.
+
 ## Документация
 
 - [Модель угроз](docs/THREAT_MODEL.md), [архитектура](docs/ARCHITECTURE.md), [требования к серверу](docs/SERVER_REQUIREMENTS.md), [восстановление доступа](docs/RECOVERY.md), [журнал изменений](CHANGELOG.md).

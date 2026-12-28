@@ -8,7 +8,7 @@ XCODEBUILD = xcodebuild -project VPSManager.xcodeproj -scheme VPSManager \
 	-skipPackagePluginValidation -skipMacroValidation \
 	-onlyUsePackageVersionsFromResolvedFile
 
-.PHONY: project build release install test run clean resolve notices server server-test
+.PHONY: project build release install test run clean resolve notices server server-test verify-manifest signing-gate
 
 GO ?= go
 SERVER_BIN = ServerBinaries
@@ -29,6 +29,15 @@ server:
 
 server-test:
 	cd server && $(GO) vet ./... && $(GO) test -count=1 ./...
+
+# Сверяет digest обеих архитектур. Испорченный manifest должен завершаться ошибкой.
+verify-manifest: server
+	python3 scripts/verify_manifest.py $(SERVER_BIN)
+	python3 scripts/verify_manifest.py --self-test
+
+# Распространение: без Developer ID и данных нотаризации завершается ошибкой. Ключи в репозиторий не пишутся.
+signing-gate:
+	sh scripts/signing_gate.sh
 
 # The Xcode project is generated, so restore the committed Package.resolved into it.
 project: server

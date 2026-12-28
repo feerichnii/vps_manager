@@ -53,3 +53,16 @@ jobs:
       - name: проверка запуска (amd64)
         if: matrix.goarch == 'amd64'
         run: ./rulesd_linux_amd64 version --json --root "$(mktemp -d)"
+
+  manifest:
+    runs-on: ubuntu-latest
+    needs: build
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: server/go.mod
+      - name: manifest обеих архитектур
+        run: make server && python3 scripts/verify_manifest.py ServerBinaries && python3 scripts/verify_manifest.py --self-test
+      - name: уязвимости Go
+        run: cd server && go run golang.org/x/vuln/cmd/govulncheck@v1.1.4 ./...

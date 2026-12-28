@@ -35,3 +35,16 @@ jobs:
       # Uses the committed Package.resolved (-onlyUsePackageVersionsFromResolvedFile is set in the Makefile).
       - name: Build and test
         run: make test
+      # Контракт JSON читают RulesdContractTests внутри make test. Здесь — race и digest обеих архитектур.
+      - name: Go race tests
+        run: cd server && go test -race -count=1 ./...
+      - name: Manifest digest
+        run: make verify-manifest
+      - name: Go vulnerability scan
+        run: cd server && go run golang.org/x/vuln/cmd/govulncheck@v1.1.4 ./...
+      - name: Release signing fails closed without credentials
+        run: |
+          if sh scripts/signing_gate.sh; then
+            echo "signing gate passed without credentials"
+            exit 1
+          fi
