@@ -342,11 +342,19 @@ struct ChainView: View {
 
     private func deploy() {
         guard let config = services.currentChain() else { return }
-        let proxy = services.proxyURL(for: config.id)
-        let removeProxy = proxy == nil && services.isProxyRemovalPending(for: config.id)
+        let plan: ProxySecretStore.DeployPlan
+        switch services.proxySecrets.deployPlan(for: config.id) {
+        case .success(let value): plan = value
+        case .failure(let unavailable):
+            error = unavailable.localizedDescription
+            return
+        }
         Task {
-            guard let outcome = await services.deployer.deploy(config, proxyURL: proxy, removeProxy: removeProxy) else { return }
-            if removeProxy { services.finishProxyRemoval(for: config.id) }
+            guard let outcome = await services.deployer.deploy(
+                config, proxyURL: plan.proxyURL, removeProxy: plan.removeProxy
+            ) else { return }
+            // An outcome means every egress node confirmed the removal; on any failure the intent stays.
+            if plan.removeProxy { services.proxySecrets.finishRemoval(for: config.id) }
             for node in nodes where node.chainID == config.id {
                 if let release = outcome.releases[node.id] {
                     node.installedRelease = release
@@ -383,8 +391,12 @@ struct ChainView: View {
     private func forget(_ chain: Chain) {
         services.tunnel.stop()
         for node in nodes where node.chainID == chain.id { context.delete(node) }
-        services.setProxyURL(nil, for: chain.id)
-        services.finishProxyRemoval(for: chain.id)
+        do {
+            try services.proxySecrets.remove(for: chain.id)
+        } catch {
+            self.error = "Цепочка удалена, но прокси остался в связке ключей: \(describe(error))"
+        }
+        services.proxySecrets.finishRemoval(for: chain.id)
         context.delete(chain)
         try? context.save()
         services.chainDidChange()

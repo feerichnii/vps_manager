@@ -9,6 +9,7 @@ import SwiftData
 final class AppServices {
     let container: ModelContainer
     let keychain: KeychainStore
+    let proxySecrets: ProxySecretStore
     let hostKeyPrompts: HostKeyPromptCenter
     let pool: SSHConnectionPool
     let keyManager: KeyManager
@@ -56,6 +57,7 @@ final class AppServices {
 
         self.container = container
         self.keychain = keychain
+        self.proxySecrets = ProxySecretStore(keychain: keychain)
         self.knownHosts = knownHosts
         self.hostKeyPrompts = prompts
         self.pool = pool
@@ -162,33 +164,6 @@ final class AppServices {
             mode: chain.tunnelAsService ? .service : .app,
             adoptInstalled: adoptInstalled
         )
-    }
-
-    func proxyURL(for chainID: UUID) -> String? {
-        guard let data = try? keychain.get(account: ChainConfig.proxyAccount(chainID)) else { return nil }
-        return String(data: data, encoding: .utf8)
-    }
-
-    func setProxyURL(_ value: String?, for chainID: UUID) {
-        let account = ChainConfig.proxyAccount(chainID)
-        if let value, !value.isEmpty {
-            try? keychain.set(Data(value.utf8), account: account)
-            finishProxyRemoval(for: chainID)
-        } else {
-            // Remember it until a deploy succeeds: the value still sits on the egress nodes.
-            if proxyURL(for: chainID) != nil { UserDefaults.standard.set(true, forKey: Self.proxyRemovalKey(chainID)) }
-            try? keychain.delete(account: account)
-        }
-    }
-
-    private static func proxyRemovalKey(_ chainID: UUID) -> String { "chain.proxyRemovalPending.\(chainID.uuidString)" }
-
-    func isProxyRemovalPending(for chainID: UUID) -> Bool {
-        UserDefaults.standard.bool(forKey: Self.proxyRemovalKey(chainID))
-    }
-
-    func finishProxyRemoval(for chainID: UUID) {
-        UserDefaults.standard.removeObject(forKey: Self.proxyRemovalKey(chainID))
     }
 
     private func startChainOnLaunch() {

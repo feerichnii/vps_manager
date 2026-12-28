@@ -16,7 +16,9 @@ struct ChainWizard: View {
     @State private var name = "Основная"
     @State private var ingressID: UUID?
     @State private var egressIDs: [UUID] = []
-    @State private var proxyURL = ""
+    @State private var proxyState: ProxySecretStore.SecretState = .absent
+    @State private var proxyMode: ProxySecretStore.Mode = .unchanged
+    @State private var proxyInput = ""
     @State private var expectedIPs: [UUID: String] = [:]
     @State private var portText = "1080"
     @State private var autoStart = true
@@ -91,11 +93,30 @@ struct ChainWizard: View {
                     }
                 }
                 Section {
-                    SecureField("http://user:pass@host:port или socks5://…", text: $proxyURL)
+                    if case .unavailable(let reason) = proxyState {
+                        Label(
+                            "Не удалось прочитать прокси из связки ключей: \(reason). При сохранении прокси не изменится ни здесь, ни на egress.",
+                            systemImage: "exclamationmark.triangle"
+                        )
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                        SecureField(Self.proxyPlaceholder, text: .constant(""))
+                            .disabled(true)
+                    } else {
+                        Picker("Прокси", selection: $proxyMode) {
+                            Text(hasProxy ? "Оставить" : "Без прокси").tag(ProxySecretStore.Mode.unchanged)
+                            Text(hasProxy ? "Заменить" : "Задать").tag(ProxySecretStore.Mode.replace)
+                            if hasProxy { Text("Удалить").tag(ProxySecretStore.Mode.remove) }
+                        }
+                        .pickerStyle(.segmented)
+                        if proxyMode == .replace {
+                            SecureField(Self.proxyPlaceholder, text: $proxyInput)
+                        }
+                    }
                 } header: {
                     Text("Прокси для выхода proxy на egress (необязательно)")
                 } footer: {
-                    Text("Хранится в связке ключей macOS и на egress в /etc/selfvpn/env (0640). В журнал и вывод не попадает. Если очистить поле, при сохранении прокси удалится и с egress.")
+                    Text("Хранится в связке ключей macOS и на egress в /etc/selfvpn/env (0640). В журнал и вывод не попадает. «Удалить» убирает прокси и с egress при следующем успешном развёртывании.")
                 }
                 Section {
                     TextField("Порт для Surge на 127.0.0.1", text: $portText)
@@ -139,9 +160,26 @@ struct ChainWizard: View {
     private var eligible: [Server] { servers.filter { $0.hostKey != nil } }
     private var hiddenServers: [Server] { servers.filter { $0.hostKey == nil } }
 
+    private static let proxyPlaceholder = "http://user:pass@host:port или socks5://…"
+
+    private var hasProxy: Bool {
+        if case .present = proxyState { return true }
+        return false
+    }
+
+    private var proxyEdit: ProxySecretStore.Edit {
+        ProxySecretStore.edit(for: proxyState, mode: proxyMode, input: proxyInput)
+    }
+
     private var canSave: Bool {
         guard ingressID != nil, !egressIDs.isEmpty, localPort != nil else { return false }
+        if proxyMode == .replace, proxyEdit == .unchanged, !hasUnavailableProxy { return false }
         return !hasInvalidExpectedIP && !name.trimmingCharacters(in: .whitespaces).isEmpty
+    }
+
+    private var hasUnavailableProxy: Bool {
+        if case .unavailable = proxyState { return true }
+        return false
     }
 
     private var localPort: Int? {
@@ -185,12 +223,20 @@ struct ChainWizard: View {
         for node in nodes where node.role == .egress {
             if let ip = node.expectedEgressIP { expectedIPs[node.serverID] = ip }
         }
-        proxyURL = services.proxyURL(for: chain.id) ?? ""
+        proxyState = services.proxySecrets.state(for: chain.id)
+        proxyMode = .unchanged
     }
 
     private func save() {
         guard let ingressID, let localPort else { return }
         let target = chain ?? Chain(name: name)
+        // The Keychain must confirm the proxy change before anything else is saved.
+        do {
+            try services.proxySecrets.apply(proxyEdit, for: target.id)
+        } catch {
+            self.error = "Не удалось изменить прокси в связке ключей: \(describe(error)). Цепочка не сохранена."
+            return
+        }
         if chain == nil { context.insert(target) }
         target.name = name.trimmingCharacters(in: .whitespaces)
         target.localSocksPort = localPort
@@ -223,7 +269,6 @@ struct ChainWizard: View {
             self.error = describe(error)
             return
         }
-        services.setProxyURL(proxyURL.trimmingCharacters(in: .whitespacesAndNewlines), for: target.id)
         services.chainDidChange()
         onSaved(target)
         dismiss()
