@@ -33,6 +33,7 @@ struct KeysView: View {
                 .tag(key.id)
                 .padding(.vertical, 2)
             }
+            .scrollContentBackground(.hidden)
             .frame(minWidth: 280, idealWidth: 340)
             .overlay {
                 if keys.isEmpty {
@@ -94,6 +95,7 @@ struct KeyDetailView: View {
     @State private var showRename = false
     @State private var newName = ""
     @State private var confirmDelete = false
+    @State private var serverToRevoke: Server?
     @State private var serverForInstall: Server.ID?
     @State private var serverForRotate: Server.ID?
 
@@ -148,7 +150,7 @@ struct KeyDetailView: View {
                                     .background(.green.opacity(0.2), in: Capsule())
                             }
                             Spacer()
-                            Button("Отозвать", role: .destructive) { revoke(from: server) }
+                            Button("Отозвать…", role: .destructive) { serverToRevoke = server }
                                 .disabled(busy || server.keyID == key.id)
                         }
                     }
@@ -212,6 +214,16 @@ struct KeyDetailView: View {
             }
         } message: {
             Text("Приватный ключ будет удалён безвозвратно. С серверов он удалён не будет.")
+        }
+        .confirmationDialog(
+            "Отозвать ключ с «\(serverToRevoke?.name ?? "")»?",
+            isPresented: Binding(get: { serverToRevoke != nil }, set: { if !$0 { serverToRevoke = nil } }),
+            titleVisibility: .visible,
+            presenting: serverToRevoke
+        ) { server in
+            Button("Отозвать", role: .destructive) { revoke(from: server) }
+        } message: { _ in
+            Text("Ключ удалится из authorized_keys. Все, кто входит на сервер по нему, в том числе из других программ, потеряют доступ.")
         }
         .errorAlert(message: $errorMessage)
         .alert("Готово", isPresented: Binding(get: { infoMessage != nil }, set: { if !$0 { infoMessage = nil } })) {

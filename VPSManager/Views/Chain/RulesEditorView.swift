@@ -1,5 +1,13 @@
 import SwiftUI
 
+/// Unsaved edits are mirrored into `AppServices.rulesDrafts`, so switching nodes or screens does not lose them.
+struct RulesDraft: Equatable {
+    /// Revision the edits were made on; a draft for another revision is not restored.
+    let revision: String
+    let rules: [RoutingRule]
+    let defaultTarget: String
+}
+
 /// Rules of one node, edited as a local copy and sent to the server as a whole set (`rules replace --if-revision`),
 /// then applied. The server is the source of truth: if someone changed the rules meanwhile, the save is refused
 /// and the editor reloads.
@@ -14,6 +22,10 @@ struct RulesEditorView: View {
     @State private var defaultTarget = "direct"
     @State private var history: [HistoryEntry] = []
     @State private var loading = false
+    @State private var loadError: String?
+    /// The server holds rules that mihomo does not use yet (a previous apply failed).
+    @State private var serverPending = false
+    @State private var historyError: String?
     @State private var busy = false
     @State private var error: String?
     @State private var notice: String?
@@ -37,15 +49,42 @@ struct RulesEditorView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: Theme.spacing) {
-            header
-            if let notice {
-                NoticeBanner(health: .normal, title: notice)
+            if loaded != nil {
+                header
+                if serverPending, !isDirty, !busy {
+                    NoticeBanner(
+                        health: .warning,
+                        title: "Правила сохранены, но не применены",
+                        message: "Сервер работает по прежним правилам. Нажмите «Применить», чтобы повторить."
+                    )
+                } else if let notice {
+                    NoticeBanner(health: .normal, title: notice)
+                }
+                rulesTable.disabled(busy)
+                addRow.disabled(busy)
+                routeCheck
+            } else if let loadError {
+                // Never show an empty table here: it would read as "no rules, everything goes direct".
+                PanelEmptyState(
+                    title: "Не удалось загрузить правила",
+                    message: loadError,
+                    systemImage: "exclamationmark.triangle.fill",
+                    health: .critical
+                ) {
+                    Button("Повторить") { Task { await reload() } }
+                        .disabled(loading)
+                }
+            } else {
+                HStack(spacing: 10) {
+                    ProgressView().controlSize(.small)
+                    Text("Загружаю правила с «\(server.name)»…").foregroundStyle(.secondary)
+                }
+                .frame(maxWidth: .infinity, minHeight: 80)
             }
-            rulesTable
-            addRow
-            routeCheck
         }
         .task(id: server.id) { await reload() }
+        .onChange(of: rules) { _, _ in storeDraft() }
+        .onChange(of: defaultTarget) { _, _ in storeDraft() }
         .errorAlert(message: $error)
         .sheet(isPresented: $showHistory) { historySheet }
     }
@@ -53,28 +92,31 @@ struct RulesEditorView: View {
     // MARK: Sections
 
     private var header: some View {
-        HStack(spacing: 12) {
+        VStack(alignment: .leading, spacing: 10) {
             VStack(alignment: .leading, spacing: 2) {
                 Text("Правила \(role.title) · \(server.name)").font(.headline)
                 Text("Проверяются сверху вниз, срабатывает первое совпадение. Остальное идёт по маршруту по умолчанию.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
-            Spacer()
-            if loading || busy { ProgressView().controlSize(.small) }
-            Picker("По умолчанию", selection: $defaultTarget) {
-                ForEach(targets, id: \.self) { Text($0).tag($0) }
+            // A separate row: next to the title the controls squeeze it to nothing in a narrow window.
+            HStack(spacing: 12) {
+                Picker("По умолчанию", selection: $defaultTarget) {
+                    ForEach(targets, id: \.self) { Text($0).tag($0) }
+                }
+                .frame(width: 220)
+                Spacer(minLength: 0)
+                if loading || busy { ProgressView().controlSize(.small) }
+                Button("История…") {
+                    Task { await loadHistory() }
+                }
+                Button("Отменить правки") { resetToLoaded() }
+                    .disabled(!isDirty || busy)
+                Button("Применить") { Task { await save() } }
+                    .keyboardShortcut("s", modifiers: .command)
+                    .buttonStyle(.borderedProminent)
+                    .disabled(!(isDirty || serverPending) || busy)
             }
-            .frame(width: 220)
-            Button("История…") {
-                Task { await loadHistory() }
-            }
-            Button("Отменить правки") { resetToLoaded() }
-                .disabled(!isDirty || busy)
-            Button("Применить") { Task { await save() } }
-                .keyboardShortcut("s", modifiers: .command)
-                .buttonStyle(.borderedProminent)
-                .disabled(!isDirty || busy)
         }
     }
 
@@ -113,7 +155,8 @@ struct RulesEditorView: View {
                     }
                     .listStyle(.inset(alternatesRowBackgrounds: true))
                     .scrollContentBackground(.hidden)
-                    .frame(minHeight: 220)
+                    // Inside the page's ScrollView a List has no natural height: grow with the rules up to a limit.
+                    .frame(height: min(max(CGFloat(rules.count) * 36 + 20, 120), 560))
                 }
                 .background(Theme.surface, in: RoundedRectangle(cornerRadius: Theme.cornerRadius, style: .continuous))
                 .overlay {
@@ -126,6 +169,16 @@ struct RulesEditorView: View {
     }
 
     private var addRow: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            addForm
+            if let hint = RuleInput.hint(newValue, match: newMatch) {
+                Text(hint).font(.caption).foregroundStyle(Health.warning.color)
+            }
+        }
+        .panel(padding: 10)
+    }
+
+    private var addForm: some View {
         HStack(spacing: 8) {
             Picker("", selection: $newMatch) {
                 ForEach(RuleMatch.allCases, id: \.self) { Text($0.title).tag($0) }
@@ -144,7 +197,6 @@ struct RulesEditorView: View {
             Button("Добавить", action: addRule)
                 .disabled(RuleInput.normalize(newValue, match: newMatch) == nil)
         }
-        .panel(padding: 10)
     }
 
     private var routeCheck: some View {
@@ -193,6 +245,7 @@ struct RulesEditorView: View {
         }
         .padding(20)
         .frame(width: 520, height: 420)
+        .errorAlert(message: $historyError)
     }
 
     // MARK: Actions
@@ -217,6 +270,14 @@ struct RulesEditorView: View {
         newValue = ""
     }
 
+    private func storeDraft() {
+        guard let loaded else { return }
+        services.rulesDrafts[server.id] = isDirty
+            ? RulesDraft(revision: loaded.revision, rules: rules, defaultTarget: defaultTarget)
+            : nil
+        if isDirty { notice = nil }
+    }
+
     private func resetToLoaded() {
         guard let loaded else { return }
         rules = loaded.rules
@@ -230,13 +291,23 @@ struct RulesEditorView: View {
             async let node = client.node(on: server)
             async let set = client.rules(on: server)
             let (n, r) = try await (node, set)
+            let pending = (try? await client.diff(on: server))?.pending ?? false
+            let draft = services.rulesDrafts[server.id]
+            let restored = draft.flatMap { $0.revision == r.revision ? $0 : nil }
             targets = n.targets
             loaded = r
-            rules = r.rules
-            defaultTarget = r.default
+            rules = restored?.rules ?? r.rules
+            defaultTarget = restored?.defaultTarget ?? r.default
+            serverPending = pending
+            loadError = nil
+            if draft != nil, restored == nil {
+                services.rulesDrafts[server.id] = nil
+                error = error ?? "Правила на сервере изменились, поэтому несохранённые правки к ним не восстановлены."
+            }
             if !targets.contains(newTarget) { newTarget = targets.first ?? "direct" }
         } catch {
-            self.error = describe(error)
+            if Task.isCancelled { return } // the user left the screen
+            if loaded == nil { loadError = describe(error) } else { self.error = describe(error) }
         }
     }
 
@@ -245,9 +316,12 @@ struct RulesEditorView: View {
         busy = true
         defer { busy = false }
         do {
-            _ = try await client.replaceRules(
-                RulesReplacement(default: defaultTarget, rules: rules), ifRevision: loaded.revision, on: server
-            )
+            if isDirty {
+                _ = try await client.replaceRules(
+                    RulesReplacement(default: defaultTarget, rules: rules), ifRevision: loaded.revision, on: server
+                )
+                services.rulesDrafts[server.id] = nil // the edits are on the server now, even if apply fails
+            }
             let applied = try await client.apply(on: server)
             notice = applied.warnings.isEmpty ? "Правила применены" : "Применено с предупреждениями: " + applied.warnings.joined(separator: "; ")
             await reload()
@@ -263,7 +337,7 @@ struct RulesEditorView: View {
     }
 
     private func checkRoute() async {
-        let query = routeQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        let query = RuleInput.routeTarget(routeQuery)
         guard !query.isEmpty else { return }
         do {
             let route = try await client.route(query, on: server)
@@ -292,11 +366,12 @@ struct RulesEditorView: View {
         do {
             _ = try await client.rollback(to: entry.id, on: server)
             history = try await client.history(on: server).entries
-            notice = "Откат выполнен"
+            services.rulesDrafts[server.id] = nil
             await reload()
+            notice = "Откат выполнен"
             services.chainStatus.refreshNow()
         } catch {
-            self.error = describe(error)
+            historyError = describe(error) // an alert of the page would wait behind this sheet
         }
     }
 }
@@ -343,10 +418,12 @@ enum RuleInput {
         var value = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         switch match {
         case .domain, .domainSuffix:
+            value = host(from: value)
             if value.hasSuffix(".") { value.removeLast() }
             if value.hasPrefix("*.") { value.removeFirst(2) }
             while value.hasPrefix(".") { value.removeFirst() }
-            guard !value.isEmpty, value.count <= 253 else { return nil }
+            guard !value.isEmpty, value.count <= 253, let ascii = Punycode.encode(domain: value), ascii.count <= 253 else { return nil }
+            value = ascii
             let labels = value.split(separator: ".", omittingEmptySubsequences: false)
             for label in labels {
                 guard !label.isEmpty, label.count <= 63, label.first != "-", label.last != "-",
@@ -369,5 +446,104 @@ enum RuleInput {
             // Masking to the network address is left to the server, which reports the normalized value back.
             return value
         }
+    }
+
+    /// Why «Добавить» is disabled; nil while the field is empty or the value is fine.
+    static func hint(_ raw: String, match: RuleMatch) -> String? {
+        let value = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !value.isEmpty, normalize(value, match: match) == nil else { return nil }
+        switch match {
+        case .domain, .domainSuffix:
+            return "Это не похоже на домен. Нужно имя без пробелов и запятых, например example.com."
+        case .ipCIDR:
+            return "Нужен IP-адрес или сеть, например 203.0.113.7 или 203.0.113.0/24."
+        }
+    }
+
+    /// What to ask the server in «Куда пойдёт…»: a pasted link or a Cyrillic domain becomes a plain ASCII host.
+    static func routeTarget(_ raw: String) -> String {
+        let value = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard value.contains("/") || !value.allSatisfy(\.isASCII) else { return value }
+        return normalize(value, match: .domain) ?? value
+    }
+
+    /// `https://user@example.com:8443/path?q` → `example.com`. A value that is not a link is returned unchanged.
+    private static func host(from value: String) -> String {
+        var rest = Substring(value)
+        let isLink = rest.contains("://") || rest.contains("/")
+        guard isLink else { return value }
+        if let scheme = rest.range(of: "://") { rest = rest[scheme.upperBound...] }
+        rest = rest.prefix { !"/?#".contains($0) }
+        if let at = rest.lastIndex(of: "@") { rest = rest[rest.index(after: at)...] }
+        if let colon = rest.lastIndex(of: ":") { rest = rest[..<colon] }
+        return String(rest)
+    }
+}
+
+/// Punycode (RFC 3492) for domain labels: mihomo and rulesd accept ASCII names only.
+enum Punycode {
+    /// `пример.рф` → `xn--e1afmkfd.xn--p1ai`; nil when a label holds symbols that cannot be part of a domain.
+    static func encode(domain: String) -> String? {
+        var labels: [String] = []
+        for label in domain.split(separator: ".", omittingEmptySubsequences: false) {
+            guard let encoded = encode(label: String(label)) else { return nil }
+            labels.append(encoded)
+        }
+        return labels.joined(separator: ".")
+    }
+
+    static func encode(label: String) -> String? {
+        let scalars = Array(label.precomposedStringWithCanonicalMapping.unicodeScalars)
+        guard scalars.contains(where: { !$0.isASCII }) else { return label }
+        guard scalars.allSatisfy({ $0.isASCII || CharacterSet.alphanumerics.contains($0) }) else { return nil }
+
+        let input = scalars.map { Int($0.value) }
+        var output = input.filter { $0 < 128 }
+        let basicCount = output.count
+        var handled = basicCount
+        if basicCount > 0 { output.append(45) } // "-"
+        var n = 128
+        var delta = 0
+        var bias = 72
+
+        while handled < input.count {
+            guard let next = input.filter({ $0 >= n }).min() else { return nil }
+            delta += (next - n) * (handled + 1)
+            n = next
+            for code in input {
+                if code < n { delta += 1 }
+                guard code == n else { continue }
+                var q = delta
+                var k = 36
+                while true {
+                    let threshold = k <= bias ? 1 : min(k - bias, 26)
+                    if q < threshold { break }
+                    output.append(digit(threshold + (q - threshold) % (36 - threshold)))
+                    q = (q - threshold) / (36 - threshold)
+                    k += 36
+                }
+                output.append(digit(q))
+                bias = adapt(delta: delta, points: handled + 1, first: handled == basicCount)
+                delta = 0
+                handled += 1
+            }
+            delta += 1
+            n += 1
+        }
+        return "xn--" + String(decoding: output.map { UInt8($0) }, as: UTF8.self)
+    }
+
+    /// 0…25 → a…z, 26…35 → 0…9.
+    private static func digit(_ value: Int) -> Int { value < 26 ? value + 97 : value + 22 }
+
+    private static func adapt(delta: Int, points: Int, first: Bool) -> Int {
+        var delta = first ? delta / 700 : delta / 2
+        delta += delta / points
+        var k = 0
+        while delta > 455 {
+            delta /= 35
+            k += 36
+        }
+        return k + 36 * delta / (delta + 38)
     }
 }

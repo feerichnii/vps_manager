@@ -11,6 +11,7 @@ struct LogsView: View {
     @State private var query = ""
     @State private var searchAll = false
     @State private var matches: [LogMatch] = []
+    @State private var searchTask: Task<Void, Never>?
     @State private var fileToDelete: LogFileInfo?
 
     private var selectedFile: LogFileInfo? { files.first { $0.id == selection } }
@@ -37,6 +38,7 @@ struct LogsView: View {
                     Button("Удалить", role: .destructive) { fileToDelete = file }
                 }
             }
+            .scrollContentBackground(.hidden)
             .frame(minWidth: 220, idealWidth: 260)
             .overlay {
                 if files.isEmpty {
@@ -80,6 +82,7 @@ struct LogsView: View {
                         }
                         .buttonStyle(.plain)
                     }
+                    .scrollContentBackground(.hidden)
                     .overlay {
                         if matches.isEmpty {
                             ContentUnavailableView.search(text: query)
@@ -132,9 +135,14 @@ struct LogsView: View {
         let config = server.config
         let store = services.logStore
         let q = query
-        Task.detached {
-            let result = store.search(q, in: config)
-            await MainActor.run { matches = result }
+        searchTask?.cancel()
+        searchTask = Task {
+            // Wait for a pause in typing; a newer query cancels this one, so an old result never replaces a new one.
+            try? await Task.sleep(for: .milliseconds(200))
+            guard !Task.isCancelled else { return }
+            let result = await Task.detached { store.search(q, in: config) }.value
+            guard !Task.isCancelled else { return }
+            matches = result
         }
     }
 }

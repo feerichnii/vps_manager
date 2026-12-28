@@ -31,6 +31,12 @@ enum Theme {
     static let gridSpacing: CGFloat = 10
     static let cardHeight: CGFloat = 112
 
+    /// Widest split screen («SSH-ключи», «Команды») needs 660 pt plus a divider.
+    static let detailMinWidth: CGFloat = 680
+    /// Widest sidebar (290) next to the narrowest detail column.
+    static let windowMinWidth: CGFloat = 980
+    static let windowMinHeight: CGFloat = 560
+
     static let windowBackground = Color(red: 0.075, green: 0.09, blue: 0.115)
     static let sidebarBackground = Color(red: 0.105, green: 0.125, blue: 0.16)
     static let surface = Color(red: 0.125, green: 0.14, blue: 0.155)
@@ -74,6 +80,15 @@ extension ServerStatus {
         case .unknown: .neutral
         case .online: .normal
         case .offline(_, let hostReachable): hostReachable ? .warning : .critical
+        }
+    }
+
+    var summary: String {
+        switch self {
+        case .unknown: "Нет данных"
+        case .online: "Онлайн"
+        case .offline(let reason, let reachable):
+            (reachable ? "Хост отвечает, но SSH недоступен: " : "Хост недоступен: ") + reason
         }
     }
 }
@@ -160,7 +175,7 @@ struct NoticeBanner<Trailing: View>: View {
                     Text(message)
                         .font(.caption)
                         .foregroundStyle(.secondary)
-                        .lineLimit(3)
+                        .lineLimit(6)
                         .fixedSize(horizontal: false, vertical: true)
                 }
             }
@@ -273,28 +288,6 @@ struct StatusPill: View {
         .padding(.vertical, 2)
         .background(health.color.opacity(0.16), in: Capsule())
         .foregroundStyle(.primary)
-    }
-}
-
-struct StatusDot: View {
-    let status: ServerStatus
-    var monitored = true
-
-    var body: some View {
-        Circle()
-            .fill(monitored ? status.health.color : Color.secondary.opacity(0.5))
-            .frame(width: 9, height: 9)
-            .help(help)
-    }
-
-    private var help: String {
-        guard monitored else { return "Мониторинг выключен" }
-        switch status {
-        case .unknown: return "Нет данных"
-        case .online: return "Онлайн"
-        case .offline(let reason, let reachable):
-            return (reachable ? "Хост отвечает, но SSH недоступен: " : "Хост недоступен: ") + reason
-        }
     }
 }
 

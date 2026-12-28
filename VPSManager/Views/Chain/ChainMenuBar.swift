@@ -16,7 +16,7 @@ struct ChainMenuLabel: View {
         case .failed: return "exclamationmark.triangle"
         case .connecting, .reconnecting: return "arrow.triangle.2.circlepath"
         case .up:
-            switch services.chainStatus.health {
+            switch services.chainHealth {
             case .down: return "exclamationmark.triangle.fill"
             case .degraded: return "point.3.filled.connected.trianglepath.dotted"
             default: return "point.3.filled.connected.trianglepath.dotted"
@@ -97,7 +97,7 @@ struct ChainMenuPanel: View {
 
     /// Follows the whole chain: the ingress decides first; if it sends to the egress group, the active egress decides.
     private func check(_ config: ChainConfig) async {
-        let query = routeQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        let query = RuleInput.routeTarget(routeQuery)
         guard !query.isEmpty, let ingress = config.ingress else { return }
         let client = RulesdClient(pool: services.pool)
         do {

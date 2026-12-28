@@ -23,6 +23,10 @@ final class AppServices {
     let components: ComponentStore
 
     @ObservationIgnored private var workspaces: [UUID: TerminalWorkspace] = [:]
+    /// Runners outlive their screens, so results and the «Отменить» button survive switching tabs. nil key — «Команды».
+    @ObservationIgnored private var commandRunners: [UUID?: CommandRunner] = [:]
+    /// Unsaved rule edits per server, kept until they are applied or reverted.
+    @ObservationIgnored var rulesDrafts: [UUID: RulesDraft] = [:]
 
     init(container: ModelContainer, demo: Bool = false) {
         let keychain = KeychainStore.shared
@@ -64,7 +68,7 @@ final class AppServices {
         self.alerts = alerts
         let components = ComponentStore()
         self.components = components
-        self.tunnel = TunnelService(pool: pool)
+        self.tunnel = TunnelService(pool: pool, managesAgent: !demo)
         self.deployer = ChainDeployer(pool: pool, components: components)
         self.chainStatus = ChainStatusService(pool: pool, notifier: demo ? nil : systemNotifier)
         let status = self.chainStatus
@@ -128,19 +132,35 @@ final class AppServices {
     func chainDidChange() {
         let chain = currentChain()
         chainStatus.watch(chain)
-        if tunnel.state.isRunning, let chain { startTunnel(chain) }
-        if chain == nil { tunnel.stop() }
+        guard let chain else {
+            tunnel.stop()
+            return
+        }
+        if tunnel.state.isRunning {
+            startTunnel(chain)
+        } else if tunnel.isServiceInstalled, !chain.tunnelAsService {
+            tunnel.stop() // «Работать как служба» was switched off while the app did not hold the tunnel
+        }
     }
 
-    func startTunnel(_ chain: ChainConfig) {
-        guard let ingress = chain.ingress else { return }
+    /// What the user should be told about the chain as a whole.
+    var chainHealth: ChainStatusService.Health {
+        chainStatus.overall(tunnel: tunnel.state, traffic: tunnel.traffic)
+    }
+
+    func startTunnel(_ chain: ChainConfig, adoptInstalled: Bool = false) {
+        guard let ingress = chain.ingress else {
+            tunnel.stop() // the ingress server was deleted: do not keep a tunnel to it
+            return
+        }
         // mihomo on the ingress listens on the default SOCKS port that `rulesd install` writes into node.yaml.
         tunnel.start(
             chainID: chain.id,
             ingress: ingress.server,
             localPort: chain.localSocksPort,
             remotePort: 1080,
-            mode: chain.tunnelAsService ? .service : .app
+            mode: chain.tunnelAsService ? .service : .app,
+            adoptInstalled: adoptInstalled
         )
     }
 
@@ -153,9 +173,22 @@ final class AppServices {
         let account = ChainConfig.proxyAccount(chainID)
         if let value, !value.isEmpty {
             try? keychain.set(Data(value.utf8), account: account)
+            finishProxyRemoval(for: chainID)
         } else {
+            // Remember it until a deploy succeeds: the value still sits on the egress nodes.
+            if proxyURL(for: chainID) != nil { UserDefaults.standard.set(true, forKey: Self.proxyRemovalKey(chainID)) }
             try? keychain.delete(account: account)
         }
+    }
+
+    private static func proxyRemovalKey(_ chainID: UUID) -> String { "chain.proxyRemovalPending.\(chainID.uuidString)" }
+
+    func isProxyRemovalPending(for chainID: UUID) -> Bool {
+        UserDefaults.standard.bool(forKey: Self.proxyRemovalKey(chainID))
+    }
+
+    func finishProxyRemoval(for chainID: UUID) {
+        UserDefaults.standard.removeObject(forKey: Self.proxyRemovalKey(chainID))
     }
 
     private func startChainOnLaunch() {
@@ -163,7 +196,21 @@ final class AppServices {
         guard let chain = currentChain() else { return }
         chainStatus.watch(chain)
         let autoStart = (try? context.fetch(FetchDescriptor<Chain>()))?.first { $0.id == chain.id }?.tunnelAutoStart ?? false
-        if autoStart { startTunnel(chain) }
+        if autoStart {
+            startTunnel(chain)
+        } else if tunnel.isServiceInstalled {
+            // The service kept working while the app was closed: show it, or remove it if it is no longer wanted.
+            if chain.tunnelAsService { startTunnel(chain, adoptInstalled: true) } else { tunnel.stop() }
+        }
+    }
+
+    // MARK: Commands
+
+    func commandRunner(for serverID: UUID?) -> CommandRunner {
+        if let existing = commandRunners[serverID] { return existing }
+        let runner = CommandRunner(pool: pool, logStore: logStore)
+        commandRunners[serverID] = runner
+        return runner
     }
 
     // MARK: Terminals
@@ -194,6 +241,8 @@ final class AppServices {
     /// Tears down everything attached to a server (terminals, connection) before it is deleted.
     func detach(serverID: UUID) async {
         workspaces.removeValue(forKey: serverID)?.closeAll()
+        commandRunners.removeValue(forKey: serverID)?.cancelAll()
+        rulesDrafts[serverID] = nil
         monitoring.stop(serverID)
         await pool.forget(serverID)
     }

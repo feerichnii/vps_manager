@@ -13,6 +13,7 @@ struct ChainView: View {
     @State private var editRole: ChainRole = .ingress
     @State private var editEgressIndex = 0
     @State private var confirmUninstall = false
+    @State private var confirmForget = false
     @State private var error: String?
 
     private var chain: Chain? { chains.first }
@@ -45,12 +46,15 @@ struct ChainView: View {
                         } label: {
                             Label("Изменить цепочку", systemImage: "slider.horizontal.3")
                         }
+                        .disabled(services.deployer.isRunning)
+                        .help(services.deployer.isRunning ? "Дождитесь окончания установки" : "Изменить цепочку")
                         Menu {
                             Button("Удалить серверную часть с узлов…", role: .destructive) { confirmUninstall = true }
-                            Button("Забыть цепочку в приложении", role: .destructive) { forget(chain) }
+                            Button("Забыть цепочку в приложении…", role: .destructive) { confirmForget = true }
                         } label: {
                             Label("Ещё", systemImage: "ellipsis.circle")
                         }
+                        .disabled(services.deployer.isRunning)
                     }
                 }
                 .sheet(isPresented: $showWizard) {
@@ -63,6 +67,15 @@ struct ChainView: View {
                     Button("Удалить (rulesd uninstall --purge)", role: .destructive) { uninstall(config) }
                 } message: {
                     Text("Остановит mihomo и связи, удалит /etc/selfvpn, /var/lib/selfvpn и пользователей selfvpn. Правила будут потеряны.")
+                }
+                .confirmationDialog(
+                    "Забыть цепочку «\(chain.name)»?",
+                    isPresented: $confirmForget,
+                    titleVisibility: .visible
+                ) {
+                    Button("Забыть", role: .destructive) { forget(chain) }
+                } message: {
+                    Text("Туннель выключится, а настройки цепочки и адрес прокси удалятся с этого Mac. Серверная часть на узлах останется и продолжит работать.")
                 }
             } else {
                 PanelEmptyState(
@@ -89,7 +102,7 @@ struct ChainView: View {
 
     @ViewBuilder
     private func statusBanner(_ config: ChainConfig) -> some View {
-        let health = services.chainStatus.health
+        let health = services.chainHealth
         let tunnel = services.tunnel.state
         switch health {
         case .ok:
@@ -98,8 +111,12 @@ struct ChainView: View {
             NoticeBanner(health: .warning, title: "Цепочка работает с оговорками", message: why) { tunnelToggle(config) }
         case .down(let why):
             NoticeBanner(health: .critical, title: "Цепочка не работает", message: why) { tunnelToggle(config) }
+        case .off:
+            NoticeBanner(health: .neutral, title: "Туннель выключен", message: "Трафик через цепочку не идёт. Включите туннель, чтобы начать.") {
+                tunnelToggle(config)
+            }
         case .unknown:
-            NoticeBanner(health: .neutral, title: "Проверяю узлы…", message: tunnel.title) { tunnelToggle(config) }
+            NoticeBanner(health: .neutral, title: "Проверяю цепочку…", message: tunnel.title) { tunnelToggle(config) }
         }
     }
 
@@ -210,8 +227,12 @@ struct ChainView: View {
             }
             let alive = node.links.filter { $0.alive ?? ($0.unit == "active" && $0.listening) }.count
             let total = node.links.count
-            let health: Health = alive == total ? .normal : (alive == 0 ? .critical : .warning)
-            rows.append(("Связи", health, "\(alive) из \(total) работают"))
+            if total == 0 {
+                rows.append(("Связи", .warning, "ни одной связи не настроено"))
+            } else {
+                let health: Health = alive == total ? .normal : (alive == 0 ? .critical : .warning)
+                rows.append(("Связи", health, "\(alive) из \(total) работают"))
+            }
         }
 
         if let active = status.activeEgress {
@@ -322,8 +343,10 @@ struct ChainView: View {
     private func deploy() {
         guard let config = services.currentChain() else { return }
         let proxy = services.proxyURL(for: config.id)
+        let removeProxy = proxy == nil && services.isProxyRemovalPending(for: config.id)
         Task {
-            guard let outcome = await services.deployer.deploy(config, proxyURL: proxy) else { return }
+            guard let outcome = await services.deployer.deploy(config, proxyURL: proxy, removeProxy: removeProxy) else { return }
+            if removeProxy { services.finishProxyRemoval(for: config.id) }
             for node in nodes where node.chainID == config.id {
                 if let release = outcome.releases[node.id] {
                     node.installedRelease = release
@@ -361,6 +384,7 @@ struct ChainView: View {
         services.tunnel.stop()
         for node in nodes where node.chainID == chain.id { context.delete(node) }
         services.setProxyURL(nil, for: chain.id)
+        services.finishProxyRemoval(for: chain.id)
         context.delete(chain)
         try? context.save()
         services.chainDidChange()
@@ -373,28 +397,31 @@ struct ChainDiagram: View {
     let config: ChainConfig
 
     var body: some View {
-        HStack(alignment: .center, spacing: 10) {
-            card(title: "Mac", subtitle: "Surge → 127.0.0.1:\(config.localSocksPort)", health: tunnelHealth, detail: services.tunnel.state.title)
-            arrow
-            if let ingress = config.ingress {
-                card(title: ingress.server.name, subtitle: "ingress · \(ingress.server.host)", health: nodeHealth(ingress), detail: nodeDetail(ingress))
-            }
-            arrow
-            VStack(spacing: 8) {
-                ForEach(config.egress) { node in
-                    card(
-                        title: node.server.name,
-                        subtitle: "egress · \(node.linkName ?? "—")" + (isActive(node) ? " · активен" : ""),
-                        health: linkHealth(node),
-                        detail: linkDetail(node)
-                    )
-                }
-            }
+        // Side by side when there is room, top to bottom in a narrow window.
+        ViewThatFits(in: .horizontal) {
+            HStack(alignment: .center, spacing: 10) { stages(arrow: "arrow.right") }
+            VStack(alignment: .center, spacing: 8) { stages(arrow: "arrow.down") }
         }
     }
 
-    private var arrow: some View {
-        Image(systemName: "arrow.right").foregroundStyle(.secondary)
+    @ViewBuilder
+    private func stages(arrow: String) -> some View {
+        card(title: "Mac", subtitle: "Surge → 127.0.0.1:\(config.localSocksPort)", health: tunnelHealth, detail: services.tunnel.state.title)
+        Image(systemName: arrow).foregroundStyle(.secondary)
+        if let ingress = config.ingress {
+            card(title: ingress.server.name, subtitle: "ingress · \(ingress.server.host)", health: nodeHealth(ingress), detail: nodeDetail(ingress))
+        }
+        Image(systemName: arrow).foregroundStyle(.secondary)
+        VStack(spacing: 8) {
+            ForEach(config.egress) { node in
+                card(
+                    title: node.server.name,
+                    subtitle: "egress · \(node.linkName ?? "—")" + (isActive(node) ? " · активен" : ""),
+                    health: linkHealth(node),
+                    detail: linkDetail(node)
+                )
+            }
+        }
     }
 
     private func card(title: String, subtitle: String, health: Health, detail: String?) -> some View {
@@ -406,7 +433,8 @@ struct ChainDiagram: View {
             Text(subtitle).font(.caption).foregroundStyle(.secondary).lineLimit(1)
             Text(detail ?? " ").font(.caption2).foregroundStyle(.secondary).lineLimit(2)
         }
-        .frame(minWidth: 180, maxWidth: .infinity, alignment: .leading)
+        // The ideal width keeps a long error text from forcing the vertical layout.
+        .frame(minWidth: 180, idealWidth: 200, maxWidth: .infinity, alignment: .leading)
         .panel(tint: health == .critical ? health.color : nil, padding: 12)
     }
 

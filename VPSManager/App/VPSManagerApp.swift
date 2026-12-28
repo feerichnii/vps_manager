@@ -30,14 +30,17 @@ struct VPSManagerApp: App {
         }
         .modelContainer(container)
         .defaultSize(width: 1200, height: 780)
+        .windowResizability(.contentMinSize)
 
         Settings {
             SettingsView()
+                .preferredColorScheme(.dark)
         }
 
         // Chain client: on/off for the Surge tunnel and the chain at a glance.
         MenuBarExtra {
             ChainMenuPanel()
+                .preferredColorScheme(.dark)
                 .environment(services)
                 .modelContainer(container)
         } label: {

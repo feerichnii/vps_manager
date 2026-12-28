@@ -57,8 +57,10 @@ final class ChainDeployer {
         var linkNames: [UUID: String] = [:]
     }
 
-    /// - Parameter proxyURL: value for `PROXY_URL` on egress nodes; nil leaves whatever is there.
-    func deploy(_ chain: ChainConfig, proxyURL: String?) async -> Outcome? {
+    /// - Parameters:
+    ///   - proxyURL: value for `PROXY_URL` on egress nodes; nil leaves whatever is there.
+    ///   - removeProxy: the user cleared the proxy, so `PROXY_URL` is deleted from the egress nodes.
+    func deploy(_ chain: ChainConfig, proxyURL: String?, removeProxy: Bool = false) async -> Outcome? {
         guard !isRunning else { return nil }
         isRunning = true
         lastError = nil
@@ -92,6 +94,20 @@ final class ChainDeployer {
                     _ = try await step(node.server.name, "PROXY_URL", summary: { $0 }) {
                         let result = try await client.setSecret(name: "PROXY_URL", value: proxyURL, on: node.server)
                         return result.changed ? "обновлён" : "без изменений"
+                    }
+                }
+            } else if removeProxy {
+                for node in chain.egress {
+                    _ = try await step(node.server.name, "Удалить PROXY_URL", summary: { $0 }) {
+                        // Rules that still point to the proxy would make the later `apply` fail with the value already gone.
+                        let description = try await client.node(on: node.server)
+                        let names = Set(description.outbounds.filter { $0.fromEnv == "PROXY_URL" }.map(\.name))
+                        let set = try await client.rules(on: node.server)
+                        if names.contains(set.default) || set.rules.contains(where: { names.contains($0.outbound) }) {
+                            throw DeployError.proxyInUse(node.server.name)
+                        }
+                        let result = try await client.unsetSecret(name: "PROXY_URL", on: node.server)
+                        return result.changed ? "удалён" : "не был задан"
                     }
                 }
             }
@@ -279,12 +295,14 @@ enum DeployError: LocalizedError {
     case noEgress
     case noHostKey(String)
     case linkDown(String)
+    case proxyInUse(String)
 
     var errorDescription: String? {
         switch self {
         case .noIngress: "В цепочке нет ingress"
         case .noEgress: "В цепочке нет ни одного egress"
         case .noHostKey(let name): "Для \(name) не известен ключ сервера: подключитесь к нему один раз и подтвердите ключ"
+        case .proxyInUse(let name): "Прокси на \(name) не удалён: правила этого узла ещё направляют трафик через него. Измените правила egress и повторите установку."
         case .linkDown(let name): "Связь \(name) создана, но порт на ingress не открылся: смотрите журнал selfvpn-link@\(name)"
         }
     }

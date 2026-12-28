@@ -65,21 +65,36 @@ struct AddServerWizard: View {
                     TextField("Адрес", text: $model.host, prompt: Text("IP или домен"))
                     TextField("Порт SSH", text: $model.portText)
                     TextField("Пользователь", text: $model.username)
-                    SecureField("Пароль", text: $model.password)
+                    Picker("Первый вход", selection: $model.loginMethod) {
+                        Text("По паролю").tag(AddServerModel.LoginMethod.password)
+                        Text("По ключу, который уже есть на сервере").tag(AddServerModel.LoginMethod.key)
+                    }
+                    if model.loginMethod == .password {
+                        SecureField("Пароль", text: $model.password)
+                    }
                     Toggle("Режим совместимости (старый сервер)", isOn: $model.compatibilityMode)
                         .help("Разрешает устаревшие алгоритмы SSH: SHA-1 ssh-rsa, DH group14, AES-CTR. Включайте, только если без этого не подключается.")
-                    Text("Пароль нужен один раз — чтобы установить ключ. Он нигде не сохраняется.")
+                    Text(model.loginMethod == .password
+                        ? "Пароль нужен один раз — чтобы установить ключ. Он нигде не сохраняется."
+                        : "Для серверов, где вход по паролю отключён. Ключ должен быть в приложении и в authorized_keys на сервере.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
                 Section("SSH-ключ для дальнейшего входа") {
-                    Picker("Ключ", selection: $model.keyChoice) {
-                        Text("Создать новый (ed25519)").tag(AddServerModel.KeyChoice.generate)
-                        ForEach(keys) { key in
-                            Text("\(key.name) · \(key.typeLabel)").tag(AddServerModel.KeyChoice.existing(key.id))
+                    if model.loginMethod == .key, keys.isEmpty {
+                        Text("В приложении пока нет ключей. Импортируйте свой в разделе «SSH-ключи» → «Ключи macOS».")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    } else {
+                        Picker("Ключ", selection: $model.keyChoice) {
+                            Text(model.loginMethod == .key ? "Не выбран" : "Создать новый (ed25519)")
+                                .tag(AddServerModel.KeyChoice.generate)
+                            ForEach(keys) { key in
+                                Text("\(key.name) · \(key.typeLabel)").tag(AddServerModel.KeyChoice.existing(key.id))
+                            }
                         }
                     }
-                    if case .generate = model.keyChoice {
+                    if model.loginMethod == .password, case .generate = model.keyChoice {
                         TextField("Название ключа", text: $model.newKeyName, prompt: Text(model.cleanName))
                     }
                 }

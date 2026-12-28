@@ -200,13 +200,25 @@ final class TunnelService {
     static let trafficInterval: TimeInterval = 60
     static let serviceInstalledMessage = "служба туннеля уже установлена (LaunchAgent). Выключите «Работать как служба», прежде чем запускать туннель внутри приложения: два листенера на одном порту дают неясную картину."
 
-    init(pool: SSHConnectionPool) {
+    /// `false` in demo mode and under tests: the LaunchAgent of the real app must not be touched from there.
+    @ObservationIgnored private let managesAgent: Bool
+
+    init(pool: SSHConnectionPool, managesAgent: Bool = true) {
         self.pool = pool
+        self.managesAgent = managesAgent
+    }
+
+    /// The LaunchAgent outlives the app, so after a relaunch only its plist tells that the service exists.
+    var isServiceInstalled: Bool {
+        managesAgent && FileManager.default.fileExists(atPath: TunnelAgentPaths.plist.path(percentEncoded: false))
     }
 
     /// Starts (or restarts) the tunnel to `ingress`; `remotePort` is mihomo's SOCKS port there.
-    func start(chainID: UUID, ingress: ServerConfig, localPort: Int, remotePort: Int, mode: Mode = .app) {
-        stop()
+    /// `adoptInstalled`: watch the service left running by an earlier app session instead of reinstalling it.
+    func start(
+        chainID: UUID, ingress: ServerConfig, localPort: Int, remotePort: Int, mode: Mode = .app, adoptInstalled: Bool = false
+    ) {
+        if adoptInstalled { teardown() } else { stop() }
         self.chainID = chainID
         self.localPort = localPort
         setState(.connecting)
@@ -222,7 +234,9 @@ final class TunnelService {
             }
         }
         if mode == .service {
-            startService(ingress: ingress, localPort: localPort, remotePort: remotePort, kicker: kicker)
+            startService(
+                ingress: ingress, localPort: localPort, remotePort: remotePort, kicker: kicker, adoptInstalled: adoptInstalled
+            )
             return
         }
         statsTimer = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in
@@ -233,11 +247,14 @@ final class TunnelService {
         let pool = pool
         supervisor = Task { [weak self] in
             await self?.agentQueue?.value
+            guard !Task.isCancelled else { return }
             if FileManager.default.fileExists(atPath: TunnelAgentPaths.plist.path(percentEncoded: false)) {
                 self?.setState(.failed(Self.serviceInstalledMessage))
                 return
             }
             let foreign = await ListenerInspector.listenerPIDs(port: localPort)
+            // Switched off (or restarted) meanwhile: opening the port now would leave a listener nobody owns.
+            guard !Task.isCancelled else { return }
             if !foreign.isEmpty {
                 self?.setState(.failed("порт \(localPort) занят процессом \(foreign.map { String($0) }.joined(separator: ", ")) — не встроенным туннелем и не службой"))
                 return
@@ -254,8 +271,14 @@ final class TunnelService {
         }
     }
 
-    private func startService(ingress: ServerConfig, localPort: Int, remotePort: Int, kicker: TunnelKicker) {
+    private func startService(
+        ingress: ServerConfig, localPort: Int, remotePort: Int, kicker: TunnelKicker, adoptInstalled: Bool
+    ) {
         serviceActive = true
+        if adoptInstalled {
+            watchService(localPort: localPort, kicker: kicker, installing: nil)
+            return
+        }
         let spec: TunnelAgentSpec
         do {
             spec = try TunnelAgentSpec(
@@ -274,8 +297,14 @@ final class TunnelService {
                 return describe(error)
             }
         }
+        watchService(localPort: localPort, kicker: kicker, installing: installing)
+    }
+
+    /// Follows the local port once the service is installed (`installing` is nil when it already was).
+    private func watchService(localPort: Int, kicker: TunnelKicker, installing: Task<String?, Never>?) {
         supervisor = Task { [weak self] in
-            if let failure = await installing.value {
+            if let failure = await installing?.value {
+                guard !Task.isCancelled else { return }
                 self?.setState(.failed(failure))
                 return
             }
@@ -316,6 +345,8 @@ final class TunnelService {
 
     private func setState(_ new: State) {
         state = new
+        // A result measured before the interruption says nothing about the restored tunnel.
+        if !new.isUp { traffic = .unknown }
         onStateChange?(new)
     }
 
@@ -335,17 +366,23 @@ final class TunnelService {
         traffic = outcome
     }
 
+    /// Stops the tunnel and removes the LaunchAgent, including one installed by an earlier app session.
     func stop() {
+        if serviceActive || isServiceInstalled {
+            serviceActive = false
+            let agent = agent
+            _ = enqueueAgent { () async -> Void in await agent.remove() }
+        }
+        teardown()
+    }
+
+    /// Everything this process holds; an installed service keeps running.
+    private func teardown() {
         supervisor?.cancel()
         supervisor = nil
         trafficTask?.cancel()
         trafficTask = nil
         traffic = .unknown
-        if serviceActive {
-            serviceActive = false
-            let agent = agent
-            _ = enqueueAgent { () async -> Void in await agent.remove() }
-        }
         let kicker = kicker
         Task { await kicker.kick() } // wake a sleeping supervisor so it sees the cancellation
         pathMonitor?.cancel()

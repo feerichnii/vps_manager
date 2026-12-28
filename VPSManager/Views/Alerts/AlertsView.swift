@@ -1,3 +1,4 @@
+import AppKit
 import SwiftData
 import SwiftUI
 import UserNotifications
@@ -24,7 +25,10 @@ struct AlertsView: View {
                     HStack {
                         permissionLabel(alerts.authorization)
                         Spacer()
-                        if alerts.authorization != .authorized {
+                        if alerts.authorization == .denied {
+                            // macOS asks only once; after a refusal the switch is in System Settings.
+                            Button("Открыть Системные настройки") { openNotificationSettings() }
+                        } else if alerts.authorization == .notDetermined {
                             Button("Разрешить уведомления") { Task { await alerts.requestAuthorization() } }
                         }
                         Button("Тестовое уведомление") { alerts.sendTest() }
@@ -64,10 +68,18 @@ struct AlertsView: View {
             .padding(16)
         }
         .navigationTitle("Оповещения")
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            Task { await alerts.refreshAuthorization() } // back from System Settings
+        }
         .task {
             alerts.seedRules()
             await alerts.refreshAuthorization()
         }
+    }
+
+    private func openNotificationSettings() {
+        guard let url = URL(string: "x-apple.systempreferences:com.apple.Notifications-Settings.extension") else { return }
+        NSWorkspace.shared.open(url)
     }
 
     @ViewBuilder

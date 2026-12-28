@@ -5,9 +5,13 @@ struct ServerSettingsView: View {
     @Environment(AppServices.self) private var services
     @Environment(\.modelContext) private var context
     @Query(sort: \SSHKeyRecord.name) private var keys: [SSHKeyRecord]
+    @Query private var chainNodes: [ChainNode]
 
     @Bindable var server: Server
 
+    @State private var hostText = ""
+    @State private var portText = ""
+    @State private var userText = ""
     @State private var confirmDelete = false
     @State private var confirmResetHostKey = false
     @State private var confirmHardening = false
@@ -36,6 +40,60 @@ struct ServerSettingsView: View {
         }
     }
 
+    private var isInChain: Bool { chainNodes.contains { $0.serverID == server.id } }
+
+    // MARK: Address
+
+    private var cleanHost: String { hostText.trimmingCharacters(in: .whitespaces) }
+    private var cleanUser: String { userText.trimmingCharacters(in: .whitespaces) }
+    private var parsedPort: Int? {
+        guard let value = Int(portText.trimmingCharacters(in: .whitespaces)), (1...65535).contains(value) else { return nil }
+        return value
+    }
+
+    private var addressChanged: Bool {
+        cleanHost != server.host || parsedPort != server.port || cleanUser != server.username
+    }
+
+    private var addressError: String? {
+        if cleanHost.isEmpty || cleanHost.contains(where: \.isWhitespace) { return "Укажите адрес без пробелов." }
+        if parsedPort == nil { return "Порт должен быть числом от 1 до 65535." }
+        if cleanUser.isEmpty || cleanUser.contains(where: \.isWhitespace) { return "Укажите пользователя без пробелов." }
+        return nil
+    }
+
+    private var addressNote: String {
+        let base = "Ключ сервера (host key) остаётся прежним: если по новому адресу другая машина, сбросьте его ниже."
+        guard isInChain else { return base }
+        return base + " Сервер входит в цепочку: после смены адреса нажмите «Установить / обновить» в её разделе."
+    }
+
+    private func resetAddress() {
+        hostText = server.host
+        portText = String(server.port)
+        userText = server.username
+    }
+
+    private func saveAddress() {
+        guard addressError == nil, let port = parsedPort else { return }
+        server.host = cleanHost
+        server.port = port
+        server.username = cleanUser
+        do {
+            try context.save()
+        } catch {
+            errorMessage = describe(error)
+            return
+        }
+        resetAddress()
+        let id = server.id
+        Task {
+            await services.pool.forget(id) // the cached connection still leads to the old address
+            services.monitoring.refreshNow(id)
+            services.chainDidChange()
+        }
+    }
+
     private var key: SSHKeyRecord? { keys.first { $0.id == server.keyID } }
 
     private let intervals = [5, 10, 15, 30, 60, 120, 300]
@@ -45,8 +103,25 @@ struct ServerSettingsView: View {
         Form {
             Section("Сервер") {
                 TextField("Название", text: $server.name)
-                LabeledContent("Адрес", value: server.config.address)
                 LabeledContent("Добавлен", value: server.createdAt.formatted(date: .abbreviated, time: .shortened))
+            }
+
+            Section("Подключение") {
+                TextField("Адрес", text: $hostText)
+                TextField("Порт SSH", text: $portText)
+                TextField("Пользователь", text: $userText)
+                if let addressError {
+                    Text(addressError).font(.caption).foregroundStyle(Health.warning.color)
+                }
+                HStack {
+                    Button("Сохранить адрес", action: saveAddress)
+                        .disabled(!addressChanged || addressError != nil)
+                    Button("Отменить", action: resetAddress)
+                        .disabled(!addressChanged)
+                }
+                Text(addressNote)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
             }
 
             Section("Мониторинг") {
@@ -146,6 +221,8 @@ struct ServerSettingsView: View {
             }
         }
         .formStyle(.grouped)
+        .scrollContentBackground(.hidden)
+        .onAppear(perform: resetAddress)
         .task { await loadAgentIdentities() }
         .onChange(of: server.name) { _, _ in try? context.save() }
         .onChange(of: server.monitoringEnabled) { _, _ in try? context.save() }
@@ -176,6 +253,10 @@ struct ServerSettingsView: View {
         }
         .confirmationDialog("Удалить сервер «\(server.name)»?", isPresented: $confirmDelete, titleVisibility: .visible) {
             Button("Удалить", role: .destructive, action: delete)
+        } message: {
+            Text(isInChain
+                ? "Сервер входит в цепочку: без него она может перестать работать, а туннель к удалённому ingress выключится. Серверная часть на нём останется."
+                : "Сервер удаляется только из приложения.")
         }
         .errorAlert(message: $errorMessage)
     }
@@ -206,6 +287,7 @@ struct ServerSettingsView: View {
             }
             context.delete(server)
             do { try context.save() } catch { errorMessage = describe(error) }
+            services.chainDidChange()
         }
     }
 }

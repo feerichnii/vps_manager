@@ -18,7 +18,7 @@ struct ChainWizard: View {
     @State private var egressIDs: [UUID] = []
     @State private var proxyURL = ""
     @State private var expectedIPs: [UUID: String] = [:]
-    @State private var localPort = 1080
+    @State private var portText = "1080"
     @State private var autoStart = true
     @State private var error: String?
 
@@ -95,11 +95,14 @@ struct ChainWizard: View {
                 } header: {
                     Text("Прокси для выхода proxy на egress (необязательно)")
                 } footer: {
-                    Text("Хранится в связке ключей macOS и на egress в /etc/selfvpn/env (0640). В журнал и вывод не попадает.")
+                    Text("Хранится в связке ключей macOS и на egress в /etc/selfvpn/env (0640). В журнал и вывод не попадает. Если очистить поле, при сохранении прокси удалится и с egress.")
                 }
                 Section {
-                    Stepper(value: $localPort, in: 1024...65535) {
-                        LabeledContent("Порт для Surge", value: "127.0.0.1:\(localPort)")
+                    TextField("Порт для Surge на 127.0.0.1", text: $portText)
+                    if localPort == nil {
+                        Text("Порт должен быть числом от 1024 до 65535.")
+                            .font(.caption)
+                            .foregroundStyle(.red)
                     }
                     Toggle("Включать туннель при запуске приложения", isOn: $autoStart)
                 }
@@ -119,18 +122,32 @@ struct ChainWizard: View {
                     .keyboardShortcut(.cancelAction)
                 Button(chain == nil ? "Создать и установить" : "Сохранить и обновить") { save() }
                     .keyboardShortcut(.defaultAction)
-                    .disabled(ingressID == nil || egressIDs.isEmpty || hasInvalidExpectedIP || name.trimmingCharacters(in: .whitespaces).isEmpty)
+                    .disabled(!canSave)
             }
             .padding(20)
         }
         .frame(width: 560, height: 680)
         .onAppear(perform: load)
+        .onChange(of: ingressID) { _, id in
+            // One server cannot play both roles: the ingress leaves the egress list.
+            egressIDs.removeAll { $0 == id }
+        }
         .errorAlert(message: $error)
     }
 
     /// Only servers whose host key is confirmed: the deploy and the tunnel never ask about keys in the background.
     private var eligible: [Server] { servers.filter { $0.hostKey != nil } }
     private var hiddenServers: [Server] { servers.filter { $0.hostKey == nil } }
+
+    private var canSave: Bool {
+        guard ingressID != nil, !egressIDs.isEmpty, localPort != nil else { return false }
+        return !hasInvalidExpectedIP && !name.trimmingCharacters(in: .whitespaces).isEmpty
+    }
+
+    private var localPort: Int? {
+        guard let value = Int(portText.trimmingCharacters(in: .whitespaces)), (1024...65535).contains(value) else { return nil }
+        return value
+    }
 
     private var hasInvalidExpectedIP: Bool {
         egressIDs.contains { id in
@@ -158,11 +175,13 @@ struct ChainWizard: View {
     private func load() {
         guard let chain else { return }
         name = chain.name
-        localPort = chain.localSocksPort
+        portText = String(chain.localSocksPort)
         autoStart = chain.tunnelAutoStart
         let nodes = (try? context.fetch(FetchDescriptor<ChainNode>()))?.filter { $0.chainID == chain.id } ?? []
-        ingressID = nodes.first { $0.role == .ingress }?.serverID
-        egressIDs = nodes.filter { $0.role == .egress }.sorted { $0.order < $1.order }.map(\.serverID)
+        // Servers deleted from the app are dropped: otherwise they stay selected but invisible.
+        let known = Set(servers.map(\.id))
+        ingressID = nodes.first { $0.role == .ingress && known.contains($0.serverID) }?.serverID
+        egressIDs = nodes.filter { $0.role == .egress && known.contains($0.serverID) }.sorted { $0.order < $1.order }.map(\.serverID)
         for node in nodes where node.role == .egress {
             if let ip = node.expectedEgressIP { expectedIPs[node.serverID] = ip }
         }
@@ -170,7 +189,7 @@ struct ChainWizard: View {
     }
 
     private func save() {
-        guard let ingressID else { return }
+        guard let ingressID, let localPort else { return }
         let target = chain ?? Chain(name: name)
         if chain == nil { context.insert(target) }
         target.name = name.trimmingCharacters(in: .whitespaces)

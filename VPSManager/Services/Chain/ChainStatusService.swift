@@ -16,6 +16,8 @@ final class ChainStatusService {
     /// Overall verdict for the menu bar icon.
     enum Health: Equatable {
         case unknown
+        /// The servers are fine, but the tunnel is switched off: no traffic goes through the chain.
+        case off
         case ok
         case degraded(String)
         case down(String)
@@ -73,21 +75,68 @@ final class ChainStatusService {
         }
     }
 
+    /// State of the servers only. What the user sees is `overall`, which also needs the tunnel and the traffic check.
     var health: Health {
-        guard let config, !nodes.isEmpty else { return .unknown }
-        for node in config.nodes {
-            guard let state = nodes[node.id] else { return .unknown }
-            if let error = state.error { return .down("\(node.server.name): \(error)") }
-            if state.status?.mihomo.active == false { return .down("\(node.server.name): mihomo не запущен") }
-        }
-        guard let ingress = config.ingress, let status = nodes[ingress.id]?.status else { return .unknown }
+        guard let config else { return .unknown }
+        guard let ingress = config.ingress else { return .down("сервер ingress удалён из приложения: измените цепочку") }
+        guard !config.egress.isEmpty else { return .down("в цепочке не осталось egress: измените цепочку") }
+        guard let ingressState = nodes[ingress.id] else { return .unknown }
+        if let problem = Self.problem(of: ingress, ingressState) { return .down(problem) }
+        guard let status = ingressState.status else { return .unknown }
+
         let dead = status.links.filter { $0.alive == false || $0.unit != "active" }
         if !dead.isEmpty, dead.count == status.links.count { return .down("все связи с egress недоступны") }
-        if let active = activeEgress, let first = config.egress.first?.linkName, active.member != first {
-            return .degraded("работает резервный \(active.member)")
+
+        // One broken egress leaves the chain working as long as another one can carry the traffic.
+        var problems: [String] = []
+        for node in config.egress {
+            guard let state = nodes[node.id] else { return .unknown }
+            if let problem = Self.problem(of: node, state) { problems.append(problem) }
         }
-        if !dead.isEmpty { return .degraded("недоступно: " + dead.map(\.name).joined(separator: ", ")) }
-        return .ok
+        if problems.count == config.egress.count { return .down(problems.joined(separator: "; ")) }
+
+        if let active = activeEgress, let first = config.egress.first?.linkName, active.member != first {
+            problems.insert("работает резервный \(active.member)", at: 0)
+        }
+        if !dead.isEmpty { problems.append("недоступно: " + dead.map(\.name).joined(separator: ", ")) }
+        return problems.isEmpty ? .ok : .degraded(problems.joined(separator: "; "))
+    }
+
+    /// Verdict for the whole path: servers, tunnel and the end-to-end traffic check.
+    func overall(tunnel: TunnelService.State, traffic: TunnelService.TrafficState) -> Health {
+        let active = activeEgress?.member
+        let expected = config?.egress.first { $0.linkName == active }?.expectedEgressIP
+        return Self.combine(nodes: health, tunnel: tunnel, traffic: traffic, expectedIP: expected)
+    }
+
+    nonisolated static func combine(
+        nodes: Health, tunnel: TunnelService.State, traffic: TunnelService.TrafficState, expectedIP: String?
+    ) -> Health {
+        if case .down = nodes { return nodes }
+        switch tunnel {
+        case .stopped: return .off
+        case .connecting: return .unknown
+        case .reconnecting(let why): return .down("туннель переподключается: \(why)")
+        case .failed(let why): return .down("туннель не запущен: \(why)")
+        case .up: break
+        }
+        switch traffic {
+        case .failed(.unreachable(let why)):
+            return .down("трафик не проходит: \(why)")
+        case let .ok(ip, _, _):
+            if case .mismatch(let expected, let observed) = TrafficProbe.EgressCheck.evaluate(observed: ip, expected: expectedIP) {
+                return .degraded("выходной IP \(observed), ожидался \(expected)")
+            }
+        case .unknown, .failed(.probeUnavailable):
+            break
+        }
+        return nodes
+    }
+
+    private nonisolated static func problem(of node: ChainConfig.Node, _ state: NodeState) -> String? {
+        if let error = state.error { return "\(node.server.name): \(error)" }
+        if state.status?.mihomo.active == false { return "\(node.server.name): mihomo не запущен" }
+        return nil
     }
 
     /// Called by the tunnel on every state change; `connecting` is ignored because it is not a verdict.

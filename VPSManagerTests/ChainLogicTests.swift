@@ -6,12 +6,51 @@ final class ChainLogicTests: XCTestCase {
         XCTAssertEqual(RuleInput.normalize(" *.Yandex.RU. ", match: .domainSuffix), "yandex.ru")
         XCTAssertEqual(RuleInput.normalize(".ru", match: .domainSuffix), "ru")
         XCTAssertNil(RuleInput.normalize("evil.com,REJECT", match: .domainSuffix))
-        XCTAssertNil(RuleInput.normalize("пример.рф", match: .domain))
+        XCTAssertEqual(RuleInput.normalize("Пример.РФ", match: .domain), "xn--e1afmkfd.xn--p1ai")
+        XCTAssertNil(RuleInput.normalize("при мер.рф", match: .domain))
+        XCTAssertEqual(RuleInput.normalize("https://user@example.com:8443/path?q=1", match: .domainSuffix), "example.com")
         XCTAssertNil(RuleInput.normalize("-a.com", match: .domain))
         XCTAssertEqual(RuleInput.normalize("203.0.113.0/24", match: .ipCIDR), "203.0.113.0/24")
         XCTAssertEqual(RuleInput.normalize("2001:db8::/32", match: .ipCIDR), "2001:db8::/32")
         XCTAssertNil(RuleInput.normalize("1.2.3.0/33", match: .ipCIDR))
         XCTAssertNil(RuleInput.normalize("1.2.3/24", match: .ipCIDR))
+    }
+
+    func testPunycodeMatchesReferenceValues() {
+        XCTAssertEqual(Punycode.encode(label: "example"), "example")
+        XCTAssertEqual(Punycode.encode(label: "bücher"), "xn--bcher-kva")
+        XCTAssertEqual(Punycode.encode(label: "президент"), "xn--d1abbgf6aiiy")
+        XCTAssertEqual(Punycode.encode(label: "例え"), "xn--r8jz45g")
+        XCTAssertNil(Punycode.encode(label: "a😀"))
+    }
+
+    func testRuleHintExplainsOnlyInvalidValues() {
+        XCTAssertNil(RuleInput.hint("", match: .domain))
+        XCTAssertNil(RuleInput.hint("example.com", match: .domain))
+        XCTAssertNotNil(RuleInput.hint("a b", match: .domain))
+        XCTAssertNotNil(RuleInput.hint("1.2.3", match: .ipCIDR))
+        XCTAssertEqual(RuleInput.routeTarget(" https://example.com/a "), "example.com")
+        XCTAssertEqual(RuleInput.routeTarget("example.com:443"), "example.com:443")
+    }
+
+    func testChainVerdictNeedsTunnelAndTraffic() {
+        func verdict(
+            _ nodes: ChainStatusService.Health, _ tunnel: TunnelService.State,
+            _ traffic: TunnelService.TrafficState = .unknown, expected: String? = nil
+        ) -> ChainStatusService.Health {
+            ChainStatusService.combine(nodes: nodes, tunnel: tunnel, traffic: traffic, expectedIP: expected)
+        }
+        let up = TunnelService.State.up(latencyMS: 5)
+        XCTAssertEqual(verdict(.ok, .stopped), .off, "healthy servers without a tunnel carry nothing")
+        XCTAssertEqual(verdict(.ok, up), .ok)
+        XCTAssertEqual(verdict(.down("x"), .stopped), .down("x"))
+        XCTAssertEqual(verdict(.degraded("x"), up), .degraded("x"))
+        guard case .down = verdict(.ok, .failed("порт занят")) else { return XCTFail("a failed tunnel is a failure") }
+        guard case .down = verdict(.ok, up, .failed(.unreachable("нет ответа"))) else { return XCTFail("traffic does not pass") }
+        XCTAssertEqual(verdict(.ok, up, .failed(.probeUnavailable("503"))), .ok)
+        let seen = TunnelService.TrafficState.ok(ip: "198.51.100.7", latencyMS: 1, at: .now)
+        XCTAssertEqual(verdict(.ok, up, seen, expected: "198.51.100.7"), .ok)
+        guard case .degraded = verdict(.ok, up, seen, expected: "203.0.113.10") else { return XCTFail("wrong exit address") }
     }
 
     func testSurgeSnippetExcludesTheAppAndIngress() {

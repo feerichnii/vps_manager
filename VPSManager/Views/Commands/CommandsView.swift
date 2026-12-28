@@ -12,7 +12,6 @@ struct CommandsView: View {
 
     var lockedServer: Server?
 
-    @State private var runner: CommandRunner?
     @State private var selectedSnippetID: CommandSnippet.ID?
     @State private var name = ""
     @State private var command = ""
@@ -22,6 +21,8 @@ struct CommandsView: View {
     @State private var canaryFirst = false
     @State private var confirmDelete = false
     @State private var errorMessage: String?
+
+    private var runner: CommandRunner { services.commandRunner(for: lockedServer?.id) }
 
     private var targetServers: [Server] {
         if let lockedServer { return [lockedServer] }
@@ -36,7 +37,7 @@ struct CommandsView: View {
     private var canRun: Bool {
         !command.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             && !targetServers.isEmpty
-            && !(runner?.isRunning ?? false)
+            && !runner.isRunning
     }
 
     var body: some View {
@@ -47,16 +48,11 @@ struct CommandsView: View {
             VStack(spacing: 0) {
                 editor
                 Divider()
-                if let runner {
-                    CommandResultsView(runner: runner)
-                }
+                CommandResultsView(runner: runner)
             }
             .frame(minWidth: 460)
         }
         .navigationTitle(lockedServer == nil ? "Команды" : "")
-        .onAppear {
-            if runner == nil { runner = CommandRunner(pool: services.pool, logStore: services.logStore) }
-        }
         .onChange(of: selectedSnippetID) { _, id in
             guard let snippet = snippets.first(where: { $0.id == id }) else { return }
             name = snippet.name
@@ -97,6 +93,7 @@ struct CommandsView: View {
                 }
                 .tag(snippet.id)
             }
+            .scrollContentBackground(.hidden)
             Divider()
             HStack {
                 Button {
@@ -162,9 +159,9 @@ struct CommandsView: View {
                         .help("Команда выполнится на первом выбранном сервере; на остальных запустится только если там код возврата 0")
                 }
                 Spacer()
-                if runner?.isRunning == true {
+                if runner.isRunning {
                     ProgressView().controlSize(.small)
-                    Button("Отменить всё") { runner?.cancelAll() }
+                    Button("Отменить всё") { runner.cancelAll() }
                 }
                 Button {
                     if targetServers.count > 1 { confirmRun = true } else { startRun() }
@@ -207,7 +204,7 @@ struct CommandsView: View {
     // MARK: Actions
 
     private func startRun() {
-        guard let runner else { return }
+        let runner = runner
         let configs = targetServers.map(\.config)
         let text = command
         let seconds = timeout

@@ -10,6 +10,14 @@ final class AddServerModel {
         case existing(UUID)
     }
 
+    /// How the app gets in for the first time.
+    enum LoginMethod: Hashable {
+        /// One-time password login that installs the key.
+        case password
+        /// The chosen key already works on the server (password login is disabled there).
+        case key
+    }
+
     enum Phase {
         case form
         case working
@@ -23,6 +31,7 @@ final class AddServerModel {
     var portText = "22"
     var username = "root"
     var password = ""
+    var loginMethod: LoginMethod = .password
     var keyChoice: KeyChoice = .generate
     var newKeyName = ""
     var compatibilityMode = false
@@ -72,6 +81,7 @@ final class AddServerModel {
             guard let fingerprint = SystemKeyScanner.inspect(url)?.fingerprint else { continue }
             if let record = records.first(where: { $0.fingerprint == fingerprint }) {
                 keyChoice = .existing(record.id)
+                loginMethod = .key
                 configNote = "Выбран ключ «\(record.name)» — он указан в IdentityFile этого хоста."
                 return
             }
@@ -97,6 +107,10 @@ final class AddServerModel {
         if cleanHost.contains(where: { $0.isWhitespace }) { return "Адрес не должен содержать пробелов." }
         if port == nil { return "Порт должен быть числом от 1 до 65535." }
         if username.trimmingCharacters(in: .whitespaces).isEmpty { return "Укажите пользователя." }
+        if loginMethod == .key {
+            if case .generate = keyChoice { return "Выберите ключ, по которому на сервер уже можно войти." }
+            return nil
+        }
         if password.isEmpty { return "Введите пароль (он используется один раз и не сохраняется)." }
         if case .generate = keyChoice, effectiveKeyName.isEmpty { return "Укажите название нового ключа." }
         return nil
@@ -119,6 +133,7 @@ final class AddServerModel {
         let username = username.trimmingCharacters(in: .whitespaces)
         let password = password
         let choice = keyChoice
+        let method = loginMethod
         let compatibility = compatibilityMode
 
         task = Task { [weak self] in
@@ -149,7 +164,7 @@ final class AddServerModel {
                         host: host,
                         port: port,
                         username: username,
-                        initialAuth: .password(password),
+                        initialAuth: method == .key ? .key(material) : .password(password),
                         keyMaterial: material,
                         publicKeyLine: publicLine,
                         compatibilityMode: compatibility
@@ -176,8 +191,10 @@ final class AddServerModel {
                 self.currentStep = nil
                 self.phase = .success(server)
             } catch is CancellationError {
-                self.phase = .form
+                if !Task.isCancelled { self.phase = .form }
             } catch {
+                // «Отмена» also refuses the pending fingerprint, which arrives here as an error: stay on the form.
+                if Task.isCancelled { return }
                 self.currentStep = nil
                 self.phase = .failed(describe(error))
             }
@@ -236,7 +253,9 @@ final class AddServerModel {
     // MARK: Host key confirmation (inline in the wizard)
 
     private func askHostKey(_ challenge: HostKeyChallenge) async -> Bool {
-        await withCheckedContinuation { continuation in
+        // The connection may reach this point after the user has already cancelled.
+        guard case .working = phase else { return false }
+        return await withCheckedContinuation { continuation in
             pendingHostKey = challenge
             hostKeyContinuation = continuation
         }

@@ -54,7 +54,10 @@ private struct StatusSummary: View {
     var body: some View {
         NoticeBanner(health: health, title: title, message: message, systemImage: symbol) {
             HStack(spacing: 10) {
-                if state.isRefreshing { ProgressView().controlSize(.small) }
+                // Always in the layout: otherwise the button next to it jumps on every poll.
+                if server.monitoringEnabled {
+                    ProgressView().controlSize(.small).opacity(state.isRefreshing ? 1 : 0)
+                }
                 if let keyIssue {
                     Button(action: verifyKey) {
                         Label(keyIssue == .rejected ? "Повторить проверку" : "Подтвердить ключ", systemImage: "lock.shield")
