@@ -46,7 +46,10 @@ final class ChainLogicTests: XCTestCase {
         XCTAssertEqual(verdict(.down("x"), .stopped), .down("x"))
         XCTAssertEqual(verdict(.degraded("x"), up), .degraded("x"))
         guard case .down = verdict(.ok, .failed("порт занят")) else { return XCTFail("a failed tunnel is a failure") }
-        guard case .down = verdict(.ok, up, .failed(.unreachable("нет ответа"))) else { return XCTFail("traffic does not pass") }
+        guard case .degraded = verdict(.ok, up, .failed(.unreachable("нет ответа"))) else {
+            return XCTFail("an external probe failure is degraded, not down (T08)")
+        }
+        XCTAssertEqual(verdict(.down("x"), up, .failed(.unreachable("нет ответа"))), .down("x"), "local evidence still wins")
         XCTAssertEqual(verdict(.ok, up, .failed(.probeUnavailable("503"))), .ok)
         let seen = TunnelService.TrafficState.ok(ip: "198.51.100.7", latencyMS: 1, at: .now)
         XCTAssertEqual(verdict(.ok, up, seen, expected: "198.51.100.7"), .ok)

@@ -261,7 +261,7 @@ struct ChainView: View {
                 rows.append((name: "Трафик", health: Health.critical, text: "IP \(observed), ожидался \(expected) для \(node). Если правило отправило проверку напрямую, здесь адрес ingress."))
             }
         case .failed(.unreachable(let why)):
-            rows.append((name: "Трафик", health: Health.critical, text: "маршрут не проходит: \(why)"))
+            rows.append((name: "Трафик", health: Health.warning, text: "внешняя проверка не прошла через цепочку: \(why)"))
         case .failed(.probeUnavailable(let why)):
             rows.append((name: "Трафик", health: Health.warning, text: "маршрут не проверен, проверочный адрес недоступен: \(why)"))
         }

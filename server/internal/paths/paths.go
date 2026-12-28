@@ -39,6 +39,7 @@ func (p Paths) SSHDir() string     { return filepath.Join(p.Var(), ".ssh") }
 func (p Paths) LinkKey() string    { return filepath.Join(p.SSHDir(), "link_ed25519") }
 func (p Paths) KnownHosts() string { return filepath.Join(p.SSHDir(), "known_hosts") }
 func (p Paths) Systemd() string    { return p.abs(DefaultSystemd) }
+func (p Paths) Proc() string       { return p.abs("/proc") }
 
 func (p Paths) LinkHome() string           { return p.abs(DefaultLinkHome) }
 func (p Paths) LinkSSHDir() string         { return filepath.Join(p.LinkHome(), ".ssh") }

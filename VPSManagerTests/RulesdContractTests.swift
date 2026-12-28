@@ -103,19 +103,28 @@ final class RulesdContractTests: XCTestCase {
     }
 
     func testOldResponsesMeanUnknownNotHealthy() throws {
-        let status = try decode(NodeStatus.self, "status")
+        let status = try decode(NodeStatus.self, "status_legacy")
         XCTAssertEqual(status.role, "ingress")
         XCTAssertFalse(status.mihomo.active)
         XCTAssertNil(status.operationID)
         XCTAssertEqual(status.runtimeState, .unknown)
         XCTAssertNil(status.recoveryRequired)
 
-        for name in ["apply", "rollback"] {
+        for name in ["apply_legacy", "rollback_legacy"] {
             let result = try decode(ApplyResult.self, name)
             XCTAssertNil(result.operationID, name)
             XCTAssertEqual(result.runtimeState, .unknown, name)
             XCTAssertNil(result.recoveryRequired, name)
         }
+    }
+
+    /// T08: the server proves readiness (unit + listener owner + SOCKS + controller) and says so.
+    func testLiveResponsesCarryProvenRuntimeState() throws {
+        XCTAssertEqual(try decode(ApplyResult.self, "apply").runtimeState, .healthy)
+        XCTAssertEqual(try decode(ApplyResult.self, "rollback").runtimeState, .healthy)
+        let stopped = try decode(NodeStatus.self, "status")
+        XCTAssertFalse(stopped.mihomo.active)
+        XCTAssertEqual(stopped.runtimeState, .down)
     }
 
     func testNewResponsesCarryOperationFields() throws {

@@ -132,6 +132,13 @@ func cmdStatus(ctx *Context, args []string) (any, error) {
 			res.Authorized = sshkeys.AuthorizedNames(data)
 		}
 	}
+
+	// Без секрета контроллера готовность не доказать: runtime_state остаётся неизвестным.
+	if env, err := ctx.env(); err == nil && env["MIHOMO_SECRET"] != "" {
+		rctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+		res.RuntimeState = string(ctx.prober().Check(rctx, readinessSpec(n, env["MIHOMO_SECRET"])).State)
+		cancel()
+	}
 	return res, nil
 }
 

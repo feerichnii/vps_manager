@@ -3,7 +3,6 @@ package apply
 import (
 	"context"
 	"errors"
-	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -15,6 +14,7 @@ import (
 
 	"github.com/feerichnii/vps_manager/server/internal/apperr"
 	"github.com/feerichnii/vps_manager/server/internal/node"
+	"github.com/feerichnii/vps_manager/server/internal/readiness"
 	"github.com/feerichnii/vps_manager/server/internal/rules"
 )
 
@@ -256,26 +256,70 @@ func TestApplyFirstReloadFailsRemovesConfig(t *testing.T) {
 	}
 }
 
-func TestApplyWaitsForSocksPort(t *testing.T) {
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
+func readyAs(state readiness.State, problem string) func(context.Context, *node.Node) readiness.Report {
+	return func(context.Context, *node.Node) readiness.Report {
+		return readiness.Report{State: state, Problem: problem}
+	}
+}
+
+func TestApplySuccessNeedsProvenReadiness(t *testing.T) {
+	cases := []struct {
+		state   readiness.State
+		ok      bool
+		runtime string
+	}{
+		{readiness.Healthy, true, "healthy"},
+		{readiness.Degraded, true, "degraded"},
+		{readiness.Starting, false, ""},
+		{readiness.Down, false, ""},
+		{readiness.Unknown, false, ""},
+	}
+	for _, c := range cases {
+		cfg, _ := baseConfig(t)
+		cfg.Ready = readyAs(c.state, "controller не отвечает")
+
+		res, err := Apply(cfg, testNode(), rulesWith("a.example"))
+
+		if c.ok != (err == nil) {
+			t.Fatalf("%q: err = %v", c.state, err)
+		}
+		if !c.ok {
+			if codeOf(err) != apperr.ReloadFailedDown {
+				t.Fatalf("%q: код %s", c.state, codeOf(err))
+			}
+			continue
+		}
+		if res.RuntimeState != c.runtime {
+			t.Fatalf("%q: runtime_state %q", c.state, res.RuntimeState)
+		}
+		if c.state == readiness.Degraded && !strings.Contains(strings.Join(res.Warnings, ";"), "controller не отвечает") {
+			t.Fatalf("degraded без предупреждения: %v", res.Warnings)
+		}
+	}
+}
+
+func TestApplyNotReadyRollsBackToReadyPrevious(t *testing.T) {
+	cfg, _ := baseConfig(t)
+	if _, err := Apply(cfg, testNode(), rulesWith("good.example")); err != nil {
 		t.Fatal(err)
 	}
-	defer ln.Close()
-	n := testNode()
-	n.SocksPort = ln.Addr().(*net.TCPAddr).Port
-
-	cfg, _ := baseConfig(t)
-	cfg.WaitPort, cfg.PortTimeout = true, time.Second
-	if _, err := Apply(cfg, n, rulesWith("a.example")); err != nil {
-		t.Fatalf("порт слушается, apply должен пройти: %v", err)
+	good, _ := os.ReadFile(cfg.OutPath)
+	// новый конфиг «поднимается», но не доказывает готовность; прежний — доказывает
+	cfg.Ready = func(context.Context, *node.Node) readiness.Report {
+		if cur, _ := os.ReadFile(cfg.OutPath); strings.Contains(string(cur), "bad.example") {
+			return readiness.Report{State: readiness.Down, Problem: "порт слушает не mihomo"}
+		}
+		return readiness.Report{State: readiness.Healthy}
 	}
+	cfg.ReadyTimeout = 200 * time.Millisecond
 
-	ln.Close()
-	cfg.PortTimeout = 300 * time.Millisecond
-	_, err = Apply(cfg, n, rulesWith("b.example"))
-	if codeOf(err) != apperr.ReloadFailedDown {
-		t.Fatalf("порт не слушается: ожидалось reload_failed_down (и откат тоже не поднял порт), got %v", err)
+	_, err := Apply(cfg, testNode(), rulesWith("good.example", "bad.example"))
+
+	if codeOf(err) != apperr.ReloadFailedRolledBack || !strings.Contains(err.Error(), "слушает не mihomo") {
+		t.Fatalf("err = %v", err)
+	}
+	if now, _ := os.ReadFile(cfg.OutPath); string(now) != string(good) {
+		t.Fatal("прежний конфиг не возвращён")
 	}
 }
 

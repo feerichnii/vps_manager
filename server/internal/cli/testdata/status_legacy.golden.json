@@ -1,0 +1,10 @@
+{
+  "role": "ingress",
+  "mihomo": {
+    "active": false,
+    "controller": false
+  },
+  "links": [],
+  "groups": [],
+  "authorized": []
+}

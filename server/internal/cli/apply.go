@@ -1,12 +1,15 @@
 package cli
 
 import (
+	"context"
 	"os"
 
 	"github.com/feerichnii/vps_manager/server/internal/apperr"
 	"github.com/feerichnii/vps_manager/server/internal/apply"
 	"github.com/feerichnii/vps_manager/server/internal/fsutil"
+	"github.com/feerichnii/vps_manager/server/internal/node"
 	"github.com/feerichnii/vps_manager/server/internal/paths"
+	"github.com/feerichnii/vps_manager/server/internal/readiness"
 	"github.com/feerichnii/vps_manager/server/internal/render"
 	"github.com/feerichnii/vps_manager/server/internal/rules"
 	"github.com/feerichnii/vps_manager/server/internal/system"
@@ -21,9 +24,11 @@ func applyConfig(ctx *Context) (apply.Config, error) {
 	if err != nil {
 		return apply.Config{}, err
 	}
-	if getenv("MIHOMO_SECRET") == "" {
+	secret := getenv("MIHOMO_SECRET")
+	if secret == "" {
 		return apply.Config{}, apperr.Newf(apperr.Validation, "в %s нет MIHOMO_SECRET: контроллер mihomo остался бы без пароля, повторите install", ctx.show(ctx.Paths.Env()))
 	}
+	prober := ctx.prober()
 	return apply.Config{
 		OutPath:    ctx.Paths.Mihomo(),
 		CoreBin:    ctx.Paths.MihomoBin(),
@@ -34,9 +39,19 @@ func applyConfig(ctx *Context) (apply.Config, error) {
 		Reload: func() ([]byte, error) {
 			return system.SystemctlTimeout(DefaultReloadTimeout, "restart", paths.MihomoUnit)
 		},
-		WaitPort:    true,
-		PortTimeout: ctx.Env.PortWait,
+		Ready: func(rctx context.Context, n *node.Node) readiness.Report {
+			return prober.Wait(rctx, readinessSpec(n, secret))
+		},
+		ReadyTimeout: ctx.Env.PortWait,
 	}, nil
+}
+
+func (c *Context) prober() readiness.Prober {
+	return readiness.Prober{ProcRoot: c.Paths.Proc(), Systemctl: system.Systemctl}
+}
+
+func readinessSpec(n *node.Node, secret string) readiness.Spec {
+	return readiness.Spec{Unit: paths.MihomoUnit, SocksPort: n.SocksPort, ControllerPort: n.ControllerPort, ControllerSecret: secret}
 }
 
 func cmdApply(ctx *Context, args []string) (any, error) {

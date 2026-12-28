@@ -6,11 +6,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
-	"strconv"
 	"sync"
 	"syscall"
 	"time"
@@ -18,13 +16,14 @@ import (
 	"github.com/feerichnii/vps_manager/server/internal/apperr"
 	"github.com/feerichnii/vps_manager/server/internal/fsutil"
 	"github.com/feerichnii/vps_manager/server/internal/node"
+	"github.com/feerichnii/vps_manager/server/internal/readiness"
 	"github.com/feerichnii/vps_manager/server/internal/render"
 	"github.com/feerichnii/vps_manager/server/internal/rules"
 	"github.com/feerichnii/vps_manager/server/internal/system"
 )
 
-// DefaultPortWait — сколько ждём, пока mihomo после reload поднимет SOCKS-порт.
-const DefaultPortWait = 5 * time.Second
+// DefaultReadyWait — сколько ждём доказанной готовности mihomo после reload.
+const DefaultReadyWait = 10 * time.Second
 
 // DefaultCheckTimeout — срок `mihomo -t`; проверка идёт до любой мутации, её можно прервать.
 const DefaultCheckTimeout = 30 * time.Second
@@ -44,9 +43,10 @@ type Config struct {
 
 	// Reload перезапускает mihomo; nil — конфиг пишется без перезапуска.
 	Reload func() ([]byte, error)
-	// WaitPort: после reload ждать, пока n.SocksPort начнёт слушаться.
-	WaitPort    bool
-	PortTimeout time.Duration
+	// Ready — проверка готовности после reload (readiness.Prober.Wait); nil — не проверять.
+	// Успех — только Healthy или Degraded; иначе откат.
+	Ready        func(ctx context.Context, n *node.Node) readiness.Report
+	ReadyTimeout time.Duration // 0 — DefaultReadyWait
 
 	Now func() time.Time
 }
@@ -125,8 +125,13 @@ func Apply(cfg Config, n *node.Node, f *rules.File) (*Result, error) {
 		res.Warnings = append(res.Warnings, err.Error())
 	}
 
-	if err := reloadAndWait(cfg, n); err != nil {
+	ready, err := reloadAndWait(cfg, n)
+	if err != nil {
 		return nil, rollback(cfg, n, prev, hadPrev, mode, err)
+	}
+	res.RuntimeState = string(ready.State)
+	if ready.State == readiness.Degraded {
+		res.Warnings = append(res.Warnings, ready.Problem)
 	}
 
 	if cfg.HistoryDir != "" {
@@ -156,19 +161,33 @@ func recordHistory(dir string, f *rules.File, now time.Time) (string, error) {
 	return e.ID, err
 }
 
-func reloadAndWait(cfg Config, n *node.Node) error {
+// reloadAndWait перезапускает mihomo и ждёт доказанной готовности. Без Ready состояние неизвестно
+// (Report{}), но это не ошибка: так работает запись конфига без проверки runtime.
+func reloadAndWait(cfg Config, n *node.Node) (readiness.Report, error) {
 	if cfg.Reload == nil {
-		return nil
+		return readiness.Report{}, nil
 	}
 	if out, err := cfg.Reload(); err != nil {
-		return fmt.Errorf("%w: %s", err, system.Tail(out))
+		return readiness.Report{}, fmt.Errorf("%w: %s", err, system.Tail(out))
 	}
-	if cfg.WaitPort {
-		if err := waitPort(n.SocksPort, cfg.PortTimeout); err != nil {
-			return err
+	if cfg.Ready == nil {
+		return readiness.Report{}, nil
+	}
+	timeout := cfg.ReadyTimeout
+	if timeout <= 0 {
+		timeout = DefaultReadyWait
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	r := cfg.Ready(ctx, n)
+	if !r.State.Ready() {
+		state := string(r.State)
+		if state == "" {
+			state = "unknown"
 		}
+		return r, fmt.Errorf("после reload узел не готов за %s (%s): %s", timeout, state, r.Problem)
 	}
-	return nil
+	return r, nil
 }
 
 // rollback возвращает прежний конфиг. Мало вернуть файл: после упавшего `systemctl restart`
@@ -181,29 +200,10 @@ func rollback(cfg Config, n *node.Node, prev []byte, hadPrev bool, mode os.FileM
 	if err := fsutil.WriteFileAtomic(cfg.OutPath, prev, mode, cfg.Group); err != nil && !fsutil.Replaced(err) {
 		return apperr.New(apperr.ReloadFailedDown, "reload упал, и вернуть прежний конфиг не удалось — mihomo может быть остановлен").WithDetail(cause.Error() + "; " + err.Error())
 	}
-	if err := reloadAndWait(cfg, n); err != nil {
+	if _, err := reloadAndWait(cfg, n); err != nil {
 		return apperr.New(apperr.ReloadFailedDown, "reload упал; прежний конфиг возвращён, но его reload тоже упал — mihomo может быть остановлен").WithDetail(cause.Error() + "; " + err.Error())
 	}
 	return apperr.New(apperr.ReloadFailedRolledBack, "reload упал, прежний конфиг возвращён и перезагружен").WithDetail(cause.Error())
-}
-
-func waitPort(port int, timeout time.Duration) error {
-	if timeout <= 0 {
-		timeout = DefaultPortWait
-	}
-	addr := net.JoinHostPort("127.0.0.1", strconv.Itoa(port))
-	deadline := time.Now().Add(timeout)
-	for {
-		c, err := net.DialTimeout("tcp", addr, 500*time.Millisecond)
-		if err == nil {
-			c.Close()
-			return nil
-		}
-		if time.Now().After(deadline) {
-			return fmt.Errorf("после reload порт %d не слушается за %s", port, timeout)
-		}
-		time.Sleep(100 * time.Millisecond)
-	}
 }
 
 // ErrCheckTimeout — `mihomo -t` не уложился в срок и убит вместе с дочерними процессами.

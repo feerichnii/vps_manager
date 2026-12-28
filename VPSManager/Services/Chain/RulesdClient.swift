@@ -70,8 +70,8 @@ struct RulesdClient: Sendable {
     static let supportedAPI = 1
     static let installedBinary = "/usr/local/bin/rulesd"
 
-    /// Server worst case for apply/rollback is about 115 s (server/internal/cli/cli.go: lock 15 + mihomo -t 30 +
-    /// restart 30 + port 5 + rollback 35). The client waits longer, so a slow but finished operation is not "unknown".
+    /// Server worst case for apply/rollback is about 125 s (server/internal/cli/cli.go: lock 15 + mihomo -t 30 +
+    /// restart 30 + readiness 10 + rollback 40). The client waits longer, so a slow but finished operation is not "unknown".
     static let applyTimeout: TimeInterval = 150
     /// install = preflight, units, release switch and the same apply budget, plus `enable --now`.
     static let installTimeout: TimeInterval = 300

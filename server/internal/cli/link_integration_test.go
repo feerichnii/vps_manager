@@ -123,15 +123,15 @@ func TestLinkEndToEnd(t *testing.T) {
 		t.Skip("имя пользователя не подходит для теста")
 	}
 
-	socksPort := echoServer(t) // «SOCKS-порт mihomo на egress»
 	forbidden := echoServer(t) // порт, на который проброс разрешён быть не должен
 
 	eg := newInstallEnv(t)
+	socksPort := eg.port // «SOCKS-порт mihomo на egress»: проходит проверку готовности и отвечает эхом
 	if code, out := run(t, eg.root, "install", "--role", "egress", "--release-dir", makeRelease(t, 1, "v1.19.2", true), "--socks-port", fmt.Sprint(socksPort)); code != 0 {
 		t.Fatal(out)
 	}
 	in := newInstallEnv(t)
-	if code, out := run(t, in.root, "install", "--role", "ingress", "--release-dir", makeRelease(t, 1, "v1.19.2", true), "--socks-port", fmt.Sprint(listenPort(t))); code != 0 {
+	if code, out := run(t, in.root, "install", "--role", "ingress", "--release-dir", makeRelease(t, 1, "v1.19.2", true), "--socks-port", fmt.Sprint(in.port)); code != 0 {
 		t.Fatal(out)
 	}
 	egP, inP := paths.Paths{Root: eg.root}, paths.Paths{Root: in.root}

@@ -129,9 +129,11 @@ final class ChainStatusService {
         case .failed(let why): return .down("туннель не запущен: \(why)")
         case .up: break
         }
+        // The probe depends on an external endpoint: its failure is degraded, never down. Down needs local evidence
+        // (tunnel, server readiness), which was checked above.
         switch traffic {
         case .failed(.unreachable(let why)):
-            return .down("трафик не проходит: \(why)")
+            return .degraded("внешняя проверка не прошла через цепочку: \(why)")
         case let .ok(ip, _, _):
             if case .mismatch(let expected, let observed) = TrafficProbe.EgressCheck.evaluate(observed: ip, expected: expectedIP) {
                 return .degraded("выходной IP \(observed), ожидался \(expected)")

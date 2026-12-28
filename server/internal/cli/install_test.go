@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/feerichnii/vps_manager/server/internal/paths"
+	"github.com/feerichnii/vps_manager/server/internal/readiness/readinesstest"
 )
 
 type installEnv struct {
@@ -27,9 +28,15 @@ func newInstallEnv(t *testing.T) *installEnv {
 	}
 	t.Cleanup(func() { ln.Close() })
 	state := t.TempDir()
+	root := t.TempDir()
+	readinesstest.Start(t, paths.Paths{Root: root}.Proc(), ln, "")
 	fakeBin(t, "systemctl", fmt.Sprintf(`S=%s
-echo "$@" >> $S/log
 for a; do U=$a; done
+if [ "$1" = show ]; then
+  if [ -f $S/active.$U ]; then printf 'ActiveState=active\nMainPID=%d\n'; else printf 'ActiveState=inactive\nMainPID=0\n'; fi
+  exit 0
+fi
+echo "$@" >> $S/log
 case "$1" in
   is-enabled) if [ -f $S/enabled.$U ]; then echo enabled; exit 0; else echo disabled; exit 1; fi;;
   is-active) if [ -f $S/active.$U ]; then echo active; exit 0; else echo inactive; exit 3; fi;;
@@ -37,14 +44,14 @@ case "$1" in
   disable) rm -f $S/enabled.$U $S/active.$U;;
   restart) touch $S/active.$U;;
 esac
-exit 0`, state))
+exit 0`, state, readinesstest.MainPID))
 	fakeBin(t, "id", fmt.Sprintf(`[ -f %s/user.$2 ]`, state))
 	fakeBin(t, "useradd", fmt.Sprintf(`for a; do U=$a; done; echo "$@" >> %s/useradd; touch %s/user.$U`, state, state))
 	fakeBin(t, "usermod", fmt.Sprintf(`echo "$@" >> %s/usermod`, state))
 	fakeBin(t, "userdel", fmt.Sprintf(`rm -f %s/user.$1`, state))
 	fakeBin(t, "pkill", fmt.Sprintf(`echo "$@" >> %s/pkill`, state))
 	fakeBin(t, "journalctl", `echo "fake journal"`)
-	return &installEnv{root: t.TempDir(), state: state, port: ln.Addr().(*net.TCPAddr).Port}
+	return &installEnv{root: root, state: state, port: ln.Addr().(*net.TCPAddr).Port}
 }
 
 func (e *installEnv) logLines(t *testing.T) []string {

@@ -3,6 +3,7 @@ package cli
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net"
 	"os"
 	"path/filepath"
@@ -15,6 +16,7 @@ import (
 	"github.com/feerichnii/vps_manager/server/internal/fsutil"
 	"github.com/feerichnii/vps_manager/server/internal/node"
 	"github.com/feerichnii/vps_manager/server/internal/paths"
+	"github.com/feerichnii/vps_manager/server/internal/readiness/readinesstest"
 )
 
 // fakeBin кладёт в начало PATH заглушку программы.
@@ -47,9 +49,15 @@ type applyEnv struct {
 	root     string
 	sysLog   string
 	listener net.Listener
+	runtime  *readinesstest.Runtime
 }
 
-// newApplyEnv готовит корень с узлом, поддельными mihomo и systemctl и открытым SOCKS-портом.
+// systemctlShowActive — ответ заглушки systemctl на `show`: mihomo активен; в лог не пишется.
+var systemctlShowActive = `if [ "$1" = show ]; then printf 'ActiveState=active\nMainPID=` + fmt.Sprint(readinesstest.MainPID) + `\n'; exit 0; fi
+`
+
+// newApplyEnv готовит корень с узлом, поддельными mihomo и systemctl и «работающим» mihomo:
+// SOCKS5 на порту узла, владелец порта в поддельном /proc и controller с секретом из env.
 func newApplyEnv(t *testing.T) *applyEnv {
 	t.Helper()
 	root := installedRoot(t)
@@ -59,19 +67,20 @@ func newApplyEnv(t *testing.T) *applyEnv {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { ln.Close() })
+	rt := readinesstest.Start(t, p.Proc(), ln, "test-controller-secret")
 
 	n, err := node.Read(p.Node())
 	if err != nil {
 		t.Fatal(err)
 	}
-	n.SocksPort = ln.Addr().(*net.TCPAddr).Port
+	n.SocksPort, n.ControllerPort = rt.SocksPort, rt.ControllerPort
 	if err := node.Save(p.Node(), n); err != nil {
 		t.Fatal(err)
 	}
 	writeFile(t, p.MihomoBin(), "#!/bin/sh\nexit 0\n", 0o755)
 	sysLog := filepath.Join(t.TempDir(), "systemctl.log")
-	fakeBin(t, "systemctl", `echo "$@" >> `+sysLog+"\nexit 0")
-	return &applyEnv{root: root, sysLog: sysLog, listener: ln}
+	fakeBin(t, "systemctl", systemctlShowActive+`echo "$@" >> `+sysLog+"\nexit 0")
+	return &applyEnv{root: root, sysLog: sysLog, listener: ln, runtime: rt}
 }
 
 func TestApplyCommand(t *testing.T) {
@@ -139,7 +148,7 @@ func TestApplyReloadFailedRolledBack(t *testing.T) {
 	good, _ := os.ReadFile(paths.Paths{Root: e.root}.Mihomo())
 
 	// restart падает только пока в конфиге есть bad.example
-	fakeBin(t, "systemctl", `echo "$@" >> `+e.sysLog+"\n! grep -q bad.example "+paths.Paths{Root: e.root}.Mihomo())
+	fakeBin(t, "systemctl", systemctlShowActive+`echo "$@" >> `+e.sysLog+"\n! grep -q bad.example "+paths.Paths{Root: e.root}.Mihomo())
 	rev := revisionOf(t, e.root)
 	body := `{"default":"direct","rules":[{"match":"domain","value":"bad.example","outbound":"direct"}]}`
 	if code, out := run(t, e.root, "rules", "replace", "--file", ruleFile(t, body), "--if-revision", rev, "--json"); code != 0 {

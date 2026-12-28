@@ -4,6 +4,7 @@ package mihomoapi
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -42,34 +43,60 @@ func (c *Client) client() *http.Client {
 	return &http.Client{Timeout: 3 * time.Second}
 }
 
-// Proxies — GET /proxies: все выходы и группы.
-func (c *Client) Proxies(ctx context.Context) (map[string]Proxy, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, fmt.Sprintf("http://127.0.0.1:%d/proxies", c.Port), nil)
+// ErrUnauthorized — controller отверг секрет: работает конфиг с другим MIHOMO_SECRET.
+var ErrUnauthorized = errors.New("controller отверг секрет")
+
+// Configs — то, что mihomo сообщает о загруженном конфиге (GET /configs).
+type Configs struct {
+	SocksPort int `json:"socks-port"`
+	MixedPort int `json:"mixed-port"`
+}
+
+func (c *Client) get(ctx context.Context, path string, v any) error {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, fmt.Sprintf("http://127.0.0.1:%d%s", c.Port, path), nil)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	if c.Secret != "" {
 		req.Header.Set("Authorization", "Bearer "+c.Secret)
 	}
 	resp, err := c.client().Do(req)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	defer resp.Body.Close()
 	body, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
 	if err != nil {
-		return nil, err
+		return err
+	}
+	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
+		return ErrUnauthorized
 	}
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("controller ответил %d", resp.StatusCode)
+		return fmt.Errorf("controller ответил %d", resp.StatusCode)
 	}
+	if err := json.Unmarshal(body, v); err != nil {
+		return fmt.Errorf("ответ controller не разобран: %w", err)
+	}
+	return nil
+}
+
+// Proxies — GET /proxies: все выходы и группы.
+func (c *Client) Proxies(ctx context.Context) (map[string]Proxy, error) {
 	var v struct {
 		Proxies map[string]Proxy `json:"proxies"`
 	}
-	if err := json.Unmarshal(body, &v); err != nil {
-		return nil, fmt.Errorf("ответ controller не разобран: %w", err)
+	if err := c.get(ctx, "/proxies", &v); err != nil {
+		return nil, err
 	}
 	return v.Proxies, nil
+}
+
+// Configs — GET /configs: порты загруженного конфига.
+func (c *Client) Configs(ctx context.Context) (Configs, error) {
+	var v Configs
+	err := c.get(ctx, "/configs", &v)
+	return v, err
 }
 
 // Resolve идёт по группам (now) до конечного выхода.
