@@ -73,25 +73,27 @@ func Apply(cfg Config, n *node.Node, f *rules.File) (*Result, error) {
 	if err := os.MkdirAll(filepath.Dir(cfg.OutPath), 0o750); err != nil {
 		return nil, apperr.Wrap(apperr.Permission, "не удалось создать каталог конфига", err)
 	}
-	// Новый конфиг сначала во временный файл рядом: mihomo -t проверяет его,
-	// и только потом он атомарно заменяет рабочий.
-	tmpPath, err := writeTemp(cfg.OutPath, cfgYAML, mode)
+	// Новый конфиг сначала во временный файл рядом (уже с правами, группой и fsync): mihomo -t
+	// проверяет его, и только потом он атомарно заменяет рабочий.
+	staged, err := fsutil.Stage(cfg.OutPath, cfgYAML, mode, cfg.Group)
 	if err != nil {
 		return nil, apperr.Wrap(apperr.Permission, "не удалось записать временный конфиг", err)
 	}
-	defer os.Remove(tmpPath)
+	defer staged.Discard()
 
 	if cfg.CoreBin != "" {
-		if out, err := CoreCheck(cfg.CoreBin, tmpPath); err != nil {
+		if out, err := CoreCheck(cfg.CoreBin, staged.Path); err != nil {
 			return nil, apperr.New(apperr.MihomoCheckFailed, "mihomo -t не прошёл, конфиг не заменён").WithDetail(system.Tail(out))
 		}
 	}
 
 	prev, prevErr := os.ReadFile(cfg.OutPath)
 	res.Changed = prevErr != nil || string(prev) != string(cfgYAML)
-	fsutil.ChownGroup(tmpPath, cfg.Group)
-	if err := os.Rename(tmpPath, cfg.OutPath); err != nil {
-		return nil, apperr.Wrap(apperr.Permission, "не удалось заменить конфиг", err)
+	if err := staged.Commit(); err != nil {
+		if !fsutil.Replaced(err) {
+			return nil, apperr.Wrap(apperr.Permission, "не удалось заменить конфиг", err)
+		}
+		res.Warnings = append(res.Warnings, err.Error())
 	}
 
 	if err := reloadAndWait(cfg, n); err != nil {
@@ -147,7 +149,7 @@ func rollback(cfg Config, n *node.Node, prev []byte, prevErr error, mode os.File
 		_ = os.Remove(cfg.OutPath)
 		return apperr.New(apperr.ReloadFailedDown, "reload упал, нового конфига нет, прежнего не было — mihomo может быть остановлен").WithDetail(cause.Error())
 	}
-	if err := writeAtomic(cfg.OutPath, prev, mode, cfg.Group); err != nil {
+	if err := fsutil.WriteFileAtomic(cfg.OutPath, prev, mode, cfg.Group); err != nil && !fsutil.Replaced(err) {
 		return apperr.New(apperr.ReloadFailedDown, "reload упал, и вернуть прежний конфиг не удалось — mihomo может быть остановлен").WithDetail(cause.Error() + "; " + err.Error())
 	}
 	if err := reloadAndWait(cfg, n); err != nil {
@@ -184,46 +186,4 @@ func CoreCheck(bin, cfgPath string) ([]byte, error) {
 	}
 	defer os.RemoveAll(home)
 	return exec.Command(bin, "-t", "-d", home, "-f", cfgPath).CombinedOutput()
-}
-
-// writeTemp пишет data во временный файл рядом с path и возвращает его имя.
-func writeTemp(path string, data []byte, mode os.FileMode) (string, error) {
-	tmp, err := os.CreateTemp(filepath.Dir(path), ".mihomo-*.yaml")
-	if err != nil {
-		return "", err
-	}
-	name := tmp.Name()
-	fail := func(err error) (string, error) {
-		tmp.Close()
-		os.Remove(name)
-		return "", err
-	}
-	if err := tmp.Chmod(mode); err != nil {
-		return fail(err)
-	}
-	if _, err := tmp.Write(data); err != nil {
-		return fail(err)
-	}
-	if err := tmp.Sync(); err != nil {
-		return fail(err)
-	}
-	if err := tmp.Close(); err != nil {
-		os.Remove(name)
-		return "", err
-	}
-	return name, nil
-}
-
-// writeAtomic заменяет path содержимым data, чтобы mihomo никогда не увидел наполовину записанный конфиг.
-func writeAtomic(path string, data []byte, mode os.FileMode, group string) error {
-	tmp, err := writeTemp(path, data, mode)
-	if err != nil {
-		return err
-	}
-	fsutil.ChownGroup(tmp, group)
-	if err := os.Rename(tmp, path); err != nil {
-		os.Remove(tmp)
-		return err
-	}
-	return nil
 }

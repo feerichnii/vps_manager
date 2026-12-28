@@ -47,7 +47,9 @@ func WriteHistory(dir string, f *rules.File, now time.Time) (Entry, error) {
 	if err := os.MkdirAll(dir, 0o750); err != nil {
 		return Entry{}, err
 	}
-	fsutil.ChownGroup(dir, paths.ServiceUser)
+	if err := fsutil.ChownGroup(dir, paths.ServiceUser); err != nil {
+		return Entry{}, err
+	}
 	now = now.UTC()
 	id := now.Format(idTimeLayout) + "-" + shortRev(rev)
 	if err := fsutil.WriteFileAtomic(filepath.Join(dir, id+".yaml"), data, 0o640, paths.ServiceUser); err != nil {
