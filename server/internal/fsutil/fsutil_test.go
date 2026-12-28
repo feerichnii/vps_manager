@@ -1,11 +1,13 @@
 package fsutil
 
 import (
+	"context"
 	"errors"
 	"os"
 	"path/filepath"
 	"syscall"
 	"testing"
+	"time"
 )
 
 var errInjected = errors.New("injected")
@@ -252,6 +254,66 @@ func TestChownGroupNonRootIsNoop(t *testing.T) {
 
 	if err := ChownGroup(dir, "selfvpn"); err != nil {
 		t.Fatalf("не root: err = %v, want nil", err)
+	}
+}
+
+func openFDs(t *testing.T) int {
+	t.Helper()
+	entries, err := os.ReadDir("/dev/fd")
+	if err != nil {
+		t.Skip("/dev/fd недоступен")
+	}
+	return len(entries)
+}
+
+func TestLockBusyFailsWithinDeadlineAndClosesFD(t *testing.T) {
+	path := filepath.Join(t.TempDir(), ".lock")
+	unlock, err := Lock(context.Background(), path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unlock()
+	before := openFDs(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+
+	second, err := Lock(ctx, path)
+
+	if !errors.Is(err, ErrLocked) || second != nil {
+		t.Fatalf("err = %v, want ErrLocked", err)
+	}
+	if waited := time.Since(start); waited < 100*time.Millisecond || waited > 2*time.Second {
+		t.Fatalf("ждали %v, want ≈150ms", waited)
+	}
+	if after := openFDs(t); after != before {
+		t.Fatalf("утёк дескриптор: было %d, стало %d", before, after)
+	}
+}
+
+func TestLockSecondWriterWaitsForRelease(t *testing.T) {
+	path := filepath.Join(t.TempDir(), ".lock")
+	unlock, err := Lock(context.Background(), path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	released := make(chan time.Time, 1)
+	go func() {
+		time.Sleep(200 * time.Millisecond)
+		released <- time.Now()
+		unlock()
+	}()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	second, err := Lock(ctx, path)
+
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer second()
+	if got := time.Now(); got.Before(<-released) {
+		t.Fatal("второй писатель вошёл раньше, чем первый отпустил блокировку")
 	}
 }
 

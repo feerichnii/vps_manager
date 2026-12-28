@@ -91,11 +91,13 @@ actor SSHConnectionPool {
     }
 
     /// Runs a command on the server, transparently reconnecting once if the cached connection was stale.
+    /// `idempotent: false` (a mutation): never resent once it may have started — see `mayRetry` and `failure`.
     func run(
         _ command: String,
         on server: ServerConfig,
         timeout: TimeInterval = 30,
-        interactive: Bool = true
+        interactive: Bool = true,
+        idempotent: Bool = true
     ) async throws -> ExecResult {
         var attempt = 0
         while true {
@@ -104,12 +106,13 @@ actor SSHConnectionPool {
                 return try await connection.run(command, timeout: timeout)
             } catch {
                 attempt += 1
-                if attempt < 2, Self.isStale(error, connection: connection) {
+                let connected = connection.isConnected
+                if attempt < 2, Self.mayRetry(error, connected: connected, idempotent: idempotent) {
                     drop(server.id, ifSameAs: connection)
                     continue
                 }
-                if !connection.isConnected { drop(server.id, ifSameAs: connection) }
-                throw SSHError.map(error)
+                if !connected { drop(server.id, ifSameAs: connection) }
+                throw Self.failure(error, idempotent: idempotent)
             }
         }
     }
@@ -259,10 +262,25 @@ actor SSHConnectionPool {
         Task { await connection.close() }
     }
 
-    private static func isStale(_ error: Error, connection: SSHConnection) -> Bool {
-        if !connection.isConnected { return true }
+    /// A stale cached connection is retried once. A non-idempotent command is retried only if it provably never
+    /// started (no channel was opened): resending a mutation that may have run is not safe.
+    static func mayRetry(_ error: Error, connected: Bool, idempotent: Bool) -> Bool {
+        if neverStarted(error) { return true }
+        return idempotent && !connected
+    }
+
+    static func neverStarted(_ error: Error) -> Bool {
         if case CitadelError.channelCreationFailed = error { return true }
         if case SSHClientError.channelCreationFailed = error { return true }
         return false
+    }
+
+    /// What the caller sees when a command fails: for a non-idempotent command any failure after it may have started
+    /// is `interrupted` (outcome unknown), except our own deadline, which stays `timeout`.
+    static func failure(_ error: Error, idempotent: Bool) -> SSHError {
+        let mapped = SSHError.map(error)
+        guard !idempotent, !neverStarted(error) else { return mapped }
+        if case .timeout = mapped { return mapped }
+        return .interrupted(mapped.errorDescription ?? describe(error))
     }
 }

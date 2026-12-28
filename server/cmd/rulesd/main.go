@@ -11,5 +11,6 @@ import (
 var version = "dev"
 
 func main() {
+	cli.IgnoreHangup()
 	os.Exit(cli.Main(os.Args[1:], cli.Env{Version: version}))
 }

@@ -4,6 +4,7 @@ package system
 
 import (
 	"context"
+	"fmt"
 	"os/exec"
 	"strings"
 	"time"
@@ -35,17 +36,32 @@ func Run(name string, args ...string) ([]byte, error) {
 
 // RunAs запускает программу от имени пользователя (через runuser, если user непуст).
 func RunAs(user, name string, args ...string) ([]byte, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), defaultTimeout)
-	defer cancel()
 	if user != "" {
 		args = append([]string{"-u", user, "--", name}, args...)
 		name = "runuser"
 	}
-	return runner(ctx, name, args...)
+	return RunTimeout(defaultTimeout, name, args...)
+}
+
+// RunTimeout запускает программу со своим сроком; по его истечении процесс убивается
+// и возвращается ошибка, для которой errors.Is(err, context.DeadlineExceeded).
+func RunTimeout(timeout time.Duration, name string, args ...string) ([]byte, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	out, err := runner(ctx, name, args...)
+	if err != nil && ctx.Err() == context.DeadlineExceeded {
+		return out, fmt.Errorf("%s не завершился за %s: %w", name, timeout, context.DeadlineExceeded)
+	}
+	return out, err
 }
 
 // Systemctl запускает systemctl.
 func Systemctl(args ...string) ([]byte, error) { return Run("systemctl", args...) }
+
+// SystemctlTimeout — systemctl с отдельным сроком (restart не должен съедать весь бюджет операции).
+func SystemctlTimeout(timeout time.Duration, args ...string) ([]byte, error) {
+	return RunTimeout(timeout, "systemctl", args...)
+}
 
 // IsActive — unit активен (systemctl is-active).
 func IsActive(unit string) bool {

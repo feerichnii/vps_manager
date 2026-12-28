@@ -10,6 +10,8 @@ enum SSHError: LocalizedError, Equatable {
     case keyAuthNotAllowed
     case connectionFailed(String)
     case timeout(String)
+    /// The session broke after a non-idempotent command was sent: it may or may not have run on the server.
+    case interrupted(String)
     case keyUnavailable(String)
     case noKeyConfigured
     case pinnedHostKeyCorrupted
@@ -39,6 +41,8 @@ enum SSHError: LocalizedError, Equatable {
             "Не удалось подключиться: \(message)"
         case .timeout(let what):
             "Время ожидания истекло: \(what)."
+        case .interrupted(let what):
+            "Связь прервалась во время выполнения команды (\(what)); выполнилась ли она на сервере, неизвестно."
         case .keyUnavailable(let message):
             "SSH-ключ недоступен: \(message)"
         case .noKeyConfigured:

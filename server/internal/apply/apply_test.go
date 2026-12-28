@@ -1,11 +1,13 @@
 package apply
 
 import (
+	"context"
 	"errors"
 	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"syscall"
 	"testing"
@@ -112,9 +114,61 @@ func TestApplyCheckFailureKeepsCurrentConfig(t *testing.T) {
 	}
 	entries, _ := os.ReadDir(filepath.Dir(cfg.OutPath))
 	for _, e := range entries {
-		if strings.HasPrefix(e.Name(), ".mihomo-") {
+		if strings.HasPrefix(e.Name(), ".tmp-") {
 			t.Fatalf("остался временный файл %s", e.Name())
 		}
+	}
+}
+
+func TestApplyHungMihomoCheckIsKilledWithChildren(t *testing.T) {
+	cfg, dir := baseConfig(t)
+	if err := os.WriteFile(cfg.OutPath, []byte("old\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	pidFile := filepath.Join(dir, "child.pid")
+	// дочерний sleep держит stdout: без убийства группы Wait ждал бы его минуту
+	cfg.CoreBin = fakeMihomo(t, `sleep 60 & echo $! > `+pidFile+`; wait`)
+	cfg.CheckTimeout = 300 * time.Millisecond
+	reloads := 0
+	cfg.Reload = func() ([]byte, error) { reloads++; return nil, nil }
+	start := time.Now()
+
+	_, err := Apply(cfg, testNode(), rulesWith("a.example"))
+
+	if codeOf(err) != apperr.MihomoCheckFailed || !strings.Contains(err.Error(), "не завершился") {
+		t.Fatalf("err = %v", err)
+	}
+	if took := time.Since(start); took > 5*time.Second {
+		t.Fatalf("проверка заняла %v", took)
+	}
+	if data, _ := os.ReadFile(cfg.OutPath); string(data) != "old\n" || reloads != 0 {
+		t.Fatalf("runtime тронут: конфиг %q, reload %d", data, reloads)
+	}
+	raw, err := os.ReadFile(pidFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pid, _ := strconv.Atoi(strings.TrimSpace(string(raw)))
+	deadline := time.Now().Add(2 * time.Second)
+	for syscall.Kill(pid, 0) == nil {
+		if time.Now().After(deadline) {
+			syscall.Kill(pid, syscall.SIGKILL)
+			t.Fatalf("дочерний процесс %d пережил таймаут проверки", pid)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+func TestCoreCheckOutputIsBounded(t *testing.T) {
+	bin := fakeMihomo(t, `i=0; while [ $i -lt 2000 ]; do printf '%0100d\n' 0; i=$((i+1)); done; echo LAST-LINE; exit 1`)
+
+	out, err := CoreCheck(context.Background(), bin, "/dev/null")
+
+	if err == nil {
+		t.Fatal("ожидалась ошибка")
+	}
+	if len(out) > checkOutputLimit || !strings.Contains(string(out), "LAST-LINE") {
+		t.Fatalf("вывод %d байт, хвост сохранён: %v", len(out), strings.Contains(string(out), "LAST-LINE"))
 	}
 }
 

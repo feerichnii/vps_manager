@@ -8,7 +8,9 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/signal"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/feerichnii/vps_manager/server/internal/apperr"
@@ -18,6 +20,13 @@ import (
 
 // APIVersion растёт при несовместимых изменениях формата ответов.
 const APIVersion = 1
+
+// Сроки серверных шагов. Худший случай apply/rollback — lock + mihomo -t + restart + порт
+// + откат (restart + порт) ≈ 15+30+30+5+30+5 = 115 с; клиент ждёт ответа дольше (RulesdClient).
+const (
+	DefaultLockWait      = 15 * time.Second
+	DefaultReloadTimeout = 30 * time.Second
+)
 
 const (
 	exitOK    = 0
@@ -31,6 +40,8 @@ type Env struct {
 	Geteuid func() int
 	// PortWait — сколько ждать SOCKS-порт после reload; 0 — 5 секунд.
 	PortWait time.Duration
+	// LockWait — сколько ждать блокировку, занятую другой операцией; 0 — DefaultLockWait.
+	LockWait time.Duration
 	// SkipPortCheck отключает проверку «порт занят» в install (для тестов).
 	SkipPortCheck bool
 	Stdout        io.Writer
@@ -43,6 +54,10 @@ func (e Env) euid() int {
 	}
 	return os.Geteuid()
 }
+
+// IgnoreHangup: обрыв SSH-сессии (SIGHUP) не должен убить операцию между заменой конфига
+// и проверкой runtime — она доводится до конца или отката, а результат спрашивают отдельно.
+func IgnoreHangup() { signal.Ignore(syscall.SIGHUP) }
 
 // Context передаётся каждой команде.
 type Context struct {

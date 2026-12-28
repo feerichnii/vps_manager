@@ -22,6 +22,7 @@ func run(t *testing.T, root string, args ...string) (int, string) {
 		Version:       "0.3.0",
 		Geteuid:       func() int { return 0 },
 		PortWait:      300 * time.Millisecond,
+		LockWait:      300 * time.Millisecond,
 		SkipPortCheck: true,
 		Stdout:        &out,
 		Stderr:        &errb,

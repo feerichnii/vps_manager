@@ -70,6 +70,14 @@ struct RulesdClient: Sendable {
     static let supportedAPI = 1
     static let installedBinary = "/usr/local/bin/rulesd"
 
+    /// Server worst case for apply/rollback is about 115 s (server/internal/cli/cli.go: lock 15 + mihomo -t 30 +
+    /// restart 30 + port 5 + rollback 35). The client waits longer, so a slow but finished operation is not "unknown".
+    static let applyTimeout: TimeInterval = 150
+    /// install = preflight, units, release switch and the same apply budget, plus `enable --now`.
+    static let installTimeout: TimeInterval = 300
+    /// Plain mutations wait for the node lock (15 s) before doing quick file work.
+    static let mutationTimeout: TimeInterval = 60
+
     let pool: SSHConnectionPool
     var uploader: RemoteUploader { RemoteUploader(pool: pool) }
 
@@ -101,7 +109,10 @@ struct RulesdClient: Sendable {
     func replaceRules(_ replacement: RulesReplacement, ifRevision revision: String, on server: ServerConfig) async throws -> RevisionChange {
         let data = try JSONEncoder().encode(replacement)
         return try await withStagedFile(data, named: "rules.json", on: server) { path in
-            try await call(["rules", "replace", "--file", path, "--if-revision", revision], on: server)
+            try await call(
+                ["rules", "replace", "--file", path, "--if-revision", revision],
+                on: server, timeout: Self.mutationTimeout, mutating: true
+            )
         }
     }
 
@@ -118,7 +129,7 @@ struct RulesdClient: Sendable {
     }
 
     func apply(on server: ServerConfig) async throws -> ApplyResult {
-        try await call(["apply"], on: server, timeout: 90)
+        try await call(["apply"], on: server, timeout: Self.applyTimeout, mutating: true)
     }
 
     func history(on server: ServerConfig) async throws -> HistoryList {
@@ -126,7 +137,7 @@ struct RulesdClient: Sendable {
     }
 
     func rollback(to id: String, on server: ServerConfig) async throws -> ApplyResult {
-        try await call(["rollback", id], on: server, timeout: 90)
+        try await call(["rollback", id], on: server, timeout: Self.applyTimeout, mutating: true)
     }
 
     func status(on server: ServerConfig) async throws -> NodeStatus {
@@ -139,25 +150,31 @@ struct RulesdClient: Sendable {
 
     /// `binary` is the staged rulesd on a fresh server, the installed one on updates.
     func install(role: ChainRole, releaseDirectory: String, binary: String, on server: ServerConfig) async throws -> InstallResult {
-        try await call(["install", "--role", role.rawValue, "--release-dir", releaseDirectory], binary: binary, on: server, timeout: 180)
+        try await call(
+            ["install", "--role", role.rawValue, "--release-dir", releaseDirectory],
+            binary: binary, on: server, timeout: Self.installTimeout, mutating: true
+        )
     }
 
     func uninstall(purge: Bool, on server: ServerConfig) async throws -> UninstallResult {
-        try await call(["uninstall"] + (purge ? ["--purge"] : []), on: server, timeout: 120)
+        try await call(["uninstall"] + (purge ? ["--purge"] : []), on: server, timeout: 120, mutating: true)
     }
 
     func linkKeygen(on ingress: ServerConfig) async throws -> LinkKey {
-        try await call(["link", "keygen"], on: ingress)
+        try await call(["link", "keygen"], on: ingress, timeout: Self.mutationTimeout, mutating: true)
     }
 
     func linkAuthorize(name: String, publicKey: String, on egress: ServerConfig) async throws -> LinkAuthorization {
         try await withStagedFile(Data((publicKey + "\n").utf8), named: "link.pub", on: egress) { path in
-            try await call(["link", "authorize", "--name", name, "--public-key-file", path], on: egress)
+            try await call(
+                ["link", "authorize", "--name", name, "--public-key-file", path],
+                on: egress, timeout: Self.mutationTimeout, mutating: true
+            )
         }
     }
 
     func linkRevoke(name: String, on egress: ServerConfig) async throws -> LinkRemoved {
-        try await call(["link", "revoke", "--name", name], on: egress)
+        try await call(["link", "revoke", "--name", name], on: egress, timeout: Self.mutationTimeout, mutating: true)
     }
 
     /// Creates `selfvpn-link@<name>` on the ingress. `group`: add the outbound to this fallback group.
@@ -171,17 +188,20 @@ struct RulesdClient: Sendable {
         try await withStagedFile(Data((hostKey + "\n").utf8), named: "egress-host.pub", on: ingress) { path in
             var args = ["link", "add", "--name", name, "--host", egress.host, "--port", String(egress.port), "--host-key-file", path]
             if let group { args += ["--group", group] }
-            return try await call(args, on: ingress, timeout: 60)
+            return try await call(args, on: ingress, timeout: 90, mutating: true)
         }
     }
 
     /// Puts `members` first in the fallback group, in this order. `linkAdd` only appends, so it cannot reorder.
     func linkOrder(group: String, members: [String], on ingress: ServerConfig) async throws -> LinkOrdered {
-        try await call(["link", "order", "--group", group, "--members", members.joined(separator: ",")], on: ingress)
+        try await call(
+            ["link", "order", "--group", group, "--members", members.joined(separator: ",")],
+            on: ingress, timeout: Self.mutationTimeout, mutating: true
+        )
     }
 
     func linkRemove(name: String, on ingress: ServerConfig) async throws -> LinkRemoved {
-        try await call(["link", "remove", "--name", name], on: ingress)
+        try await call(["link", "remove", "--name", name], on: ingress, timeout: Self.mutationTimeout, mutating: true)
     }
 
     func secretStatus(on server: ServerConfig) async throws -> SecretStatus {
@@ -191,12 +211,15 @@ struct RulesdClient: Sendable {
     /// The value travels by SFTP into a 0700 directory; rulesd deletes the file right after reading it.
     func setSecret(name: String, value: String, on server: ServerConfig) async throws -> SecretSetResult {
         try await withStagedFile(Data(value.utf8), named: "secret", on: server) { path in
-            try await call(["secret", "set", "--name", name, "--file", path], on: server)
+            try await call(
+                ["secret", "set", "--name", name, "--file", path],
+                on: server, timeout: Self.mutationTimeout, mutating: true
+            )
         }
     }
 
     func unsetSecret(name: String, on server: ServerConfig) async throws -> SecretSetResult {
-        try await call(["secret", "unset", "--name", name], on: server)
+        try await call(["secret", "unset", "--name", name], on: server, timeout: Self.mutationTimeout, mutating: true)
     }
 
     // MARK: - Plumbing
@@ -205,11 +228,28 @@ struct RulesdClient: Sendable {
         _ arguments: [String],
         binary: String = RulesdClient.installedBinary,
         on server: ServerConfig,
-        timeout: TimeInterval = 45
+        timeout: TimeInterval = 45,
+        mutating: Bool = false
     ) async throws -> T {
         let command = Self.command(arguments, binary: binary)
-        let result = try await pool.run(command, on: server, timeout: timeout)
+        let result: ExecResult
+        do {
+            result = try await pool.run(command, on: server, timeout: timeout, idempotent: !mutating)
+        } catch {
+            throw mutating ? Self.unknownOutcome(error) : error
+        }
         return try Self.decode(T.self, from: result)
+    }
+
+    /// A mutation whose answer never arrived (deadline, broken session) may have finished on the server. It becomes
+    /// `timeout` — "check the node before repeating" — and is never retried blindly.
+    static func unknownOutcome(_ error: Error) -> Error {
+        switch error as? SSHError {
+        case .timeout, .interrupted:
+            RulesdError.server(code: RulesdError.Kind.timeout.rawValue, message: "Ответ rulesd не получен", detail: describe(error))
+        default:
+            error
+        }
     }
 
     /// `rulesd <args> --json`, every argument quoted, run as root.

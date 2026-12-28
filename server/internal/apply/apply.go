@@ -3,6 +3,7 @@
 package apply
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"net"
@@ -10,6 +11,8 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strconv"
+	"sync"
+	"syscall"
 	"time"
 
 	"github.com/feerichnii/vps_manager/server/internal/apperr"
@@ -23,16 +26,21 @@ import (
 // DefaultPortWait — сколько ждём, пока mihomo после reload поднимет SOCKS-порт.
 const DefaultPortWait = 5 * time.Second
 
+// DefaultCheckTimeout — срок `mihomo -t`; проверка идёт до любой мутации, её можно прервать.
+const DefaultCheckTimeout = 30 * time.Second
+
 // readFile подменяют тесты, чтобы получить EACCES/EIO.
 var readFile = os.ReadFile
 
 type Config struct {
-	OutPath    string // куда писать конфиг mihomo
-	CoreBin    string // mihomo для `mihomo -t`; пусто — без проверки
-	HistoryDir string // пусто — история не ведётся
-	Group      string // группа файла конфига (если мы root и она есть)
-	FileMode   os.FileMode
-	Getenv     func(string) string
+	OutPath string // куда писать конфиг mihomo
+	CoreBin string // mihomo для `mihomo -t`; пусто — без проверки
+	// CheckTimeout — срок `mihomo -t`; 0 — DefaultCheckTimeout.
+	CheckTimeout time.Duration
+	HistoryDir   string // пусто — история не ведётся
+	Group        string // группа файла конфига (если мы root и она есть)
+	FileMode     os.FileMode
+	Getenv       func(string) string
 
 	// Reload перезапускает mihomo; nil — конфиг пишется без перезапуска.
 	Reload func() ([]byte, error)
@@ -95,7 +103,17 @@ func Apply(cfg Config, n *node.Node, f *rules.File) (*Result, error) {
 	defer staged.Discard()
 
 	if cfg.CoreBin != "" {
-		if out, err := CoreCheck(cfg.CoreBin, staged.Path); err != nil {
+		timeout := cfg.CheckTimeout
+		if timeout <= 0 {
+			timeout = DefaultCheckTimeout
+		}
+		cctx, cancel := context.WithTimeout(context.Background(), timeout)
+		out, err := CoreCheck(cctx, cfg.CoreBin, staged.Path)
+		cancel()
+		if errors.Is(err, ErrCheckTimeout) {
+			return nil, apperr.Newf(apperr.MihomoCheckFailed, "mihomo -t не завершился за %s, конфиг не заменён", timeout).WithDetail(system.Tail(out))
+		}
+		if err != nil {
 			return nil, apperr.New(apperr.MihomoCheckFailed, "mihomo -t не прошёл, конфиг не заменён").WithDetail(system.Tail(out))
 		}
 	}
@@ -188,13 +206,52 @@ func waitPort(port int, timeout time.Duration) error {
 	}
 }
 
+// ErrCheckTimeout — `mihomo -t` не уложился в срок и убит вместе с дочерними процессами.
+var ErrCheckTimeout = errors.New("mihomo -t не завершился вовремя")
+
+// checkOutputLimit — сколько вывода `mihomo -t` храним (последние байты, где обычно ошибка).
+const checkOutputLimit = 64 << 10
+
 // CoreCheck запускает `mihomo -t` в пустом временном каталоге: проверка не должна
-// оставлять следов рядом с рабочим конфигом.
-func CoreCheck(bin, cfgPath string) ([]byte, error) {
+// оставлять следов рядом с рабочим конфигом. По истечении ctx убивается вся группа процессов.
+func CoreCheck(ctx context.Context, bin, cfgPath string) ([]byte, error) {
 	home, err := os.MkdirTemp("", "rulesd-check-")
 	if err != nil {
 		return nil, err
 	}
 	defer os.RemoveAll(home)
-	return exec.Command(bin, "-t", "-d", home, "-f", cfgPath).CombinedOutput()
+	out := &tailBuffer{max: checkOutputLimit}
+	cmd := exec.CommandContext(ctx, bin, "-t", "-d", home, "-f", cfgPath)
+	cmd.Stdout, cmd.Stderr = out, out
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Cancel = func() error { return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) }
+	cmd.WaitDelay = time.Second
+	err = cmd.Run()
+	if ctx.Err() != nil {
+		return out.Bytes(), fmt.Errorf("%w: %v", ErrCheckTimeout, ctx.Err())
+	}
+	return out.Bytes(), err
+}
+
+// tailBuffer хранит не больше max последних байт.
+type tailBuffer struct {
+	mu  sync.Mutex
+	buf []byte
+	max int
+}
+
+func (b *tailBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.buf = append(b.buf, p...)
+	if over := len(b.buf) - b.max; over > 0 {
+		b.buf = append(b.buf[:0], b.buf[over:]...)
+	}
+	return len(p), nil
+}
+
+func (b *tailBuffer) Bytes() []byte {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return append([]byte(nil), b.buf...)
 }

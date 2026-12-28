@@ -1,14 +1,18 @@
 package cli
 
 import (
+	"context"
 	"encoding/json"
 	"net"
 	"os"
 	"path/filepath"
 	"regexp"
 	"strings"
+	"syscall"
 	"testing"
+	"time"
 
+	"github.com/feerichnii/vps_manager/server/internal/fsutil"
 	"github.com/feerichnii/vps_manager/server/internal/node"
 	"github.com/feerichnii/vps_manager/server/internal/paths"
 )
@@ -330,6 +334,47 @@ func TestRollbackRestoreFailureIsRecoveryRequired(t *testing.T) {
 	if !strings.Contains(detail, "mihomo_check_failed") || !strings.Contains(detail, "восстановление") {
 		t.Fatalf("detail без исходной и rollback-ошибки: %q", detail)
 	}
+}
+
+func TestMutationsWithBusyLockAreBusyAndChangeNothing(t *testing.T) {
+	e := newApplyEnv(t)
+	p := paths.Paths{Root: e.root}
+	unlock, err := fsutil.Lock(context.Background(), filepath.Join(p.Etc(), ".lock"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unlock()
+	rulesBefore, _ := os.ReadFile(p.Rules())
+
+	for _, args := range [][]string{
+		{"apply"},
+		{"rules", "replace", "--file", ruleFile(t, `{"default":"direct","rules":[]}`), "--force"},
+		{"secret", "unset", "--name", "PROXY_URL"},
+	} {
+		start := time.Now()
+		code, out := run(t, e.root, append(args, "--json")...)
+
+		if code == 0 || decodeError(t, out)["code"] != "busy" {
+			t.Fatalf("%v: код %d: %s", args, code, out)
+		}
+		if took := time.Since(start); took > 3*time.Second {
+			t.Fatalf("%v: ждали %v", args, took)
+		}
+	}
+	if now, _ := os.ReadFile(p.Rules()); string(now) != string(rulesBefore) {
+		t.Fatal("rules.yaml изменён при занятой блокировке")
+	}
+	assertRuntimeUntouched(t, e, "")
+}
+
+func TestIgnoreHangupSurvivesSessionLoss(t *testing.T) {
+	IgnoreHangup()
+
+	if err := syscall.Kill(os.Getpid(), syscall.SIGHUP); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(50 * time.Millisecond)
+	// процесс жив — тест дошёл до конца
 }
 
 func TestSecretSetMalformedEnvKeepsFile(t *testing.T) {

@@ -55,6 +55,37 @@ func TestRunAsWrapsInRunuserWithDeadline(t *testing.T) {
 	}
 }
 
+func TestSystemctlTimeoutUsesItsOwnDeadline(t *testing.T) {
+	calls := record(t, "", nil)
+
+	if _, err := SystemctlTimeout(3*time.Second, "restart", "selfvpn-mihomo.service"); err != nil {
+		t.Fatal(err)
+	}
+
+	c := (*calls)[0]
+	if c.name != "systemctl" || c.deadline <= 0 || c.deadline > 3*time.Second {
+		t.Fatalf("%+v", c)
+	}
+}
+
+func TestRunTimeoutHungProgramReportsDeadline(t *testing.T) {
+	restore := SetRunner(func(ctx context.Context, _ string, _ ...string) ([]byte, error) {
+		<-ctx.Done()
+		return []byte("partial"), errors.New("signal: killed")
+	})
+	t.Cleanup(restore)
+	start := time.Now()
+
+	out, err := RunTimeout(50*time.Millisecond, "systemctl", "restart", "x")
+
+	if !errors.Is(err, context.DeadlineExceeded) || string(out) != "partial" {
+		t.Fatalf("out %q, err %v", out, err)
+	}
+	if time.Since(start) > 2*time.Second {
+		t.Fatal("срок не соблюдён")
+	}
+}
+
 func TestIsActiveNeedsExactlyActive(t *testing.T) {
 	record(t, "active\n", nil)
 	if !IsActive("selfvpn-mihomo.service") {

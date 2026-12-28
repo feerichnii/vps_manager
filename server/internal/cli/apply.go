@@ -25,13 +25,15 @@ func applyConfig(ctx *Context) (apply.Config, error) {
 		return apply.Config{}, apperr.Newf(apperr.Validation, "в %s нет MIHOMO_SECRET: контроллер mihomo остался бы без пароля, повторите install", ctx.show(ctx.Paths.Env()))
 	}
 	return apply.Config{
-		OutPath:     ctx.Paths.Mihomo(),
-		CoreBin:     ctx.Paths.MihomoBin(),
-		HistoryDir:  ctx.Paths.History(),
-		Group:       paths.ServiceUser,
-		FileMode:    0o640,
-		Getenv:      getenv,
-		Reload:      func() ([]byte, error) { return system.Systemctl("restart", paths.MihomoUnit) },
+		OutPath:    ctx.Paths.Mihomo(),
+		CoreBin:    ctx.Paths.MihomoBin(),
+		HistoryDir: ctx.Paths.History(),
+		Group:      paths.ServiceUser,
+		FileMode:   0o640,
+		Getenv:     getenv,
+		Reload: func() ([]byte, error) {
+			return system.SystemctlTimeout(DefaultReloadTimeout, "restart", paths.MihomoUnit)
+		},
 		WaitPort:    true,
 		PortTimeout: ctx.Env.PortWait,
 	}, nil

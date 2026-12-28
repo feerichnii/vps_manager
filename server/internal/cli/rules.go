@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"context"
 	"errors"
 	"os"
 	"path/filepath"
@@ -82,7 +83,16 @@ func (c *Context) lock() (func(), error) {
 	if _, err := os.Stat(c.Paths.Etc()); err != nil {
 		return nil, apperr.Newf(apperr.NotInstalled, "нет %s: узел не установлен", c.show(c.Paths.Etc()))
 	}
-	unlock, err := fsutil.Lock(filepath.Join(c.Paths.Etc(), ".lock"))
+	wait := c.Env.LockWait
+	if wait <= 0 {
+		wait = DefaultLockWait
+	}
+	lctx, cancel := context.WithTimeout(context.Background(), wait)
+	defer cancel()
+	unlock, err := fsutil.Lock(lctx, filepath.Join(c.Paths.Etc(), ".lock"))
+	if errors.Is(err, fsutil.ErrLocked) {
+		return nil, apperr.Newf(apperr.Busy, "узел занят другой операцией rulesd (ждали %s), ничего не изменено", wait)
+	}
 	if err != nil {
 		return nil, apperr.Wrap(apperr.Permission, "не удалось взять блокировку", err)
 	}

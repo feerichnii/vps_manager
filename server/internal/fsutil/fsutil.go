@@ -2,6 +2,7 @@
 package fsutil
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"os"
@@ -9,6 +10,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"syscall"
+	"time"
 )
 
 // file — то, что нужно от временного файла; тесты подменяют, чтобы вызвать сбой на любом шаге.
@@ -178,9 +180,16 @@ func ChownGroup(path, group string) error {
 	return ops.chown(path, -1, gid)
 }
 
-// Lock берёт эксклюзивную advisory-блокировку на файл path (создаёт его). Блокирует,
-// пока другой процесс rulesd не отпустит. Возвращает функцию снятия.
-func Lock(path string) (func(), error) {
+// ErrLocked — блокировку держит другой процесс дольше, чем разрешал ctx.
+var ErrLocked = errors.New("блокировка занята другим процессом")
+
+// lockRetry — пауза между попытками взять занятую блокировку.
+const lockRetry = 50 * time.Millisecond
+
+// Lock берёт эксклюзивную advisory-блокировку на файл path (создаёт его) без бесконечного
+// ожидания: пробует LOCK_NB, пока не истечёт ctx, и тогда возвращает ErrLocked.
+// Возвращает функцию снятия; при любой ошибке файл закрыт.
+func Lock(ctx context.Context, path string) (func(), error) {
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return nil, err
 	}
@@ -188,9 +197,21 @@ func Lock(path string) (func(), error) {
 	if err != nil {
 		return nil, err
 	}
-	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX); err != nil {
-		f.Close()
-		return nil, err
+	for {
+		err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
+		if err == nil {
+			break
+		}
+		if !errors.Is(err, syscall.EWOULDBLOCK) && !errors.Is(err, syscall.EINTR) {
+			f.Close()
+			return nil, err
+		}
+		select {
+		case <-ctx.Done():
+			f.Close()
+			return nil, ErrLocked
+		case <-time.After(lockRetry):
+		}
 	}
 	return func() {
 		_ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
