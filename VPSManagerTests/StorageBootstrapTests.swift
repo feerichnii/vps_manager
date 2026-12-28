@@ -125,7 +125,9 @@ final class StorageBootstrapTests: XCTestCase {
     }
 
     func testInterruptedMigrationIsCleanedUpAndRetried() throws {
-        _ = try makeLegacyStore()
+        let fixture = try makeLegacyStore()
+        // Closing the container checkpoints its WAL; that must not race with the migration reading the store.
+        defer { withExtendedLifetime(fixture) {} }
         try fm.createDirectory(at: locations.directory, withIntermediateDirectories: true)
         // A crash mid-copy: half a temp file and a stray WAL, no final store.
         try Data(repeating: 0xAB, count: 1024).write(to: locations.temporary)
@@ -167,7 +169,9 @@ final class StorageBootstrapTests: XCTestCase {
     }
 
     func testCountMismatchIsAFailure() throws {
-        _ = try makeLegacyStore()
+        let fixture = try makeLegacyStore()
+        // Closing the container checkpoints its WAL; that must not race with the migration reading the store.
+        defer { withExtendedLifetime(fixture) {} }
         var lossy = bootstrap
         // A "copy" that silently lost data: an empty store with the right tables.
         lossy.snapshot = { _, destination in
@@ -181,7 +185,9 @@ final class StorageBootstrapTests: XCTestCase {
     }
 
     func testImportBackupMovesTheBrokenStoreAside() throws {
-        _ = try makeLegacyStore()
+        let fixture = try makeLegacyStore()
+        // Closing the container checkpoints its WAL; that must not race with the migration reading the store.
+        defer { withExtendedLifetime(fixture) {} }
         try fm.createDirectory(at: locations.directory, withIntermediateDirectories: true)
         try Data("broken".utf8).write(to: locations.store)
 
