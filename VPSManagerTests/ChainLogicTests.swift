@@ -64,6 +64,34 @@ final class ChainLogicTests: XCTestCase {
         XCTAssertTrue(SurgeSnippet.text(port: 1080, ingressHost: "in.example.net").contains("DOMAIN,in.example.net,DIRECT"))
     }
 
+    func testTunnelFingerprintIgnoresDisplayNameAndNoticesTransportChanges() {
+        let chainID = UUID()
+        let base = ServerConfig(
+            id: UUID(), name: "ingress", host: "203.0.113.5", port: 22, username: "root", keyID: nil,
+            hostKey: "ssh-ed25519 AAAAC3Nza", monitoringEnabled: false, monitoringInterval: 10, agentKeyFingerprint: "SHA256:abc"
+        )
+        let original = TunnelFingerprint(chainID: chainID, ingress: base, localPort: 1080, remotePort: 1080, mode: .app)
+        var renamed = base
+        renamed = ServerConfig(
+            id: base.id, name: "другое имя", host: base.host, port: base.port, username: base.username, keyID: base.keyID,
+            hostKey: base.hostKey, monitoringEnabled: true, monitoringInterval: 30, agentKeyFingerprint: base.agentKeyFingerprint
+        )
+        XCTAssertEqual(original, TunnelFingerprint(chainID: chainID, ingress: renamed, localPort: 1080, remotePort: 1080, mode: .app))
+
+        let moved = ServerConfig(
+            id: base.id, name: base.name, host: "203.0.113.9", port: base.port, username: base.username, keyID: base.keyID,
+            hostKey: base.hostKey, monitoringEnabled: false, monitoringInterval: 10, agentKeyFingerprint: base.agentKeyFingerprint
+        )
+        XCTAssertNotEqual(original, TunnelFingerprint(chainID: chainID, ingress: moved, localPort: 1080, remotePort: 1080, mode: .app))
+        XCTAssertNotEqual(original, TunnelFingerprint(chainID: chainID, ingress: base, localPort: 1081, remotePort: 1080, mode: .app))
+        XCTAssertNotEqual(original, TunnelFingerprint(chainID: chainID, ingress: base, localPort: 1080, remotePort: 1080, mode: .service))
+        let rekeyed = ServerConfig(
+            id: base.id, name: base.name, host: base.host, port: base.port, username: base.username, keyID: base.keyID,
+            hostKey: "ssh-ed25519 AAAANEW", monitoringEnabled: false, monitoringInterval: 10, agentKeyFingerprint: base.agentKeyFingerprint
+        )
+        XCTAssertNotEqual(original, TunnelFingerprint(chainID: chainID, ingress: rekeyed, localPort: 1080, remotePort: 1080, mode: .app))
+    }
+
     func testServerArchFromUname() {
         XCTAssertEqual(ServerArch(uname: "x86_64\n"), .amd64)
         XCTAssertEqual(ServerArch(uname: "aarch64"), .arm64)

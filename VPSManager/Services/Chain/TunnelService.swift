@@ -182,7 +182,11 @@ final class TunnelService {
     private(set) var activeConnections = 0
     private(set) var localPort = 1080
     private(set) var chainID: UUID?
+    /// What the running tunnel was started with. A metadata-only edit leaves it unchanged.
+    private(set) var fingerprint: TunnelFingerprint?
     @ObservationIgnored var onStateChange: (@MainActor (State) -> Void)?
+    /// Bumped on every start and stop. A callback from an older generation must not change the new state.
+    @ObservationIgnored private var generation = 0
 
     @ObservationIgnored private let pool: SSHConnectionPool
     @ObservationIgnored private let engine = TunnelEngine()
@@ -215,10 +219,16 @@ final class TunnelService {
 
     /// Starts (or restarts) the tunnel to `ingress`; `remotePort` is mihomo's SOCKS port there.
     /// `adoptInstalled`: watch the service left running by an earlier app session instead of reinstalling it.
+    /// The same transport fingerprint while the tunnel is already running is a no-op.
     func start(
         chainID: UUID, ingress: ServerConfig, localPort: Int, remotePort: Int, mode: Mode = .app, adoptInstalled: Bool = false
     ) {
+        let next = TunnelFingerprint(chainID: chainID, ingress: ingress, localPort: localPort, remotePort: remotePort, mode: mode)
+        if !adoptInstalled, fingerprint == next, state.isRunning { return }
         if adoptInstalled { teardown() } else { stop() }
+        generation += 1
+        let gen = generation
+        fingerprint = next
         self.chainID = chainID
         self.localPort = localPort
         setState(.connecting)
@@ -235,7 +245,7 @@ final class TunnelService {
         }
         if mode == .service {
             startService(
-                ingress: ingress, localPort: localPort, remotePort: remotePort, kicker: kicker, adoptInstalled: adoptInstalled
+                ingress: ingress, localPort: localPort, remotePort: remotePort, kicker: kicker, adoptInstalled: adoptInstalled, generation: gen
             )
             return
         }
@@ -249,34 +259,34 @@ final class TunnelService {
             await self?.agentQueue?.value
             guard !Task.isCancelled else { return }
             if FileManager.default.fileExists(atPath: TunnelAgentPaths.plist.path(percentEncoded: false)) {
-                self?.setState(.failed(Self.serviceInstalledMessage))
+                self?.setState(.failed(Self.serviceInstalledMessage), generation: gen)
                 return
             }
             let foreign = await ListenerInspector.listenerPIDs(port: localPort)
             // Switched off (or restarted) meanwhile: opening the port now would leave a listener nobody owns.
             guard !Task.isCancelled else { return }
             if !foreign.isEmpty {
-                self?.setState(.failed("порт \(localPort) занят процессом \(foreign.map { String($0) }.joined(separator: ", ")) — не встроенным туннелем и не службой"))
+                self?.setState(.failed("порт \(localPort) занят процессом \(foreign.map { String($0) }.joined(separator: ", ")) — не встроенным туннелем и не службой"), generation: gen)
                 return
             }
             do {
                 try await engine.listen(port: localPort)
             } catch {
-                self?.setState(.failed(describe(error)))
+                self?.setState(.failed(describe(error)), generation: gen)
                 return
             }
             await Self.supervise(engine: engine, pool: pool, ingress: ingress, remotePort: remotePort, kicker: kicker) { @MainActor state in
-                self?.setState(state)
+                self?.setState(state, generation: gen)
             }
         }
     }
 
     private func startService(
-        ingress: ServerConfig, localPort: Int, remotePort: Int, kicker: TunnelKicker, adoptInstalled: Bool
+        ingress: ServerConfig, localPort: Int, remotePort: Int, kicker: TunnelKicker, adoptInstalled: Bool, generation gen: Int
     ) {
         serviceActive = true
         if adoptInstalled {
-            watchService(localPort: localPort, kicker: kicker, installing: nil)
+            watchService(localPort: localPort, kicker: kicker, installing: nil, generation: gen)
             return
         }
         let spec: TunnelAgentSpec
@@ -285,7 +295,7 @@ final class TunnelService {
                 ingress: ingress, localPort: localPort, remotePort: remotePort, agentSocket: SSHAgentClient.defaultSocketPath()
             )
         } catch {
-            setState(.failed(describe(error)))
+            setState(.failed(describe(error)), generation: gen)
             return
         }
         let agent = agent
@@ -297,15 +307,15 @@ final class TunnelService {
                 return describe(error)
             }
         }
-        watchService(localPort: localPort, kicker: kicker, installing: installing)
+        watchService(localPort: localPort, kicker: kicker, installing: installing, generation: gen)
     }
 
     /// Follows the local port once the service is installed (`installing` is nil when it already was).
-    private func watchService(localPort: Int, kicker: TunnelKicker, installing: Task<String?, Never>?) {
+    private func watchService(localPort: Int, kicker: TunnelKicker, installing: Task<String?, Never>?, generation gen: Int) {
         supervisor = Task { [weak self] in
             if let failure = await installing?.value {
                 guard !Task.isCancelled else { return }
-                self?.setState(.failed(failure))
+                self?.setState(.failed(failure), generation: gen)
                 return
             }
             while !Task.isCancelled {
@@ -316,16 +326,16 @@ final class TunnelService {
                 case .service:
                     let listening = await TunnelProbe.isListening(port: localPort)
                     if listening {
-                        self?.setState(.up(latencyMS: Int(Date().timeIntervalSince(started) * 1000)))
+                        self?.setState(.up(latencyMS: Int(Date().timeIntervalSince(started) * 1000)), generation: gen)
                     } else {
-                        self?.setState(.reconnecting("служба записана как владелец порта, но не принимает соединения"))
+                        self?.setState(.reconnecting("служба записана как владелец порта, но не принимает соединения"), generation: gen)
                     }
                 case .none:
-                    self?.setState(.reconnecting("служба не слушает 127.0.0.1:\(localPort)"))
+                    self?.setState(.reconnecting("служба не слушает 127.0.0.1:\(localPort)"), generation: gen)
                 case .serviceNotRunning(let pids):
-                    self?.setState(.reconnecting("служба не запущена, порт занят процессом \(pids.map { String($0) }.joined(separator: ", "))"))
+                    self?.setState(.reconnecting("служба не запущена, порт занят процессом \(pids.map { String($0) }.joined(separator: ", "))"), generation: gen)
                 case .foreign(let pids):
-                    self?.setState(.failed("порт \(localPort) занят чужим процессом \(pids.map { String($0) }.joined(separator: ", ")), служба его не получила"))
+                    self?.setState(.failed("порт \(localPort) занят чужим процессом \(pids.map { String($0) }.joined(separator: ", ")), служба его не получила"), generation: gen)
                 }
                 await kicker.wait(seconds: Self.healthInterval)
             }
@@ -343,7 +353,8 @@ final class TunnelService {
         return task
     }
 
-    private func setState(_ new: State) {
+    private func setState(_ new: State, generation gen: Int? = nil) {
+        if let gen, gen != generation { return }
         state = new
         // A result measured before the interruption says nothing about the restored tunnel.
         if !new.isUp { traffic = .unknown }
@@ -373,7 +384,15 @@ final class TunnelService {
             let agent = agent
             _ = enqueueAgent { () async -> Void in await agent.remove() }
         }
+        fingerprint = nil
+        generation += 1
         teardown()
+    }
+
+    /// Launch with no chain: an installed agent is reported, and the tunnel is not called up just because a port answers.
+    func reconcileWithoutChain() {
+        guard isServiceInstalled else { return }
+        setState(.reconnecting("служба туннеля установлена, но цепочки нет: работа туннеля не подтверждена"))
     }
 
     /// Everything this process holds; an installed service keeps running.
@@ -472,6 +491,35 @@ final class TunnelService {
             if Task.isCancelled { break }
             await report(.reconnecting(failure ?? "соединение потеряно"))
         }
+    }
+}
+
+/// Transport identity of a tunnel. Display name and monitoring settings are not part of it.
+struct TunnelFingerprint: Equatable, Sendable {
+    let chainID: UUID
+    let host: String
+    let port: Int
+    let username: String
+    let hostKey: String?
+    let keyID: UUID?
+    let agentKeyFingerprint: String?
+    let compatibilityMode: Bool
+    let localPort: Int
+    let remotePort: Int
+    let mode: TunnelService.Mode
+
+    init(chainID: UUID, ingress: ServerConfig, localPort: Int, remotePort: Int, mode: TunnelService.Mode) {
+        self.chainID = chainID
+        host = ingress.host
+        port = ingress.port
+        username = ingress.username
+        hostKey = ingress.hostKey
+        keyID = ingress.keyID
+        agentKeyFingerprint = ingress.agentKeyFingerprint
+        compatibilityMode = ingress.compatibilityMode
+        self.localPort = localPort
+        self.remotePort = remotePort
+        self.mode = mode
     }
 }
 

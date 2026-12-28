@@ -135,11 +135,13 @@ final class AppServices {
         let chain = currentChain()
         chainStatus.watch(chain)
         guard let chain else {
-            tunnel.stop()
+            // Embedded tunnel stops with the chain. An installed agent is left running and reported, not killed blindly.
+            if tunnel.state.isRunning, !tunnel.isServiceInstalled { tunnel.stop() }
+            tunnel.reconcileWithoutChain()
             return
         }
         if tunnel.state.isRunning {
-            startTunnel(chain)
+            startTunnel(chain) // no-op when the transport fingerprint did not change
         } else if tunnel.isServiceInstalled, !chain.tunnelAsService {
             tunnel.stop() // «Работать как служба» was switched off while the app did not hold the tunnel
         }
@@ -168,7 +170,10 @@ final class AppServices {
 
     private func startChainOnLaunch() {
         let context = container.mainContext
-        guard let chain = currentChain() else { return }
+        guard let chain = currentChain() else {
+            tunnel.reconcileWithoutChain()
+            return
+        }
         chainStatus.watch(chain)
         let deployer = self.deployer
         Task { await deployer.reconcile(chain) }
