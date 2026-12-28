@@ -40,15 +40,20 @@ final class ChainDeployer {
     @ObservationIgnored private let pool: SSHConnectionPool
     @ObservationIgnored private let components: ComponentStore
     @ObservationIgnored private let store: OperationStore
+    @ObservationIgnored private let pending: PendingCleanupStore
     @ObservationIgnored private var current: DeployOperation?
 
     /// Name of the fallback group on the ingress that rules and the default route point to.
     nonisolated static let egressGroup = "egress"
 
-    init(pool: SSHConnectionPool, components: ComponentStore = ComponentStore(), store: OperationStore = .standard) {
+    init(
+        pool: SSHConnectionPool, components: ComponentStore = ComponentStore(), store: OperationStore = .standard,
+        pending: PendingCleanupStore = .standard
+    ) {
         self.pool = pool
         self.components = components
         self.store = store
+        self.pending = pending
         store.recoverInterrupted()
         operation = store.loadAll().first
     }
@@ -63,7 +68,7 @@ final class ChainDeployer {
     /// - Parameters:
     ///   - proxyURL: value for `PROXY_URL` on egress nodes; nil leaves whatever is there.
     ///   - removeProxy: the user cleared the proxy, so `PROXY_URL` is deleted from the egress nodes.
-    func deploy(_ chain: ChainConfig, proxyURL: String?, removeProxy: Bool = false) async -> Outcome? {
+    func deploy(_ chain: ChainConfig, proxyURL: String?, removeProxy: Bool = false, knownServers: [ServerConfig] = []) async -> Outcome? {
         guard !isRunning else { return nil }
         isRunning = true
         lastError = nil
@@ -142,15 +147,19 @@ final class ChainDeployer {
                 }
             }
 
-            // Egress nodes removed from the chain: drop their links on the ingress (the old egress may be gone,
-            // so its authorized key is left for the user to revoke from that server if it still exists).
+            try await retryPendingCleanup(client: client, servers: knownServers)
+            // Egress nodes removed from the chain: confirm another route, drop the link, revoke only our key.
             let wanted = Set(outcome.linkNames.values)
-            // Links this deploy did not plan stay until the ingress status is known. A failed status read is not "no links".
             let status = try await client.status(on: ingress.server)
-            for link in status.links where !wanted.contains(link.name) {
+            let extras = status.links.filter { !wanted.contains($0.name) }
+            if !extras.isEmpty, !LinkRemoval.alternativeAlive(status.links, keeping: wanted) {
+                throw DeployError.noAlternativeRoute
+            }
+            for link in extras {
                 _ = try await step(ingress.server.name, "Убрать связь \(link.name)", summary: { _ in "удалена" }) {
                     try await client.linkRemove(name: link.name, on: ingress.server)
                 }
+                try await revokeManagedKey(link, servers: knownServers, client: client)
             }
 
             // The first live member of the group carries the traffic, so the group must follow the order in the wizard.
@@ -199,6 +208,52 @@ final class ChainDeployer {
             }
             return nil
         }
+    }
+
+    /// Revokes the managed key on the old egress. An unreachable node stays in pending cleanup.
+    private func revokeManagedKey(_ link: NodeStatus.Link, servers: [ServerConfig], client: RulesdClient) async throws {
+        guard let server = servers.first(where: { $0.host == link.host && $0.port == link.port }) else {
+            try rememberPending(PendingCleanup(linkName: link.name, host: link.host, port: link.port, serverName: link.host))
+            throw DeployError.pendingCleanup(link.host)
+        }
+        do {
+            let status = try await client.status(on: server)
+            guard LinkRemoval.ownsManagedKey(authorized: status.authorized, linkName: link.name) else { return }
+            _ = try await step(server.name, "Отозвать ключ \(link.name)", summary: { _ in "отозван" }) {
+                try await client.linkRevoke(name: link.name, on: server)
+            }
+        } catch let error as DeployError {
+            throw error
+        } catch {
+            try rememberPending(PendingCleanup(linkName: link.name, host: link.host, port: link.port, serverName: server.name))
+            throw DeployError.pendingCleanup(server.name)
+        }
+    }
+
+    private func retryPendingCleanup(client: RulesdClient, servers: [ServerConfig]) async throws {
+        var left: [PendingCleanup] = []
+        for item in pending.load() {
+            guard let server = servers.first(where: { $0.host == item.host && $0.port == item.port }) else {
+                left.append(item)
+                continue
+            }
+            do {
+                let status = try await client.status(on: server)
+                if LinkRemoval.ownsManagedKey(authorized: status.authorized, linkName: item.linkName) {
+                    _ = try await client.linkRevoke(name: item.linkName, on: server)
+                }
+            } catch {
+                left.append(item)
+            }
+        }
+        try pending.save(left)
+        if !left.isEmpty { throw DeployError.pendingCleanup(left.map(\.serverName).joined(separator: ", ")) }
+    }
+
+    private func rememberPending(_ item: PendingCleanup) throws {
+        var items = pending.load().filter { $0.id != item.id }
+        items.append(item)
+        try pending.save(items)
     }
 
     /// Called on launch: an interrupted deploy is compared with the servers. It is not resumed automatically.
@@ -425,6 +480,8 @@ enum DeployError: LocalizedError {
     case noEgress
     case noHostKey(String)
     case linkDown(String)
+    case noAlternativeRoute
+    case pendingCleanup(String)
     case proxyInUse(String)
 
     var errorDescription: String? {
@@ -434,6 +491,8 @@ enum DeployError: LocalizedError {
         case .noHostKey(let name): "Для \(name) не известен ключ сервера: подключитесь к нему один раз и подтвердите ключ"
         case .proxyInUse(let name): "Прокси на \(name) не удалён: правила этого узла ещё направляют трафик через него. Измените правила egress и повторите установку."
         case .linkDown(let name): "Связь \(name) создана, но порт на ingress не открылся: смотрите журнал selfvpn-link@\(name)"
+        case .noAlternativeRoute: "Связь не снята: нет другого живого egress, через который пойдёт трафик"
+        case .pendingCleanup(let name): "Узел \(name) недоступен: его управляемый ключ ещё не отозван, запись сохранена до следующей установки"
         }
     }
 }

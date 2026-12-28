@@ -330,6 +330,26 @@ final class ChainLogicTests: XCTestCase {
         XCTAssertFalse(text.contains("установка завершена"))
     }
 
+    func testLinkRemovalNeedsALiveAlternativeAndOnlyOurKey() throws {
+        let links = [
+            NodeStatus.Link(name: "egress-1", host: "192.0.2.2", port: 22, user: "selfvpn-link", localPort: 16001,
+                            remotePort: 1080, unit: "active", listening: true, inNode: true, alive: true, delayMS: 10),
+            NodeStatus.Link(name: "egress-2", host: "192.0.2.3", port: 22, user: "selfvpn-link", localPort: 16002,
+                            remotePort: 1080, unit: "active", listening: true, inNode: true, alive: false, delayMS: 0),
+        ]
+        XCTAssertTrue(LinkRemoval.alternativeAlive(links, keeping: ["egress-1"]))
+        XCTAssertFalse(LinkRemoval.alternativeAlive(links, keeping: ["egress-2"]))
+        XCTAssertTrue(LinkRemoval.ownsManagedKey(authorized: ["egress-2"], linkName: "egress-2"))
+        XCTAssertFalse(LinkRemoval.ownsManagedKey(authorized: ["egress-1"], linkName: "egress-2"))
+
+        let directory = FileManager.default.temporaryDirectory.appending(path: "pending-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = PendingCleanupStore(url: directory.appending(path: "pending.json"))
+        let item = PendingCleanup(linkName: "egress-2", host: "192.0.2.3", port: 22, serverName: "old")
+        try store.save([item])
+        XCTAssertEqual(store.load(), [item])
+    }
+
     func testEgressCheckComparesAddressesNotStrings() {
         XCTAssertEqual(TrafficProbe.EgressCheck.evaluate(observed: "203.0.113.10", expected: nil), .unchecked)
         XCTAssertEqual(TrafficProbe.EgressCheck.evaluate(observed: "203.0.113.10", expected: ""), .unchecked)

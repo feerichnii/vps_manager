@@ -160,6 +160,18 @@ func TestLinkAuthorizeRevoke(t *testing.T) {
 	if !strings.Contains(out, `"changed": false`) || !strings.Contains(out, `"sessions_dropped": false`) {
 		t.Errorf("повторный revoke: %s", out)
 	}
+
+	// Чужой ключ без метки link:<имя> revoke не трогает.
+	ak, _ = os.ReadFile(p.AuthorizedKeys())
+	foreign := edKey(7) + " someone@else\n"
+	writeFile(t, p.AuthorizedKeys(), string(ak)+foreign, 0o600)
+	if code, out := run(t, e.root, "link", "revoke", "--name", "egress-2"); code != 0 {
+		t.Fatal(out)
+	}
+	ak, _ = os.ReadFile(p.AuthorizedKeys())
+	if strings.Contains(string(ak), "link:egress-2") || !strings.Contains(string(ak), "someone@else") {
+		t.Fatalf("revoke задел чужой ключ: %q", ak)
+	}
 }
 
 func TestLinkAuthorizeRejects(t *testing.T) {

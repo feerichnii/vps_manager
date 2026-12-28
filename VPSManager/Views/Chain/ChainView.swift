@@ -352,7 +352,7 @@ struct ChainView: View {
         }
         Task {
             guard let outcome = await services.deployer.deploy(
-                config, proxyURL: plan.proxyURL, removeProxy: plan.removeProxy
+                config, proxyURL: plan.proxyURL, removeProxy: plan.removeProxy, knownServers: servers.map(\.config)
             ) else { return }
             // An outcome means every egress node confirmed the removal; on any failure the intent stays.
             if plan.removeProxy { services.proxySecrets.finishRemoval(for: config.id) }

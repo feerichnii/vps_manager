@@ -102,6 +102,48 @@ enum RecoveryPlan {
     }
 }
 
+/// An egress removed from the chain whose managed key could not be revoked yet. The server identity stays here
+/// until cleanup succeeds, even though the node is no longer in the chain.
+struct PendingCleanup: Codable, Equatable, Sendable, Identifiable {
+    var id: String { linkName + "@" + host + ":" + String(port) }
+    var linkName: String
+    var host: String
+    var port: Int
+    var serverName: String
+}
+
+struct PendingCleanupStore {
+    let url: URL
+
+    static var standard: PendingCleanupStore {
+        let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+        return PendingCleanupStore(url: support.appending(path: "VPSManager/pending-cleanup.json"))
+    }
+
+    func load() -> [PendingCleanup] {
+        guard let data = try? Data(contentsOf: url) else { return [] }
+        return (try? JSONDecoder().decode([PendingCleanup].self, from: data)) ?? []
+    }
+
+    func save(_ items: [PendingCleanup]) throws {
+        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        let data = try JSONEncoder().encode(items)
+        try data.write(to: url, options: [.atomic])
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path(percentEncoded: false))
+    }
+}
+
+/// What removing a link will touch. A key is revoked only when the egress lists that link name as authorized.
+enum LinkRemoval {
+    static func alternativeAlive(_ links: [NodeStatus.Link], keeping wanted: Set<String>) -> Bool {
+        links.contains { wanted.contains($0.name) && $0.alive == true }
+    }
+
+    static func ownsManagedKey(authorized: [String], linkName: String) -> Bool {
+        authorized.contains(linkName)
+    }
+}
+
 /// Keeps the most recent deploy journals as one JSON file each under Application Support.
 struct OperationStore {
     let directory: URL
