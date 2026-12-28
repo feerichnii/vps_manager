@@ -36,6 +36,7 @@ make run
 ## Документация
 
 - [Модель угроз](docs/THREAT_MODEL.md), [архитектура](docs/ARCHITECTURE.md), [требования к серверу](docs/SERVER_REQUIREMENTS.md), [восстановление доступа](docs/RECOVERY.md), [журнал изменений](CHANGELOG.md).
+- Приёмка на отдельном стенде и canary не выполнены: см. раздел «Приёмка» в [RECOVERY.md](docs/RECOVERY.md).
 - Лицензия: [MIT](LICENSE). Сторонние компоненты: [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
 
 ## Замечания
