@@ -3,5 +3,8 @@
   "rulesd": "0.3.0",
   "mihomo": "",
   "installed": false,
-  "role": ""
+  "role": "",
+  "features": [
+    "operation_id"
+  ]
 }

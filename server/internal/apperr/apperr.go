@@ -23,6 +23,13 @@ const (
 	Timeout = "timeout"
 	// RecoveryRequired — автоматический откат не удался, нужен ручной разбор (docs/RECOVERY.md).
 	RecoveryRequired = "recovery_required"
+	// Interrupted — операция прервана (kill, reboot) и закрыта следующей под блокировкой:
+	// прежнее состояние возвращено или ничего не менялось.
+	Interrupted = "interrupted"
+	// OperationConflict — ID операции уже занят операцией другого вида или с другими параметрами.
+	OperationConflict = "operation_conflict"
+	// OperationNotFound — сервер не знает операцию с таким ID: она не начиналась или давно удалена.
+	OperationNotFound = "operation_not_found"
 )
 
 type Error struct {

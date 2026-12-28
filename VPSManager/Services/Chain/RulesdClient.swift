@@ -27,6 +27,12 @@ enum RulesdError: LocalizedError, Equatable {
         case timeout
         /// Automatic rollback failed; a person has to look (docs/RECOVERY.md).
         case recoveryRequired = "recovery_required"
+        /// The operation was cut off (kill, reboot) and closed later; the previous state is back.
+        case interrupted
+        /// The operation ID is already taken by an operation of another kind or with other parameters.
+        case operationConflict = "operation_conflict"
+        /// The server has no operation with this ID: it never started or was pruned long ago.
+        case operationNotFound = "operation_not_found"
     }
 
     var kind: Kind? { code.flatMap(Kind.init(rawValue:)) }
@@ -80,6 +86,9 @@ struct RulesdClient: Sendable {
     static let mutationTimeout: TimeInterval = 90
     /// link add also probes the new link over SSH.
     static let linkAddTimeout: TimeInterval = mutationTimeout + 40
+    /// After a lost answer the client asks `operation ID` this long, with pauses 1, 2, 4, 8, 8… s. It never resends the mutation.
+    static let operationPollBudget: TimeInterval = 90
+    static let operationFeature = "operation_id"
 
     let pool: SSHConnectionPool
     var uploader: RemoteUploader { RemoteUploader(pool: pool) }
@@ -132,7 +141,7 @@ struct RulesdClient: Sendable {
     }
 
     func apply(on server: ServerConfig) async throws -> ApplyResult {
-        try await call(["apply"], on: server, timeout: Self.applyTimeout, mutating: true)
+        try await tracked(["apply"], on: server)
     }
 
     func history(on server: ServerConfig) async throws -> HistoryList {
@@ -140,7 +149,73 @@ struct RulesdClient: Sendable {
     }
 
     func rollback(to id: String, on server: ServerConfig) async throws -> ApplyResult {
-        try await call(["rollback", id], on: server, timeout: Self.applyTimeout, mutating: true)
+        try await tracked(["rollback", id], on: server)
+    }
+
+    /// Status of an operation started with an ID. Read-only: safe to ask while the operation is still running.
+    func operation(_ id: String, on server: ServerConfig) async throws -> OperationStatusResponse {
+        try await call(["operation", id], on: server, timeout: 30)
+    }
+
+    /// apply/rollback with a client ID when the server supports it. A lost answer is resolved by asking the status
+    /// with bounded backoff, never by sending the mutation again. An older server gets the plain call.
+    private func tracked(_ arguments: [String], on server: ServerConfig) async throws -> ApplyResult {
+        guard let version = try? await version(on: server), version.supports(Self.operationFeature) else {
+            return try await call(arguments, on: server, timeout: Self.applyTimeout, mutating: true)
+        }
+        let id = Self.newOperationID()
+        do {
+            return try await call(arguments + ["--operation-id", id], on: server, timeout: Self.applyTimeout, mutating: true)
+        } catch let error as RulesdError where error.kind == .timeout {
+            return try await resolve(id, on: server, cause: error)
+        }
+    }
+
+    /// Polls the status until the operation finishes or the budget runs out. Anything short of a definite
+    /// committed / rolled back / recovery required stays the original "unknown" error.
+    private func resolve(_ id: String, on server: ServerConfig, cause: RulesdError) async throws -> ApplyResult {
+        let deadline = Date().addingTimeInterval(Self.operationPollBudget)
+        var pause: UInt64 = 1
+        var seen: OperationStatus?
+        while Date() < deadline {
+            try await Task.sleep(nanoseconds: pause * 1_000_000_000)
+            pause = min(pause * 2, 8)
+            guard let status = try? await operation(id, on: server) else { continue }
+            seen = status.operation
+            guard status.operation.finished else { continue }
+            switch status.operation.outcome {
+            case .committed:
+                if let result = status.operation.result { return result }
+            case .rolledBack:
+                let failure = status.operation.error
+                throw RulesdError.server(
+                    code: failure?.code ?? RulesdError.Kind.interrupted.rawValue,
+                    message: failure?.message ?? "Операция откатилась",
+                    detail: "операция \(id)"
+                )
+            case .recoveryRequired:
+                throw RulesdError.server(
+                    code: RulesdError.Kind.recoveryRequired.rawValue,
+                    message: status.operation.error?.message ?? "Автоматический откат не удался",
+                    detail: "операция \(id)"
+                )
+            case .unknown:
+                break
+            }
+            break
+        }
+        let phase = seen.map { "фаза \($0.phase)" } ?? "сервер не знает операцию \(id)"
+        throw RulesdError.server(code: RulesdError.Kind.timeout.rawValue, message: "Результат операции неизвестен (\(phase))", detail: cause.errorDescription)
+    }
+
+    /// Same shape as the server's IDs: op-<UTC time>-<12 hex>.
+    static func newOperationID(now: Date = Date()) -> String {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.timeZone = TimeZone(secondsFromGMT: 0)
+        formatter.dateFormat = "yyyyMMdd'T'HHmmss.SSS'Z'"
+        let hex = (0..<6).map { _ in String(format: "%02x", UInt8.random(in: .min ... .max)) }.joined()
+        return "op-\(formatter.string(from: now))-\(hex)"
     }
 
     func status(on server: ServerConfig) async throws -> NodeStatus {

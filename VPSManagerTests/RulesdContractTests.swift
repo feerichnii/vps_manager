@@ -302,6 +302,37 @@ final class RulesdContractTests: XCTestCase {
         XCTAssertTrue(why.contains("восстановление"), why)
     }
 
+    // MARK: - Operation status (T12)
+
+    func testOperationStatusTellsCommittedFromRolledBack() throws {
+        XCTAssertTrue(try decode(RulesdVersion.self, "version_installed").supports(RulesdClient.operationFeature))
+        let legacy = try decodeText(RulesdVersion.self, #"{"api":1,"rulesd":"0.3.0","mihomo":"","installed":true,"role":"ingress"}"#)
+        XCTAssertFalse(legacy.supports(RulesdClient.operationFeature), "older server: no IDs, no status query")
+
+        let done = try decode(OperationStatusResponse.self, "operation")
+        XCTAssertEqual(done.operation.outcome, .committed)
+        XCTAssertTrue(done.operation.finished)
+        XCTAssertFalse(done.running)
+        XCTAssertEqual(done.operation.result?.runtimeState, .healthy)
+        XCTAssertEqual(done.operation.result?.operationID, "<operation-id>")
+
+        func phase(_ phase: String, finished: Bool) throws -> OperationStatus {
+            try decodeText(OperationStatusResponse.self, """
+            {"operation":{"id":"op-x","kind":"apply","phase":"\(phase)","finished":\(finished),
+             "started_at":"t","updated_at":"t"},"running":false}
+            """).operation
+        }
+        XCTAssertEqual(try phase("rolled_back", finished: true).outcome, .rolledBack)
+        XCTAssertEqual(try phase("rejected", finished: true).outcome, .rolledBack)
+        XCTAssertEqual(try phase("recovery_required", finished: false).outcome, .recoveryRequired)
+        XCTAssertEqual(try phase("restarted", finished: false).outcome, .unknown)
+        XCTAssertEqual(try phase("a_future_phase", finished: true).outcome, .unknown, "an unknown phase is not success")
+
+        let id = RulesdClient.newOperationID()
+        XCTAssertNotNil(id.range(of: #"^op-\d{8}T\d{6}\.\d{3}Z-[0-9a-f]{12}$"#, options: .regularExpression), id)
+        XCTAssertNotEqual(id, RulesdClient.newOperationID())
+    }
+
     func testCommandQuotesEveryArgument() {
         let command = RulesdClient.command(["route", "a'b.example"])
         XCTAssertTrue(command.contains("'/usr/local/bin/rulesd' 'route' 'a'\\''b.example' '--json'"), command)

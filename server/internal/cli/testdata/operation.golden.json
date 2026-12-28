@@ -1,0 +1,22 @@
+{
+  "operation": {
+    "id": "<operation-id>",
+    "kind": "apply",
+    "phase": "committed",
+    "finished": true,
+    "result": {
+      "revision": "sha256:<hex>",
+      "node_revision": "sha256:<hex>",
+      "changed": true,
+      "history_id": "<history-id>",
+      "warnings": [],
+      "operation_id": "<operation-id>",
+      "runtime_state": "healthy",
+      "config_changed": true,
+      "runtime_repaired": false
+    },
+    "started_at": "<time>",
+    "updated_at": "<time>"
+  },
+  "running": false
+}

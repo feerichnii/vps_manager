@@ -181,6 +181,8 @@ func dispatch(ctx *Context, cmd string, args []string) (any, error) {
 		return cmdHistory(ctx, args)
 	case "rollback":
 		return cmdRollback(ctx, args)
+	case "operation":
+		return cmdOperation(ctx, args)
 	case "doctor":
 		return cmdDoctor(ctx, args)
 	case "link":
@@ -218,9 +220,10 @@ const usageText = `rulesd <команда> [--json]
   rules show | rules replace --file F --if-revision REV
   route HOST_OR_IP[:PORT]
   diff
-  apply
+  apply [--restart] [--operation-id OP]
   history
-  rollback ID
+  rollback [--operation-id OP] ID
+  operation OP
   doctor
   install --role ingress|egress --release-dir DIR [--socks-port N]
   uninstall [--purge]

@@ -2,6 +2,7 @@ package cli
 
 import (
 	"context"
+	"fmt"
 	"os"
 
 	"github.com/feerichnii/vps_manager/server/internal/apperr"
@@ -74,21 +75,33 @@ func readinessSpec(n *node.Node, secret string) readiness.Spec {
 
 // cmdApply применяет желаемое состояние. Тот же конфиг при готовом mihomo — no-op без перезапуска;
 // mihomo не работает — перезапуск с тем же конфигом (runtime_repaired). --restart перезапускает всегда.
+// --operation-id — ID от клиента: по нему спрашивают статус (operation ID), его повтор не выполняет apply снова.
 func cmdApply(ctx *Context, args []string) (any, error) {
 	fs := newFlags("apply")
 	restart := fs.Bool("restart", false, "перезапустить mihomo, даже если конфиг не изменился")
+	opID := fs.String("operation-id", "", "ID операции от клиента")
 	if err := fs.Parse(args); err != nil || fs.NArg() != 0 {
-		return nil, usageError{"apply [--restart]"}
+		return nil, usageError{"apply [--restart] [--operation-id OP]"}
+	}
+	if err := validOperationFlag(*opID); err != nil {
+		return nil, err
 	}
 	unlock, err := ctx.lockForRepair()
 	if err != nil {
 		return nil, err
 	}
 	defer unlock()
-	return applyLocked(ctx, *restart)
+	req := apply.Request{ID: *opID, Kind: "apply", Params: fmt.Sprintf("restart=%t", *restart)}
+	return ctx.runRequest(req, func(t *apply.Ticket) (any, error) {
+		return applyTicket(ctx, *restart, t)
+	})
 }
 
 func applyLocked(ctx *Context, restart bool) (*apply.Result, error) {
+	return applyTicket(ctx, restart, nil)
+}
+
+func applyTicket(ctx *Context, restart bool, t *apply.Ticket) (*apply.Result, error) {
 	n, err := loadNode(ctx)
 	if err != nil {
 		return nil, err
@@ -101,7 +114,7 @@ func applyLocked(ctx *Context, restart bool) (*apply.Result, error) {
 	if err != nil {
 		return nil, err
 	}
-	cfg.Force = restart
+	cfg.Force, cfg.Ticket = restart, t
 	return apply.Apply(cfg, n, f)
 }
 
@@ -148,16 +161,27 @@ type rollbackResult struct {
 // правил (rules.yaml), а не узла: node.yaml и секреты остаются текущими. Если применение не
 // удалось, rules.yaml остаётся таким, каким был, а runtime откатывает транзакция apply.
 func cmdRollback(ctx *Context, args []string) (any, error) {
-	if len(args) != 1 {
-		return nil, usageError{"rollback ID"}
+	fs := newFlags("rollback")
+	opID := fs.String("operation-id", "", "ID операции от клиента")
+	if err := fs.Parse(args); err != nil || fs.NArg() != 1 {
+		return nil, usageError{"rollback [--operation-id OP] ID"}
 	}
-	id := args[0]
+	if err := validOperationFlag(*opID); err != nil {
+		return nil, err
+	}
+	id := fs.Arg(0)
 	unlock, err := ctx.lockForRepair()
 	if err != nil {
 		return nil, err
 	}
 	defer unlock()
+	req := apply.Request{ID: *opID, Kind: "rollback", Params: "history=" + id}
+	return ctx.runRequest(req, func(t *apply.Ticket) (any, error) {
+		return rollbackTicket(ctx, id, t)
+	})
+}
 
+func rollbackTicket(ctx *Context, id string, t *apply.Ticket) (any, error) {
 	n, err := loadNode(ctx)
 	if err != nil {
 		return nil, err
@@ -179,7 +203,7 @@ func cmdRollback(ctx *Context, args []string) (any, error) {
 	if err := rules.Save(ctx.Paths.Rules(), f, n.Names()); err != nil {
 		return nil, apperr.Wrap(apperr.Internal, "не удалось записать rules.yaml", err)
 	}
-	res, err := applyLocked(ctx, false)
+	res, err := applyTicket(ctx, false, t)
 	if err != nil {
 		if rerr := restoreRules(ctx, old); rerr != nil {
 			return nil, rulesNotRestored(err, rerr)

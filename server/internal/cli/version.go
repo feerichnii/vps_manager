@@ -14,12 +14,14 @@ type versionResult struct {
 	Mihomo    string `json:"mihomo"`
 	Installed bool   `json:"installed"`
 	Role      string `json:"role"`
+	// Features — аддитивные возможности в рамках api: клиент включает их, только если сервер их назвал.
+	Features []string `json:"features"`
 }
 
 var mihomoVer = regexp.MustCompile(`\bv\d+\.\d+\.\d+\S*`)
 
 func cmdVersion(ctx *Context, _ []string) (any, error) {
-	res := versionResult{API: APIVersion, Rulesd: ctx.Env.Version}
+	res := versionResult{API: APIVersion, Rulesd: ctx.Env.Version, Features: []string{featureOperationID}}
 	if _, err := os.Lstat(ctx.Paths.Current()); err == nil {
 		res.Installed = true
 	}

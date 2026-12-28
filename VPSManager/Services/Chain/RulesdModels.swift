@@ -10,6 +10,10 @@ struct RulesdVersion: Decodable, Sendable, Equatable {
     let mihomo: String
     let installed: Bool
     let role: String
+    /// Additive capabilities within api 1. nil on an older server.
+    let features: [String]?
+
+    func supports(_ feature: String) -> Bool { features?.contains(feature) == true }
 }
 
 enum RuleMatch: String, Codable, CaseIterable, Sendable {
@@ -430,6 +434,53 @@ struct DoctorReport: Decodable, Sendable, Equatable {
 
     let ok: Bool
     let checks: [Check]
+}
+
+/// `rulesd operation ID`: the journal of one apply/rollback. `result` is present only when committed.
+struct OperationStatusResponse: Decodable, Sendable {
+    let operation: OperationStatus
+    /// The node lock is held: an unfinished operation is probably still running.
+    let running: Bool
+}
+
+struct OperationStatus: Decodable, Sendable {
+    struct Failure: Decodable, Sendable, Equatable {
+        let code: String
+        let message: String
+    }
+
+    let id: String
+    let kind: String
+    let phase: String
+    let finished: Bool
+    let problem: String?
+    let error: Failure?
+    let result: ApplyResult?
+    let startedAt: String
+    let updatedAt: String
+
+    enum CodingKeys: String, CodingKey {
+        case id, kind, phase, finished, problem, error, result
+        case startedAt = "started_at"
+        case updatedAt = "updated_at"
+    }
+
+    /// What the client tells the user. Unknown covers an operation that has not finished yet and phases this build does not know.
+    enum Outcome: Equatable {
+        case committed
+        case rolledBack
+        case recoveryRequired
+        case unknown
+    }
+
+    var outcome: Outcome {
+        switch phase {
+        case "committed": .committed
+        case "rolled_back", "rejected": .rolledBack
+        case "recovery_required": .recoveryRequired
+        default: .unknown
+        }
+    }
 }
 
 /// `{"error": {...}}` from rulesd.

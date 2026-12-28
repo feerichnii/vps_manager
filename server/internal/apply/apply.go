@@ -4,6 +4,7 @@ package apply
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -60,6 +61,8 @@ type Config struct {
 
 	// OpsDir — журналы операций (root-only); пусто — без журнала и восстановления после обрыва.
 	OpsDir string
+	// Ticket — запись операции клиента (Accept): журнал ведётся в ней, а не в новой.
+	Ticket *Ticket
 
 	Now func() time.Time
 }
@@ -113,6 +116,7 @@ func Apply(cfg Config, n *node.Node, f *rules.File) (*Result, error) {
 	rev, _ := rules.Revision(f)
 	nodeRev, _ := n.Revision()
 	res := &Result{Revision: rev, NodeRevision: nodeRev, Warnings: []string{}}
+	res.OperationID = cfg.Ticket.ID()
 
 	// Прежний конфиг — до любой мутации: без него нечем откатиться. Нет файла — первый apply;
 	// любая другая ошибка (EACCES, EIO) — состояние неизвестно, runtime не трогаем.
@@ -171,11 +175,21 @@ func Apply(cfg Config, n *node.Node, f *rules.File) (*Result, error) {
 	}
 
 	var op *opLog
-	if cfg.OpsDir != "" {
-		if op, err = begin(cfg.OpsDir, cfg.now, prev, hadPrev, wasRunning, render.SecretsGeneration(cfgYAML)); err != nil {
-			return nil, apperr.Wrap(apperr.Permission, "не удалось записать журнал операции, ничего не изменено", err)
-		}
+	gen := render.SecretsGeneration(cfgYAML)
+	switch {
+	case cfg.Ticket != nil:
+		op = cfg.Ticket.op
+		err = op.prepare(prev, hadPrev, wasRunning, gen)
+	case cfg.OpsDir != "":
+		op, err = begin(cfg.OpsDir, cfg.now, prev, hadPrev, wasRunning, gen)
+	}
+	if err != nil {
+		return nil, apperr.Wrap(apperr.Permission, "не удалось записать журнал операции, ничего не изменено", err).WithOperation(res.OperationID)
+	}
+	if op != nil {
 		res.OperationID = op.j.ID
+		// Ответ, задуманный до мутации: его отдаст статус, если операцию закроет reconcile после обрыва.
+		op.j.Result, _ = json.Marshal(res)
 	}
 	// Фаза не записалась — не повод останавливаться: reconcile сверяет диск со снимком сам.
 	phase := func(p Phase, problem string) {
@@ -186,8 +200,9 @@ func Apply(cfg Config, n *node.Node, f *rules.File) (*Result, error) {
 
 	if err := staged.Commit(); err != nil {
 		if !fsutil.Replaced(err) {
-			phase(PhaseRolledBack, "конфиг не заменён")
-			return nil, apperr.Wrap(apperr.Permission, "не удалось заменить конфиг", err).WithOperation(res.OperationID)
+			e := apperr.Wrap(apperr.Permission, "не удалось заменить конфиг", err).WithOperation(res.OperationID)
+			_ = op.fail(PhaseRolledBack, e, "конфиг не заменён")
+			return nil, e
 		}
 		res.Warnings = append(res.Warnings, err.Error())
 	}
@@ -209,6 +224,9 @@ func Apply(cfg Config, n *node.Node, f *rules.File) (*Result, error) {
 			res.HistoryID = id
 		}
 	}
+	if op != nil {
+		op.j.Result, _ = json.Marshal(res)
+	}
 	phase(PhaseCommitted, "")
 	if op != nil {
 		ops, _ := openOps(cfg.OpsDir, cfg.now)
@@ -227,7 +245,7 @@ func (cfg Config) stuck() bool {
 		return false
 	}
 	ops, err := openOps(cfg.OpsDir, cfg.now)
-	return err != nil || len(unfinished(ops, "")) > 0
+	return err != nil || len(unfinished(ops, cfg.Ticket.ID())) > 0
 }
 
 // probe — одна проверка runtime по конфигу; «запускается» дожидается вердикта.
@@ -373,16 +391,17 @@ func (cfg Config) rollback(op *opLog, prev []byte, hadPrev, wasRunning bool, cau
 		id = op.j.ID
 	}
 	if err := cfg.restore(prev, hadPrev, wasRunning); err != nil {
-		_ = op.set(PhaseRecoveryRequired, cause.Error()+"; откат: "+err.Error())
-		return apperr.New(apperr.ReloadFailedDown, "reload упал, и вернуть прежнее состояние не удалось — mihomo может быть остановлен").
-			WithDetail(cause.Error() + "; откат: " + err.Error()).WithOperation(id)
+		e := apperr.New(apperr.ReloadFailedDown, "reload упал, и вернуть прежнее состояние не удалось — mihomo может быть остановлен")
+		_ = op.fail(PhaseRecoveryRequired, e, cause.Error()+"; откат: "+err.Error())
+		return e.WithDetail(cause.Error() + "; откат: " + err.Error()).WithOperation(id)
 	}
-	_ = op.set(PhaseRolledBack, cause.Error())
 	msg := "reload упал, прежний конфиг возвращён и перезагружен"
 	if !wasRunning {
 		msg = "reload упал, прежнее состояние возвращено: служба остановлена, как и была"
 	}
-	return apperr.New(apperr.ReloadFailedRolledBack, msg).WithDetail(cause.Error()).WithOperation(id)
+	e := apperr.New(apperr.ReloadFailedRolledBack, msg)
+	_ = op.fail(PhaseRolledBack, e, cause.Error())
+	return e.WithDetail(cause.Error()).WithOperation(id)
 }
 
 // ErrCheckTimeout — `mihomo -t` не уложился в срок и убит вместе с дочерними процессами.

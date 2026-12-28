@@ -50,5 +50,8 @@ final class RulesdDeadlineTests: XCTestCase {
         XCTAssertGreaterThan(RulesdClient.installTimeout, RulesdClient.applyTimeout)
         XCTAssertGreaterThan(RulesdClient.mutationTimeout, lock + recovery)
         XCTAssertGreaterThan(RulesdClient.linkAddTimeout, RulesdClient.mutationTimeout)
+        // T12: after the answer is lost, polling is bounded and never resends the mutation.
+        XCTAssertGreaterThan(RulesdClient.operationPollBudget, lock + recovery)
+        XCTAssertLessThanOrEqual(RulesdClient.operationPollBudget, RulesdClient.applyTimeout)
     }
 }
