@@ -189,6 +189,40 @@ enum PasswordAuthHardening {
         CONN="user=$ME,host=$1,addr=$1,laddr=$3,lport=$4"
         effective() { $SUDO "$SSHD" -T -C "$CONN" 2>/dev/null; }
         value() { printf '%s\n' "$1" | awk -v k="$2" 'tolower($1)==k {print tolower($2); exit}'; }
+        arm_watchdog() {
+          $SUDO tee "$OP/watchdog.sh" >/dev/null <<'VPSMANAGER_WATCHDOG'
+        SUDO=""
+        \#(commonShell(paths: paths))
+        OP=\#(shellQuote(op))
+        touch "$OP/watchdog.started" 2>/dev/null || exit 1
+        PID="$(cat "$OP/pid" 2>/dev/null || true)"
+        while [ -n "$PID" ] && kill -0 "$PID" 2>/dev/null; do sleep 1; done
+        sleep \#(seconds)
+        mkdir "$OP/decided" 2>/dev/null || exit 0
+        if restore_files "$OP" && "$SSHD" -t >/dev/null 2>&1 && reload_sshd; then
+          touch "$OP/restored"
+          release_lock "$OP"
+        else
+          touch "$OP/recovery_required"
+        fi
+        VPSMANAGER_WATCHDOG
+          if command -v systemd-run >/dev/null 2>&1 &&
+             $SUDO systemd-run --unit="vpsmanager-hardening-$ID" --collect --quiet /bin/sh "$OP/watchdog.sh" >/dev/null 2>&1; then
+            WATCHDOG=systemd-run
+          elif command -v setsid >/dev/null 2>&1; then
+            $SUDO setsid nohup /bin/sh "$OP/watchdog.sh" </dev/null >/dev/null 2>&1 &
+            WATCHDOG=setsid
+          else
+            fail 25 "NO_WATCHDOG"
+          fi
+          i=0
+          while [ $i -lt 5 ]; do
+            $SUDO test -f "$OP/watchdog.started" && return 0
+            sleep 1
+            i=$((i + 1))
+          done
+          fail 25 "NO_WATCHDOG_START"
+        }
 
         # No rollback timer, no change.
         command -v systemd-run >/dev/null 2>&1 || command -v setsid >/dev/null 2>&1 || fail 25 "NO_WATCHDOG"
@@ -233,6 +267,7 @@ enum PasswordAuthHardening {
         printf '%s\n' "$ID" | $SUDO tee "$LOCK/op" >/dev/null
 
         $SUDO mkdir -m 700 "$OP"
+        printf '%s\n' "$$" | $SUDO tee "$OP/pid" >/dev/null
         $SUDO cp -p "$CFG" "$OP/sshd_config"
         if $SUDO test -e "$DROPIN"; then $SUDO cp -p "$DROPIN" "$OP/dropin"; else $SUDO touch "$OP/dropin.absent"; fi
         BACKUP="$CFG.vpsmanager-$(date +%Y%m%d%H%M%S).bak"
@@ -270,6 +305,9 @@ enum PasswordAuthHardening {
           DIRECTIVES="$DIRECTIVES
         PermitRootLogin $ROOT"
         fi
+
+        # Rollback timer is armed before the first config mutation: a killed session still has server-side recovery.
+        arm_watchdog
 
         # New content goes to a temp file next to the target (same filesystem), then an atomic rename.
         if [ "$MODE" = dropin ]; then
@@ -309,30 +347,6 @@ enum PasswordAuthHardening {
           esac
         fi
         [ -z "$BAD" ] || fail 23 "EFFECTIVE_NOT_DISABLED:$BAD"
-
-        # Rollback timer, armed before reload. It survives the SSH session; commit cancels it.
-        $SUDO tee "$OP/watchdog.sh" >/dev/null <<'VPSMANAGER_WATCHDOG'
-        SUDO=""
-        \#(commonShell(paths: paths))
-        OP=\#(shellQuote(op))
-        sleep \#(seconds)
-        mkdir "$OP/decided" 2>/dev/null || exit 0
-        if restore_files "$OP" && "$SSHD" -t >/dev/null 2>&1 && reload_sshd; then
-          touch "$OP/restored"
-          release_lock "$OP"
-        else
-          touch "$OP/recovery_required"
-        fi
-        VPSMANAGER_WATCHDOG
-        if command -v systemd-run >/dev/null 2>&1 &&
-           $SUDO systemd-run --unit="vpsmanager-hardening-$ID" --collect --quiet /bin/sh "$OP/watchdog.sh" >/dev/null 2>&1; then
-          WATCHDOG=systemd-run
-        elif command -v setsid >/dev/null 2>&1; then
-          $SUDO setsid nohup /bin/sh "$OP/watchdog.sh" </dev/null >/dev/null 2>&1 &
-          WATCHDOG=setsid
-        else
-          fail 25 "NO_WATCHDOG"
-        fi
 
         RELOAD_TRIED=1
         reload_sshd || fail 22 "RELOAD_FAILED"

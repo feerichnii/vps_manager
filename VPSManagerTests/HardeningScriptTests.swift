@@ -52,6 +52,7 @@ final class FakeSSHHost {
         echo "systemd-run $*" >> "$FAKE_LOG"
         [ "$FAKE_SYSTEMD_RUN_FAIL" = "1" ] && exit 1
         while [ $# -gt 0 ]; do case "$1" in --*) shift ;; *) break ;; esac; done
+        [ "$FAKE_SYSTEMD_RUN_NO_START" = "1" ] && exit 0
         nohup "$@" </dev/null >/dev/null 2>&1 &
         exit 0
         """)
@@ -555,6 +556,16 @@ final class HardeningScriptTests: XCTestCase {
         waitUntil { fallback.calls.contains("setsid nohup /bin/sh") }
         XCTAssertTrue(fallback.calls.contains("setsid nohup /bin/sh"), fallback.calls)
         XCTAssertTrue(result.out.contains("watchdog=setsid"))
+    }
+
+    func testWatchdogMustStartBeforeConfigMutation() throws {
+        let host = try standardHost()
+        let original = host.configText
+        let result = try host.run(script(host), env: ["FAKE_SYSTEMD_RUN_NO_START": "1"])
+        XCTAssertEqual(result.status, 25, result.err)
+        XCTAssertTrue(result.err.contains("NO_WATCHDOG_START"), result.err)
+        XCTAssertEqual(host.configText, original)
+        XCTAssertFalse(host.lockExists)
     }
 
     func testEffectiveConfigIsEvaluatedForTheRealConnection() throws {
