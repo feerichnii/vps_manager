@@ -57,6 +57,8 @@ type statusResult struct {
 	Links      []linkStatus  `json:"links"`
 	Groups     []groupStatus `json:"groups"`
 	Authorized []string      `json:"authorized"`
+	// SecretChanged — секреты env менялись после apply (аддитивное поле); нет поля — неизвестно.
+	SecretChanged *bool `json:"secret_changed,omitempty"`
 	apply.Operation
 }
 
@@ -137,6 +139,9 @@ func cmdStatus(ctx *Context, args []string) (any, error) {
 		}
 	}
 
+	if cfg, err := os.ReadFile(ctx.Paths.Mihomo()); err == nil {
+		res.SecretChanged = ctx.secretChanged(cfg)
+	}
 	// Без секрета контроллера готовность не доказать: runtime_state остаётся неизвестным.
 	if spec, ok := ctx.runtimeSpec(n); ok {
 		rctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)

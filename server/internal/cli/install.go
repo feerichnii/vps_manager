@@ -528,11 +528,7 @@ func ensureEnv(ctx *Context) (bool, error) {
 	if _, err := rand.Read(buf); err != nil {
 		return false, apperr.Wrap(apperr.Internal, "нет источника случайных чисел", err)
 	}
-	data := cur
-	if len(data) > 0 && !bytes.HasSuffix(data, []byte("\n")) {
-		data = append(data, '\n')
-	}
-	data = append(data, []byte("MIHOMO_SECRET="+hex.EncodeToString(buf)+"\n")...)
+	data := setEnvLines(cur, envVar{"MIHOMO_SECRET", hex.EncodeToString(buf)}, envVar{render.SecretsGenerationEnv, nextGeneration(vars)})
 	if err := fsutil.WriteFileAtomic(path, data, 0o640, paths.ServiceUser); err != nil {
 		return false, apperr.Wrap(apperr.Permission, "не удалось записать env", err)
 	}

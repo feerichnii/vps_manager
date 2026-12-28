@@ -16,15 +16,18 @@ type defaultChange struct {
 }
 
 type diffResult struct {
-	Pending              bool           `json:"pending"`
-	RulesRevision        string         `json:"rules_revision"`
-	AppliedRulesRevision string         `json:"applied_rules_revision"`
-	NodeChanged          bool           `json:"node_changed"`
-	ChangesKnown         bool           `json:"changes_known"`
-	Default              *defaultChange `json:"default"`
-	Added                []rules.Rule   `json:"added"`
-	Removed              []rules.Rule   `json:"removed"`
-	Reordered            bool           `json:"reordered"`
+	Pending              bool   `json:"pending"`
+	RulesRevision        string `json:"rules_revision"`
+	AppliedRulesRevision string `json:"applied_rules_revision"`
+	NodeChanged          bool   `json:"node_changed"`
+	// SecretChanged — секреты env менялись после apply (аддитивное поле). Нет поля — неизвестно,
+	// и тогда pending честно true: подтвердить совпадение может только apply.
+	SecretChanged *bool          `json:"secret_changed,omitempty"`
+	ChangesKnown  bool           `json:"changes_known"`
+	Default       *defaultChange `json:"default"`
+	Added         []rules.Rule   `json:"added"`
+	Removed       []rules.Rule   `json:"removed"`
+	Reordered     bool           `json:"reordered"`
 }
 
 // cmdDiff сравнивает rules.yaml с тем, из чего собран работающий mihomo.yaml.
@@ -57,7 +60,8 @@ func cmdDiff(ctx *Context, args []string) (any, error) {
 	appliedRules, appliedNode := render.Revisions(cfg)
 	res.AppliedRulesRevision = appliedRules
 	res.NodeChanged = appliedNode != nodeRev
-	res.Pending = appliedRules != curRev || res.NodeChanged
+	res.SecretChanged = ctx.secretChanged(cfg)
+	res.Pending = appliedRules != curRev || res.NodeChanged || res.SecretChanged == nil || *res.SecretChanged
 
 	var old *rules.File
 	switch {

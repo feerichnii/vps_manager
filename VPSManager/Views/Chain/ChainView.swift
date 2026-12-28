@@ -473,6 +473,7 @@ struct ChainDiagram: View {
         guard let status = state.status else { return nil }
         var parts = [status.mihomo.active ? "mihomo работает" : "mihomo остановлен"]
         if state.diff?.pending == true { parts.append("есть неприменённые правки") }
+        if state.diff?.secretChanged == true { parts.append("секрет изменён — примените") }
         return parts.joined(separator: " · ")
     }
 

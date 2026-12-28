@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/feerichnii/vps_manager/server/internal/apply"
+	"github.com/feerichnii/vps_manager/server/internal/envfile"
 	"github.com/feerichnii/vps_manager/server/internal/node"
 	"github.com/feerichnii/vps_manager/server/internal/paths"
 	"github.com/feerichnii/vps_manager/server/internal/render"
@@ -242,7 +243,15 @@ func applied(t *testing.T, root string) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	cfg, err := render.Render(n, f, render.Options{Getenv: func(string) string { return "" }})
+	env, _ := os.ReadFile(p.Env())
+	if !strings.Contains(string(env), render.SecretsGenerationEnv+"=") {
+		writeFile(t, p.Env(), string(env)+render.SecretsGenerationEnv+"=1\n", 0o640)
+	}
+	vars, err := envfile.Load(p.Env())
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := render.Render(n, f, render.Options{Getenv: envfile.Getter(vars, nil)})
 	if err != nil {
 		t.Fatal(err)
 	}

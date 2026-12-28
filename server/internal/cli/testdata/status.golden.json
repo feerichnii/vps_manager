@@ -7,5 +7,6 @@
   "links": [],
   "groups": [],
   "authorized": [],
+  "secret_changed": false,
   "runtime_state": "down"
 }

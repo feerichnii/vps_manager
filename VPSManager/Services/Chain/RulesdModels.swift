@@ -122,12 +122,16 @@ struct RulesDiff: Decodable, Sendable, Equatable {
     let added: [RoutingRule]
     let removed: [RoutingRule]
     let reordered: Bool
+    /// Secrets in env changed since the last apply. nil — unknown (older rulesd or a node not applied since
+    /// secret generations appeared); the server then reports `pending` itself.
+    var secretChanged: Bool? = nil
 
     enum CodingKeys: String, CodingKey {
         case pending, added, removed, reordered
         case rulesRevision = "rules_revision"
         case appliedRulesRevision = "applied_rules_revision"
         case nodeChanged = "node_changed"
+        case secretChanged = "secret_changed"
         case changesKnown = "changes_known"
         case `default`
     }
@@ -377,9 +381,12 @@ struct NodeStatus: Decodable, Sendable, Equatable {
     var runtimeState: RulesdRuntimeState = .unknown
     /// nil — the server did not say (older rulesd).
     var recoveryRequired: Bool? = nil
+    /// Secrets in env changed since the last apply; nil — unknown.
+    var secretChanged: Bool? = nil
 
     enum CodingKeys: String, CodingKey {
         case role, mihomo, links, groups, authorized
+        case secretChanged = "secret_changed"
     }
 }
 
@@ -391,6 +398,7 @@ extension NodeStatus {
         links = try c.decode([Link].self, forKey: .links)
         groups = try c.decode([Group].self, forKey: .groups)
         authorized = try c.decode([String].self, forKey: .authorized)
+        secretChanged = try c.decodeIfPresent(Bool.self, forKey: .secretChanged)
         let op = try decoder.container(keyedBy: RulesdOperationKeys.self)
         operationID = try op.decodeIfPresent(String.self, forKey: .operationID)
         runtimeState = try op.decodeIfPresent(RulesdRuntimeState.self, forKey: .runtimeState) ?? .unknown

@@ -195,6 +195,30 @@ final class RulesdContractTests: XCTestCase {
         }
     }
 
+    // MARK: - Secret generation (T10)
+
+    func testSecretChangedIsAdditiveAndCounted() throws {
+        XCTAssertEqual(try decode(RulesDiff.self, "diff_clean").secretChanged, false)
+        XCTAssertNil(try decode(RulesDiff.self, "diff_never_applied").secretChanged, "nothing applied yet: unknown")
+        XCTAssertEqual(try decode(NodeStatus.self, "status").secretChanged, false)
+        XCTAssertNil(try decode(NodeStatus.self, "status_legacy").secretChanged, "older rulesd: unknown")
+
+        let clean = try decode(RulesDiff.self, "diff_clean")
+        let secretOnly = try decodeText(RulesDiff.self, try result("diff_clean").stdout
+            .replacingOccurrences(of: "\"pending\": false", with: "\"pending\": true")
+            .replacingOccurrences(of: "\"secret_changed\": false", with: "\"secret_changed\": true"))
+        XCTAssertEqual(secretOnly.secretChanged, true)
+        let unknown = try decodeText(RulesDiff.self, try result("diff_clean").stdout
+            .replacingOccurrences(of: "\"pending\": false", with: "\"pending\": true")
+            .replacingOccurrences(of: "  \"secret_changed\": false,\n", with: ""))
+        XCTAssertNil(unknown.secretChanged)
+
+        typealias State = ChainStatusService.NodeState
+        XCTAssertEqual(ChainStatusService.pendingChanges([UUID(): State(diff: clean)]), 0)
+        XCTAssertEqual(ChainStatusService.pendingChanges([UUID(): State(diff: secretOnly)]), 1, "a secret-only change is pending")
+        XCTAssertEqual(ChainStatusService.pendingChanges([UUID(): State(diff: unknown)]), 1, "unconfirmed secrets are pending")
+    }
+
     // MARK: - Health needs evidence (T04)
 
     private func chain() -> ChainConfig {

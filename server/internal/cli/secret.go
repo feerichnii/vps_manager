@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"sort"
+	"strconv"
 	"strings"
 
 	"github.com/feerichnii/vps_manager/server/internal/apperr"
@@ -143,7 +144,8 @@ func cmdSecretUnset(ctx *Context, args []string) (any, error) {
 }
 
 // writeEnvVar заменяет (или удаляет при пустом value) строку NAME=… в env, сохраняя остальные
-// строки и комментарии как есть. Права 0640, группа selfvpn.
+// строки и комментарии как есть, и в той же атомарной записи увеличивает поколение секретов.
+// Тот же value — ничего не пишется, поколение не растёт. Права 0640, группа selfvpn.
 func (c *Context) writeEnvVar(name, value string) (bool, error) {
 	path := c.Paths.Env()
 	cur, err := os.ReadFile(path)
@@ -153,22 +155,43 @@ func (c *Context) writeEnvVar(name, value string) (bool, error) {
 	if err != nil {
 		return false, apperr.Wrap(apperr.Permission, "не удалось прочитать env", err)
 	}
-	if _, err := envfile.ParseStrict(string(cur)); err != nil {
+	vars, err := envfile.ParseStrict(string(cur))
+	if err != nil {
 		return false, apperr.Wrap(apperr.Validation, c.show(path)+" повреждён, правка отменена", err)
 	}
+	if vars[name] == value {
+		return false, nil
+	}
+	out := setEnvLines(cur, envVar{name, value}, envVar{render.SecretsGenerationEnv, nextGeneration(vars)})
+	if err := fsutil.WriteFileAtomic(path, out, 0o640, paths.ServiceUser); err != nil {
+		return false, apperr.Wrap(apperr.Permission, "не удалось записать env", err)
+	}
+	c.envFile = nil
+	return true, nil
+}
+
+type envVar struct{ name, value string }
+
+// setEnvLines заменяет первую строку каждого NAME=… (дубликаты выбрасывает, пустое значение удаляет
+// строку), недостающие дописывает в конец. Остальные строки и комментарии остаются как есть.
+func setEnvLines(cur []byte, vars ...envVar) []byte {
+	want := map[string]string{}
+	for _, v := range vars {
+		want[v.name] = v.value
+	}
+	found := map[string]bool{}
 	var out bytes.Buffer
-	found := false
 	for _, line := range strings.SplitAfter(string(cur), "\n") {
 		if line == "" {
 			continue
 		}
 		k, _, ok := strings.Cut(strings.TrimPrefix(strings.TrimSpace(line), "export "), "=")
-		if ok && strings.TrimSpace(k) == name {
-			if found || value == "" {
-				continue // дубликаты и удаляемое значение выбрасываем
+		name := strings.TrimSpace(k)
+		if value, managed := want[name]; ok && managed {
+			if !found[name] && value != "" {
+				out.WriteString(name + "=" + value + "\n")
 			}
-			found = true
-			out.WriteString(name + "=" + value + "\n")
+			found[name] = true
 			continue
 		}
 		out.WriteString(line)
@@ -176,17 +199,59 @@ func (c *Context) writeEnvVar(name, value string) (bool, error) {
 			out.WriteByte('\n')
 		}
 	}
-	if !found && value != "" {
-		out.WriteString(name + "=" + value + "\n")
+	for _, v := range vars {
+		if !found[v.name] && v.value != "" {
+			out.WriteString(v.name + "=" + v.value + "\n")
+		}
 	}
-	if bytes.Equal(out.Bytes(), cur) {
-		return false, nil
+	return out.Bytes()
+}
+
+// nextGeneration — следующее поколение секретов. Счётчик, а не хеш: о значениях он ничего не говорит.
+func nextGeneration(vars map[string]string) string {
+	n, err := strconv.ParseUint(vars[render.SecretsGenerationEnv], 10, 63)
+	if err != nil {
+		n = 0
 	}
-	if err := fsutil.WriteFileAtomic(path, out.Bytes(), 0o640, paths.ServiceUser); err != nil {
-		return false, apperr.Wrap(apperr.Permission, "не удалось записать env", err)
+	return strconv.FormatUint(n+1, 10)
+}
+
+// ensureSecretsGeneration: у env узла, поставленного до поколений, его нет — назначается первое.
+// Значения секретов не меняются. Пока apply не соберёт конфиг с этим поколением, secret_changed неизвестен.
+func (c *Context) ensureSecretsGeneration() error {
+	path := c.Paths.Env()
+	cur, err := os.ReadFile(path)
+	if err != nil {
+		return apperr.Wrap(apperr.Permission, "не удалось прочитать env", err)
+	}
+	vars, err := envfile.ParseStrict(string(cur))
+	if err != nil {
+		return apperr.Wrap(apperr.Validation, c.show(path)+" повреждён", err)
+	}
+	if vars[render.SecretsGenerationEnv] != "" {
+		return nil
+	}
+	out := setEnvLines(cur, envVar{render.SecretsGenerationEnv, nextGeneration(vars)})
+	if err := fsutil.WriteFileAtomic(path, out, 0o640, paths.ServiceUser); err != nil {
+		return apperr.Wrap(apperr.Permission, "не удалось записать env", err)
 	}
 	c.envFile = nil
-	return true, nil
+	return nil
+}
+
+// secretChanged — изменились ли секреты env после последнего применённого конфига. nil — неизвестно:
+// конфиг собран до меток поколения, в env поколения нет или env не читается. Неизвестно — не «нет».
+func (c *Context) secretChanged(cfg []byte) *bool {
+	applied := render.SecretsGeneration(cfg)
+	if applied == "" {
+		return nil
+	}
+	env, err := c.env()
+	if err != nil || env[render.SecretsGenerationEnv] == "" {
+		return nil
+	}
+	changed := env[render.SecretsGenerationEnv] != applied
+	return &changed
 }
 
 func secretList() []string {

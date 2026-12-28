@@ -41,7 +41,7 @@ func TestSecretSetKeepsOtherLinesAndDeletesFile(t *testing.T) {
 		t.Fatal("файл со значением должен быть удалён после чтения")
 	}
 	got, _ := os.ReadFile(p.Env())
-	want := "# comment\nMIHOMO_SECRET=abc\nPROXY_URL=socks5://u:p%40ss@proxy.example:1080\n"
+	want := "# comment\nMIHOMO_SECRET=abc\nPROXY_URL=socks5://u:p%40ss@proxy.example:1080\nSELFVPN_SECRETS_GENERATION=1\n"
 	if string(got) != want {
 		t.Fatalf("env:\n%s\nwant:\n%s", got, want)
 	}
@@ -81,7 +81,7 @@ func TestSecretUnset(t *testing.T) {
 		t.Fatalf("код %d: %s", code, out)
 	}
 	got, _ := os.ReadFile(p.Env())
-	if string(got) != "MIHOMO_SECRET=abc\n" {
+	if string(got) != "MIHOMO_SECRET=abc\nSELFVPN_SECRETS_GENERATION=1\n" {
 		t.Fatalf("env после unset: %q", got)
 	}
 }

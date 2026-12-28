@@ -28,6 +28,14 @@ func applyConfig(ctx *Context) (apply.Config, error) {
 	if secret == "" {
 		return apply.Config{}, apperr.Newf(apperr.Validation, "в %s нет MIHOMO_SECRET: контроллер mihomo остался бы без пароля, повторите install", ctx.show(ctx.Paths.Env()))
 	}
+	if getenv(render.SecretsGenerationEnv) == "" {
+		if err := ctx.ensureSecretsGeneration(); err != nil {
+			return apply.Config{}, err
+		}
+		if getenv, err = ctx.envSnapshot(); err != nil {
+			return apply.Config{}, err
+		}
+	}
 	prober := ctx.prober()
 	return apply.Config{
 		OutPath:    ctx.Paths.Mihomo(),

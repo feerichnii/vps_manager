@@ -92,6 +92,8 @@ cat /etc/selfvpn/operations/<ID>/journal.json          # фаза и причи�
 rulesd apply --json                                    # починка: применить желаемое состояние
 ```
 
+Секреты (`PROXY_URL`) меняйте через `rulesd secret set` и `rulesd secret unset`. Тогда в `/etc/selfvpn/env` в той же атомарной записи растёт счётчик `SELFVPN_SECRETS_GENERATION`. Это не хеш, о значениях он ничего не говорит. Apply пишет этот счётчик в заголовок `mihomo.yaml` и в журнал операции. По нему `diff` и `status` показывают `secret_changed`. Ручная правка `env` счётчик не меняет, и её `diff` не увидит, поэтому после ручной правки выполните `rulesd apply`. Узел, поставленный до появления счётчика, получает его при ближайшем apply. До этого `secret_changed` неизвестен, а `pending` равен `true`.
+
 `rulesd rollback <id>` возвращает набор правил (`rules.yaml`) из истории, а не весь узел: `node.yaml` и секреты остаются текущими.
 
 Если туннель на Mac не поднимается из-за занятого порта: `lsof -nP -iTCP:1080 -sTCP:LISTEN` покажет, кто его держит; порт меняется в «Изменить цепочку».

@@ -148,7 +148,7 @@ func TestApplyJournalsBeforeMutationAndClosesOnCommit(t *testing.T) {
 // crashAt — состояние после kill: журнал в фазе phase, на диске уже новый конфиг.
 func crashAt(t *testing.T, cfg Config, phase Phase, prev, next []byte, wasRunning bool) string {
 	t.Helper()
-	o, err := begin(cfg.OpsDir, cfg.now, prev, prev != nil, wasRunning)
+	o, err := begin(cfg.OpsDir, cfg.now, prev, prev != nil, wasRunning, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -352,7 +352,7 @@ func TestPruneKeepsUnfinishedAndRecentFinished(t *testing.T) {
 		t.Fatal(err)
 	}
 	for i := 0; i < keepFinished+3; i++ {
-		o, err := begin(cfg.OpsDir, cfg.now, good, true, true)
+		o, err := begin(cfg.OpsDir, cfg.now, good, true, true, "")
 		if err != nil {
 			t.Fatal(err)
 		}

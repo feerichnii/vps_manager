@@ -149,7 +149,7 @@ func Apply(cfg Config, n *node.Node, f *rules.File) (*Result, error) {
 
 	var op *opLog
 	if cfg.OpsDir != "" {
-		if op, err = begin(cfg.OpsDir, cfg.now, prev, hadPrev, wasRunning); err != nil {
+		if op, err = begin(cfg.OpsDir, cfg.now, prev, hadPrev, wasRunning, render.SecretsGeneration(cfgYAML)); err != nil {
 			return nil, apperr.Wrap(apperr.Permission, "не удалось записать журнал операции, ничего не изменено", err)
 		}
 		res.OperationID = op.j.ID

@@ -34,7 +34,14 @@ type Options struct {
 const (
 	RulesRevisionKey = "selfvpn-rules-revision"
 	NodeRevisionKey  = "selfvpn-node-revision"
+	// SecretsGenerationKey — поколение секретов env, из которого собран конфиг. Это счётчик,
+	// а не хеш: по нему нельзя ничего узнать о значениях.
+	SecretsGenerationKey = "selfvpn-secrets-generation"
 )
+
+// SecretsGenerationEnv — строка env с поколением секретов; растёт при каждом реальном изменении
+// секретов и пишется в том же атомарном обновлении env, что и они сами.
+const SecretsGenerationEnv = "SELFVPN_SECRETS_GENERATION"
 
 type proxyEntry struct {
 	Name     string `yaml:"name"`
@@ -225,27 +232,32 @@ func Render(n *node.Node, f *rules.File, opt Options) ([]byte, error) {
 		return nil, err
 	}
 	head := fmt.Sprintf("# %s: %s\n# %s: %s\n", RulesRevisionKey, rr, NodeRevisionKey, nr)
+	if gen := getenv(SecretsGenerationEnv); gen != "" {
+		head += fmt.Sprintf("# %s: %s\n", SecretsGenerationKey, gen)
+	}
 	return append([]byte(head), body...), nil
 }
 
-// Revisions достаёт из готового mihomo.yaml ревизии правил и узла (пусто, если меток нет).
-func Revisions(cfg []byte) (rulesRev, nodeRev string) {
+// SecretsGeneration — поколение секретов, из которого собран конфиг; пусто — неизвестно
+// (конфиг собран до появления меток).
+func SecretsGeneration(cfg []byte) string { return headerValue(cfg, SecretsGenerationKey) }
+
+func headerValue(cfg []byte, key string) string {
 	for _, line := range strings.Split(string(cfg), "\n") {
 		if !strings.HasPrefix(line, "#") {
 			break
 		}
 		k, v, ok := strings.Cut(strings.TrimSpace(strings.TrimPrefix(line, "#")), ":")
-		if !ok {
-			continue
-		}
-		switch strings.TrimSpace(k) {
-		case RulesRevisionKey:
-			rulesRev = strings.TrimSpace(v)
-		case NodeRevisionKey:
-			nodeRev = strings.TrimSpace(v)
+		if ok && strings.TrimSpace(k) == key {
+			return strings.TrimSpace(v)
 		}
 	}
-	return rulesRev, nodeRev
+	return ""
+}
+
+// Revisions достаёт из готового mihomo.yaml ревизии правил и узла (пусто, если меток нет).
+func Revisions(cfg []byte) (rulesRev, nodeRev string) {
+	return headerValue(cfg, RulesRevisionKey), headerValue(cfg, NodeRevisionKey)
 }
 
 // Runtime — что должно работать по готовому mihomo.yaml: по нему проверяется готовность,

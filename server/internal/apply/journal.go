@@ -41,14 +41,16 @@ func (p Phase) Finished() bool {
 
 // Journal — состояние операции на диске. Секретов в нём нет.
 type Journal struct {
-	ID          string    `json:"id"`
-	Kind        string    `json:"kind"`
-	Phase       Phase     `json:"phase"`
-	HadPrevious bool      `json:"had_previous"` // прежний конфиг был; иначе откат — его отсутствие
-	WasRunning  bool      `json:"was_running"`  // служба работала до операции; иначе откат — остановка
-	Problem     string    `json:"problem,omitempty"`
-	StartedAt   time.Time `json:"started_at"`
-	UpdatedAt   time.Time `json:"updated_at"`
+	ID          string `json:"id"`
+	Kind        string `json:"kind"`
+	Phase       Phase  `json:"phase"`
+	HadPrevious bool   `json:"had_previous"` // прежний конфиг был; иначе откат — его отсутствие
+	WasRunning  bool   `json:"was_running"`  // служба работала до операции; иначе откат — остановка
+	// SecretsGeneration — поколение секретов env, которое применяет операция (счётчик, не хеш).
+	SecretsGeneration string    `json:"secrets_generation,omitempty"`
+	Problem           string    `json:"problem,omitempty"`
+	StartedAt         time.Time `json:"started_at"`
+	UpdatedAt         time.Time `json:"updated_at"`
 }
 
 const (
@@ -72,7 +74,7 @@ type opLog struct {
 }
 
 // begin записывает снимок и журнал в фазе prepared. Ошибка — ничего не изменено.
-func begin(opsDir string, now func() time.Time, prev []byte, hadPrev, wasRunning bool) (*opLog, error) {
+func begin(opsDir string, now func() time.Time, prev []byte, hadPrev, wasRunning bool, gen string) (*opLog, error) {
 	if err := os.MkdirAll(opsDir, 0o700); err != nil {
 		return nil, err
 	}
@@ -82,7 +84,7 @@ func begin(opsDir string, now func() time.Time, prev []byte, hadPrev, wasRunning
 	t := now().UTC()
 	o := &opLog{now: now, j: Journal{
 		ID: newOperationID(t), Kind: "apply", Phase: PhasePrepared,
-		HadPrevious: hadPrev, WasRunning: wasRunning, StartedAt: t, UpdatedAt: t,
+		HadPrevious: hadPrev, WasRunning: wasRunning, SecretsGeneration: gen, StartedAt: t, UpdatedAt: t,
 	}}
 	o.dir = filepath.Join(opsDir, o.j.ID)
 	if err := os.Mkdir(o.dir, 0o700); err != nil {

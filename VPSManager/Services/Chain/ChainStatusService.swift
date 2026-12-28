@@ -69,11 +69,16 @@ final class ChainStatusService {
         return (group.name, now)
     }
 
-    var pendingChanges: Int {
+    var pendingChanges: Int { Self.pendingChanges(nodes) }
+
+    nonisolated static func pendingChanges(_ nodes: [UUID: NodeState]) -> Int {
         nodes.values.reduce(0) { total, state in
             guard let diff = state.diff, diff.pending else { return total }
-            return total + diff.added.count + diff.removed.count + (diff.default == nil ? 0 : 1) + (diff.reordered ? 1 : 0)
+            let listed = diff.added.count + diff.removed.count + (diff.default == nil ? 0 : 1) + (diff.reordered ? 1 : 0)
                 + (diff.nodeChanged && diff.added.isEmpty && diff.removed.isEmpty ? 1 : 0)
+                + (diff.secretChanged == true ? 1 : 0)
+            // pending with nothing listed (secrets not confirmed by an apply yet) is still one change to apply
+            return total + max(listed, 1)
         }
     }
 
