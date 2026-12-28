@@ -368,15 +368,15 @@ struct RulesdClient: Sendable {
         _ body: @Sendable (String) async throws -> T
     ) async throws -> T {
         let uploader = uploader
-        let dir = try await uploader.makeStagingDirectory(on: server)
+        let staging = try await uploader.makeStagingDirectory(on: server)
         do {
-            let path = dir + "/" + name
+            let path = try staging.file(name)
             try await uploader.upload(data, to: path, mode: "0600", on: server)
             let value = try await body(path)
-            await uploader.cleanup(dir, on: server)
+            try await uploader.cleanup(staging, on: server)
             return value
         } catch {
-            await uploader.cleanup(dir, on: server)
+            try? await uploader.cleanup(staging, on: server)
             throw error
         }
     }

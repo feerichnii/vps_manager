@@ -278,27 +278,31 @@ final class ChainDeployer {
         let mihomo = try await step(server.name, "mihomo", summary: { $0.version }) { try await components.mihomo(for: arch) }
         let mihomoBinarySHA = components.expectedMihomoBinarySHA256(for: arch)
 
-        let staging = try await step(server.name, "Каталог для загрузки", summary: { $0 }) {
+        try? await uploader.collectGarbage(on: server)
+        let staging = try await step(server.name, "Каталог для загрузки", summary: { $0.path }) {
             try await uploader.makeStagingDirectory(on: server)
         }
+        let rulesdPath = try staging.file("rulesd")
+        let archivePath = try staging.file("mihomo.gz")
+        let mihomoPath = try staging.file("mihomo")
         append(server.name, "Загрузка", status: .running, detail: nil)
         try persist()
         do {
-            try await uploader.upload(rulesd.data, to: staging + "/rulesd", mode: "0755", on: server) { [weak self] fraction in
+            try await uploader.upload(rulesd.data, to: rulesdPath, mode: "0755", on: server) { [weak self] fraction in
                 Task { @MainActor in self?.updateLast(detail: "rulesd \(Int(fraction * 100))%") }
             }
-            try await uploader.upload(mihomo.data, to: staging + "/mihomo.gz", mode: "0644", on: server) { [weak self] fraction in
+            try await uploader.upload(mihomo.data, to: archivePath, mode: "0644", on: server) { [weak self] fraction in
                 Task { @MainActor in self?.updateLast(detail: "mihomo \(Int(fraction * 100))%") }
             }
-            try await Self.requireRemoteDigest(uploader, staging + "/rulesd", rulesdSHA, name: "rulesd", on: server)
-            try await Self.requireRemoteDigest(uploader, staging + "/mihomo.gz", ComponentStore.sha256(mihomo.data), name: "mihomo.gz", on: server)
+            try await Self.requireRemoteDigest(uploader, rulesdPath, rulesdSHA, name: "rulesd", on: server)
+            try await Self.requireRemoteDigest(uploader, archivePath, ComponentStore.sha256(mihomo.data), name: "mihomo.gz", on: server)
             let unpack = try await pool.run(
-                "gunzip -f \(shellQuote(staging + "/mihomo.gz")) && chmod 0755 \(shellQuote(staging + "/mihomo"))",
+                "gunzip -f \(shellQuote(archivePath)) && chmod 0755 \(shellQuote(mihomoPath))",
                 on: server, timeout: 60
             )
             guard unpack.succeeded else { throw UploadError.remote(unpack.combinedOutput) }
             if let mihomoBinarySHA {
-                try await Self.requireRemoteDigest(uploader, staging + "/mihomo", mihomoBinarySHA, name: "mihomo", on: server)
+                try await Self.requireRemoteDigest(uploader, mihomoPath, mihomoBinarySHA, name: "mihomo", on: server)
             }
             finishLast(.done, detail: "rulesd \(rulesd.version), mihomo \(mihomo.version)")
             try persist()
@@ -308,17 +312,27 @@ final class ChainDeployer {
                 summary: { $0.changed ? "релиз \($0.release)" : "без изменений" }
             ) {
                 try await client.install(
-                    role: node.role, releaseDirectory: staging, binary: staging + "/rulesd",
+                    role: node.role, releaseDirectory: staging.path, binary: rulesdPath,
                     rulesdSHA256: rulesdSHA, mihomoSHA256: mihomoBinarySHA, on: server
                 )
             }
-            await uploader.cleanup(staging, on: server)
+            try await finishCleanup(uploader, staging, on: server)
             return installed.release
         } catch {
             if log.last?.status == .running { finishLast(.failed, detail: describe(error)) }
             try? persist()
-            await uploader.cleanup(staging, on: server)
+            try? await uploader.cleanup(staging, on: server)
             throw error
+        }
+    }
+
+    /// A leftover staging directory is recorded. The install itself already succeeded, so the deploy continues.
+    private func finishCleanup(_ uploader: RemoteUploader, _ staging: StagingHandle, on server: ServerConfig) async throws {
+        do {
+            try await uploader.cleanup(staging, on: server)
+        } catch {
+            append(server.name, "Очистка", status: .failed, detail: staging.path + ": " + describe(error))
+            try persist()
         }
     }
 
