@@ -135,8 +135,21 @@ struct PendingCleanupStore {
 
 /// What removing a link will touch. A key is revoked only when the egress lists that link name as authorized.
 enum LinkRemoval {
-    static func alternativeAlive(_ links: [NodeStatus.Link], keeping wanted: Set<String>) -> Bool {
-        links.contains { wanted.contains($0.name) && $0.alive == true }
+    /// A link the chain needs: its key on `host` must not be revoked.
+    struct Target: Equatable, Sendable {
+        var linkName: String
+        var host: String
+        var port: Int
+    }
+
+    /// A link that stays and is proven alive. `alive == nil` (mihomo does not know the link yet) is not a proof.
+    static func liveLink(_ links: [NodeStatus.Link], keeping wanted: Set<String>) -> String? {
+        links.first { wanted.contains($0.name) && $0.alive == true }?.name
+    }
+
+    /// Drops records of links that are back in the chain on the same server under the same name.
+    static func stillPending(_ items: [PendingCleanup], wanted: [Target]) -> [PendingCleanup] {
+        items.filter { !wanted.contains(Target(linkName: $0.linkName, host: $0.host, port: $0.port)) }
     }
 
     static func ownsManagedKey(authorized: [String], linkName: String) -> Bool {

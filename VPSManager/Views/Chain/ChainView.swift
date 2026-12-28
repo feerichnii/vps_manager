@@ -305,6 +305,15 @@ struct ChainView: View {
             if !services.deployer.isRunning, let operation = services.deployer.operation, let text = RecoveryPlan.text(for: operation) {
                 StateRow(health: operation.status == .failed ? .critical : .warning, text: text)
             }
+            if !services.deployer.isRunning, !services.deployer.pendingCleanup.isEmpty {
+                let names = services.deployer.pendingCleanup.map(\.serverName).joined(separator: ", ")
+                HStack(alignment: .firstTextBaseline) {
+                    StateRow(health: .warning, text: "Ключ связи не отозван: \(names). Повторим при следующей установке. Если сервера больше нет, запись можно убрать.")
+                    Spacer()
+                    Button("Убрать запись") { services.deployer.forgetPendingCleanup() }
+                        .help("Серверы не меняются: приложение перестанет пытаться отозвать ключ")
+                }
+            }
             if !services.deployer.log.isEmpty {
                 VStack(alignment: .leading, spacing: 4) {
                     ForEach(services.deployer.log) { line in

@@ -11,7 +11,8 @@ import Foundation
 enum PasswordAuthHardening {
     struct Options: Equatable, Sendable {
         /// Also writes `PermitRootLogin prohibit-password` (root may still log in with a key).
-        /// A stricter effective value (`no`, `forced-commands-only`) is never weakened.
+        /// A stricter effective value (`no`, `forced-commands-only`) is never weakened, and a restriction written by
+        /// an earlier run stays when this is false.
         var prohibitRootPassword = false
         /// The server restores the snapshot after this many seconds unless the operation was committed.
         var watchdogSeconds = 120
@@ -49,7 +50,7 @@ enum PasswordAuthHardening {
             case .effectiveNotDisabled(let detail):
                 "Настройка не действует: другой файл конфигурации или блок Match переопределяет её (\(detail.trimmingCharacters(in: .whitespaces))). Изменения откатены, вход по паролю остаётся включённым. Проверьте `sshd -T` на сервере."
             case .busy(let detail):
-                "На сервере уже идёт другая операция отключения пароля (\(detail.trimmingCharacters(in: .whitespaces))). Ничего не изменено. Дождитесь её завершения (не дольше пары минут) или см. docs/RECOVERY.md."
+                "На сервере уже идёт другая операция отключения пароля (\(detail.trimmingCharacters(in: .whitespaces))). Ничего не изменено. Дождитесь её завершения (не дольше пары минут). Если она оборвалась, повторите через 10 минут: приложение снимет старую блокировку само. Если блокировка осталась, нужен ручной откат: docs/RECOVERY.md."
             case .watchdogUnavailable:
                 "На сервере нет systemd-run или setsid, поэтому нельзя поставить таймер автоматического отката. Без него менять sshd небезопасно, ничего не изменено."
             case .lockedOutRestored:
@@ -134,6 +135,7 @@ enum PasswordAuthHardening {
         precondition(isValidOperationID(operationID))
         let op = paths.stateDirectory + "/" + operationID
         let seconds = max(1, options.watchdogSeconds)
+        let staleMinutes = max(10, seconds / 60 * 2 + 5)
         return #"""
         set -e
         \#(privileges)
@@ -193,10 +195,41 @@ enum PasswordAuthHardening {
 
         $SUDO mkdir -p "$STATE"
         $SUDO chmod 700 "$STATE"
-        if ! $SUDO mkdir "$LOCK" 2>/dev/null; then
+        BOOT="$(cat /proc/sys/kernel/random/boot_id 2>/dev/null || true)"
+        # A lock is abandoned when the server rebooted since (the rollback timer died with it) or when it is much
+        # older than the timer. The current configuration is kept: this very connection proves that it lets us in.
+        # An operation that needs manual recovery keeps its lock.
+        take_over_lock() {
+          OLD="$($SUDO cat "$LOCK/op" 2>/dev/null || true)"
+          OLDBOOT="$($SUDO cat "$LOCK/boot" 2>/dev/null || true)"
+          if [ -z "$BOOT" ] || [ -z "$OLDBOOT" ] || [ "$BOOT" = "$OLDBOOT" ]; then
+            [ -n "$($SUDO find "$LOCK" -maxdepth 0 -mmin +\#(staleMinutes) 2>/dev/null)" ] || return 1
+          fi
+          if [ -n "$OLD" ]; then
+            printf '%s\n' "$OLD" | grep -Eq '^[0-9a-f-]{36}$' || return 1
+          fi
+          # One winner; the lock may have changed hands since it was read.
+          $SUDO mkdir "$LOCK/takeover" 2>/dev/null || return 1
+          if [ "$($SUDO cat "$LOCK/op" 2>/dev/null || true)" != "$OLD" ]; then
+            $SUDO rmdir "$LOCK/takeover" 2>/dev/null || true
+            return 1
+          fi
+          if [ -n "$OLD" ] && $SUDO test -d "$STATE/$OLD"; then
+            if $SUDO mkdir "$STATE/$OLD/decided" 2>/dev/null; then
+              $SUDO touch "$STATE/$OLD/abandoned"
+            elif ! $SUDO test -f "$STATE/$OLD/committed" && ! $SUDO test -f "$STATE/$OLD/restored"; then
+              $SUDO rmdir "$LOCK/takeover" 2>/dev/null || true
+              return 1
+            fi
+          fi
+          $SUDO rm -rf "$LOCK"
+          $SUDO mkdir "$LOCK" 2>/dev/null
+        }
+        if ! $SUDO mkdir "$LOCK" 2>/dev/null && ! take_over_lock; then
           fail 24 "BUSY op=$($SUDO cat "$LOCK/op" 2>/dev/null || echo unknown)"
         fi
         LOCKED=1
+        printf '%s\n' "$BOOT" | $SUDO tee "$LOCK/boot" >/dev/null
         printf '%s\n' "$ID" | $SUDO tee "$LOCK/op" >/dev/null
 
         $SUDO mkdir -m 700 "$OP"
@@ -218,12 +251,24 @@ enum PasswordAuthHardening {
           DIRECTIVES="$DIRECTIVES
         ChallengeResponseAuthentication no"
         fi
+        # PermitRootLogin that our own file or block already sets. It is rewritten below, so a restriction from an
+        # earlier run has to be carried over even when this run does not ask for it.
+        if [ "$MODE" = dropin ]; then
+          OURS="$($SUDO cat "$DROPIN" 2>/dev/null || true)"
+        else
+          OURS="$($SUDO awk -v b="$BEGIN_MARK" -v e="$END_MARK" '$0==b {s=1; next} $0==e {s=0} s' "$CFG")"
+        fi
+        ROOT="$(value "$OURS" permitrootlogin)"
+        case "$ROOT" in prohibit-password|without-password|forced-commands-only|no) ;; *) ROOT="" ;; esac
         if [ "$WANT_ROOT" = 1 ]; then
           case "$(value "$BEFORE" permitrootlogin)" in
             no|forced-commands-only) ;;
-            *) DIRECTIVES="$DIRECTIVES
-        PermitRootLogin prohibit-password" ;;
+            *) ROOT=prohibit-password ;;
           esac
+        fi
+        if [ -n "$ROOT" ]; then
+          DIRECTIVES="$DIRECTIVES
+        PermitRootLogin $ROOT"
         fi
 
         # New content goes to a temp file next to the target (same filesystem), then an atomic rename.

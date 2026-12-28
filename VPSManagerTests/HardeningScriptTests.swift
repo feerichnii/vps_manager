@@ -485,6 +485,51 @@ final class HardeningScriptTests: XCTestCase {
         XCTAssertEqual(try host.run(script(host)).status, 0, "free again after commit")
     }
 
+    func testEarlierRootRestrictionSurvivesARunWithoutThatOption() throws {
+        for host in [try standardHost(extra: "PermitRootLogin yes\n"), try dropInHost(matchBlock: "PermitRootLogin yes\n")] {
+            let first = UUID().uuidString.lowercased()
+            XCTAssertEqual(try host.run(script(host, root: true, id: first)).status, 0)
+            _ = try host.run(body(PasswordAuthHardening.commitScript(operationID: first, paths: host.paths)))
+
+            let second = try host.run(script(host, root: false))
+            XCTAssertEqual(second.status, 0, second.err)
+            XCTAssertTrue(second.out.contains("permitrootlogin=prohibit-password"), second.out)
+        }
+    }
+
+    /// A lock left by a run that died before its rollback timer: free after a while, never while it is fresh.
+    func testAbandonedLockIsTakenOverOnlyWhenOld() throws {
+        let host = try standardHost()
+        let dead = UUID().uuidString.lowercased()
+        let lock = host.state.appendingPathComponent(".lock")
+        let fm = FileManager.default
+        try fm.createDirectory(at: lock, withIntermediateDirectories: true)
+        try fm.createDirectory(at: host.operation(dead), withIntermediateDirectories: true)
+        try "\(dead)\n".write(to: lock.appendingPathComponent("op"), atomically: true, encoding: .utf8)
+        XCTAssertEqual(try host.run(script(host)).status, 24)
+
+        try fm.setAttributes([.modificationDate: Date(timeIntervalSinceNow: -3600)], ofItemAtPath: lock.path)
+        let result = try host.run(script(host))
+        XCTAssertEqual(result.status, 0, result.err)
+        XCTAssertTrue(host.marker("abandoned", of: dead))
+    }
+
+    func testLockOfAnOperationThatNeedsRecoveryIsNeverTakenOver() throws {
+        let host = try standardHost()
+        let broken = UUID().uuidString.lowercased()
+        let lock = host.state.appendingPathComponent(".lock")
+        let fm = FileManager.default
+        try fm.createDirectory(at: lock, withIntermediateDirectories: true)
+        try fm.createDirectory(at: host.operation(broken).appendingPathComponent("decided"), withIntermediateDirectories: true)
+        try "".write(to: host.operation(broken).appendingPathComponent("recovery_required"), atomically: true, encoding: .utf8)
+        try "\(broken)\n".write(to: lock.appendingPathComponent("op"), atomically: true, encoding: .utf8)
+        try fm.setAttributes([.modificationDate: Date(timeIntervalSinceNow: -3600)], ofItemAtPath: lock.path)
+        let original = host.configText
+        XCTAssertEqual(try host.run(script(host)).status, 24)
+        XCTAssertEqual(host.configText, original)
+        XCTAssertTrue(host.lockExists)
+    }
+
     func testNoWatchdogMeansNoChange() throws {
         let host = try standardHost()
         try host.removeTool("systemd-run")

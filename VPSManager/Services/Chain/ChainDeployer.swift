@@ -25,7 +25,8 @@ struct DeployLogLine: Identifiable, Sendable, Equatable {
 /// staging directory → `rulesd install` → remove staging. Then on the chain: `PROXY_URL` on egress nodes,
 /// link key on the ingress, `link authorize` on each egress, `link add` on the ingress (fallback group `egress`),
 /// `link order` to match the order chosen in the wizard,
-/// default route of a fresh ingress → `egress`, and `apply` everywhere.
+/// default route of a fresh ingress → `egress`, and `apply` everywhere. Links of removed egress nodes go last:
+/// first the new route must be alive, then `link remove`, a second `apply` on the ingress and `link revoke`.
 ///
 /// Every server-side step is idempotent, so re-running the deploy is also how a broken chain is repaired.
 @MainActor
@@ -36,6 +37,8 @@ final class ChainDeployer {
     private(set) var lastError: String?
     /// The latest deploy, including one that was interrupted by a previous app session.
     private(set) var operation: DeployOperation?
+    /// Old egress nodes that may still hold a key of the ingress.
+    private(set) var pendingCleanup: [PendingCleanup] = []
 
     @ObservationIgnored private let pool: SSHConnectionPool
     @ObservationIgnored private let components: ComponentStore
@@ -45,6 +48,8 @@ final class ChainDeployer {
 
     /// Name of the fallback group on the ingress that rules and the default route point to.
     nonisolated static let egressGroup = "egress"
+    /// mihomo checks group members every 30 s; the wait covers one full round.
+    nonisolated static let liveLinkBudget: TimeInterval = 40
 
     init(
         pool: SSHConnectionPool, components: ComponentStore = ComponentStore(), store: OperationStore = .standard,
@@ -56,6 +61,7 @@ final class ChainDeployer {
         self.pending = pending
         store.recoverInterrupted()
         operation = store.loadAll().first
+        pendingCleanup = pending.load()
     }
 
     struct Outcome: Sendable {
@@ -147,24 +153,13 @@ final class ChainDeployer {
                 }
             }
 
-            try await retryPendingCleanup(client: client, servers: knownServers)
-            // Egress nodes removed from the chain: confirm another route, drop the link, revoke only our key.
             let wanted = Set(outcome.linkNames.values)
-            let status = try await client.status(on: ingress.server)
-            let extras = status.links.filter { !wanted.contains($0.name) }
-            if !extras.isEmpty, !LinkRemoval.alternativeAlive(status.links, keeping: wanted) {
-                throw DeployError.noAlternativeRoute
-            }
-            for link in extras {
-                _ = try await step(ingress.server.name, "Убрать связь \(link.name)", summary: { _ in "удалена" }) {
-                    try await client.linkRemove(name: link.name, on: ingress.server)
-                }
-                try await revokeManagedKey(link, servers: knownServers, client: client)
-            }
+            let extras = try await client.status(on: ingress.server).links.filter { !wanted.contains($0.name) }
 
             // The first live member of the group carries the traffic, so the group must follow the order in the wizard.
             let order = chain.egress.compactMap { outcome.linkNames[$0.id] }
-            if order.count > 1 {
+            // With a link about to go, the nodes that stay must come first even when only one is left.
+            if order.count > 1 || !extras.isEmpty {
                 _ = try await step(ingress.server.name, "Порядок egress", summary: { (ordered: LinkOrdered) in
                     (ordered.changed ? "изменён: " : "без изменений: ") + ordered.members.joined(separator: " → ")
                 }) {
@@ -183,15 +178,27 @@ final class ChainDeployer {
             }
 
             for node in chain.egress + [ingress] {
-                _ = try await step(node.server.name, RecoveryPlan.applyStep, summary: { $0 }) {
-                    let result = try await client.apply(on: node.server)
-                    if let id = result.operationID, !log.isEmpty {
-                        log[log.count - 1].remoteOperationID = id
-                    }
-                    let warnings = result.warnings.isEmpty ? "" : " · " + result.warnings.joined(separator: "; ")
-                    return result.outcome + warnings
-                }
+                try await applyNode(node, client: client)
             }
+
+            // Egress nodes removed from the chain. mihomo learns about a new link only from the `apply` above, so the
+            // check for another live route comes after it. Until the check passes the old link keeps working.
+            if !extras.isEmpty {
+                _ = try await step(ingress.server.name, "Проверить оставшийся маршрут", summary: { "работает " + $0 }) {
+                    try await self.waitForLiveLink(wanted, client: client, on: ingress.server)
+                }
+                // Recorded before the link goes: a failure later on must not lose track of the key on the old node.
+                try rememberKeys(of: extras, servers: knownServers)
+                for link in extras {
+                    _ = try await step(ingress.server.name, "Убрать связь \(link.name)", summary: { _ in "удалена" }) {
+                        try await client.linkRemove(name: link.name, on: ingress.server)
+                    }
+                }
+                try await applyNode(ingress, client: client)
+            }
+            try await revokePendingKeys(client: client, servers: knownServers, wanted: chain.egress.compactMap { node in
+                outcome.linkNames[node.id].map { LinkRemoval.Target(linkName: $0, host: node.server.host, port: node.server.port) }
+            })
             do {
                 try persist(.succeeded)
             } catch {
@@ -210,50 +217,85 @@ final class ChainDeployer {
         }
     }
 
-    /// Revokes the managed key on the old egress. An unreachable node stays in pending cleanup.
-    private func revokeManagedKey(_ link: NodeStatus.Link, servers: [ServerConfig], client: RulesdClient) async throws {
-        guard let server = servers.first(where: { $0.host == link.host && $0.port == link.port }) else {
-            try rememberPending(PendingCleanup(linkName: link.name, host: link.host, port: link.port, serverName: link.host))
-            throw DeployError.pendingCleanup(link.host)
-        }
-        do {
-            let status = try await client.status(on: server)
-            guard LinkRemoval.ownsManagedKey(authorized: status.authorized, linkName: link.name) else { return }
-            _ = try await step(server.name, "Отозвать ключ \(link.name)", summary: { _ in "отозван" }) {
-                try await client.linkRevoke(name: link.name, on: server)
+    private func applyNode(_ node: ChainConfig.Node, client: RulesdClient) async throws {
+        _ = try await step(node.server.name, RecoveryPlan.applyStep, summary: { $0 }) {
+            let result = try await client.apply(on: node.server)
+            if let id = result.operationID, !log.isEmpty {
+                log[log.count - 1].remoteOperationID = id
             }
-        } catch let error as DeployError {
-            throw error
-        } catch {
-            try rememberPending(PendingCleanup(linkName: link.name, host: link.host, port: link.port, serverName: server.name))
-            throw DeployError.pendingCleanup(server.name)
+            let warnings = result.warnings.isEmpty ? "" : " · " + result.warnings.joined(separator: "; ")
+            return result.outcome + warnings
         }
     }
 
-    private func retryPendingCleanup(client: RulesdClient, servers: [ServerConfig]) async throws {
-        var left: [PendingCleanup] = []
-        for item in pending.load() {
-            guard let server = servers.first(where: { $0.host == item.host && $0.port == item.port }) else {
-                left.append(item)
-                continue
-            }
+    /// Waits until mihomo on the ingress reports one of `wanted` alive and returns its name. The first check runs
+    /// right after a restart, so an empty or negative answer is asked again for a while.
+    private func waitForLiveLink(_ wanted: Set<String>, client: RulesdClient, on ingress: ServerConfig) async throws -> String {
+        let deadline = Date().addingTimeInterval(Self.liveLinkBudget)
+        while true {
+            let links = try await client.status(on: ingress).links
+            if let name = LinkRemoval.liveLink(links, keeping: wanted) { return name }
+            guard Date() < deadline else { throw DeployError.noAlternativeRoute }
+            try await Task.sleep(for: .seconds(3))
+        }
+    }
+
+    private func rememberKeys(of links: [NodeStatus.Link], servers: [ServerConfig]) throws {
+        let items = links.map { link in
+            PendingCleanup(
+                linkName: link.name, host: link.host, port: link.port,
+                serverName: servers.first { $0.host == link.host && $0.port == link.port }?.name ?? link.host
+            )
+        }
+        let ids = Set(items.map(\.id))
+        try savePending(pendingCleanup.filter { !ids.contains($0.id) } + items)
+    }
+
+    /// Revokes our key on nodes that left the chain, now or earlier. The new route already works, so a node that does
+    /// not answer (often it is simply gone) does not fail the deploy: it stays on the list and is asked again next time.
+    /// `wanted`: links of this chain; their keys are in use and must stay.
+    private func revokePendingKeys(client: RulesdClient, servers: [ServerConfig], wanted: [LinkRemoval.Target]) async throws {
+        let items = LinkRemoval.stillPending(pendingCleanup, wanted: wanted)
+        try savePending(items)
+        for item in items {
+            append(item.serverName, "Отозвать ключ \(item.linkName)", status: .running, detail: nil)
+            try persist()
             do {
-                let status = try await client.status(on: server)
-                if LinkRemoval.ownsManagedKey(authorized: status.authorized, linkName: item.linkName) {
-                    _ = try await client.linkRevoke(name: item.linkName, on: server)
+                guard let server = servers.first(where: { $0.host == item.host && $0.port == item.port }) else {
+                    throw DeployError.serverUnknown
                 }
+                let revoked = try await revokeIfOurs(item.linkName, on: server, client: client)
+                finishLast(.done, detail: revoked ? "отозван" : "уже отозван")
             } catch {
-                left.append(item)
+                finishLast(.skipped, detail: "не отозван, повторим при следующей установке: \(describe(error))")
             }
+            if log.last?.status == .done { try savePending(pendingCleanup.filter { $0.id != item.id }) }
+            try persist()
         }
-        try pending.save(left)
-        if !left.isEmpty { throw DeployError.pendingCleanup(left.map(\.serverName).joined(separator: ", ")) }
     }
 
-    private func rememberPending(_ item: PendingCleanup) throws {
-        var items = pending.load().filter { $0.id != item.id }
-        items.append(item)
+    /// false when the node no longer lists the key.
+    private func revokeIfOurs(_ linkName: String, on server: ServerConfig, client: RulesdClient) async throws -> Bool {
+        let status = try await client.status(on: server)
+        guard LinkRemoval.ownsManagedKey(authorized: status.authorized, linkName: linkName) else { return false }
+        _ = try await client.linkRevoke(name: linkName, on: server)
+        return true
+    }
+
+    /// The user says the old node is gone or was cleaned by hand. Nothing is changed on any server.
+    func forgetPendingCleanup() {
+        guard !isRunning else { return }
+        do {
+            try savePending([])
+        } catch {
+            lastError = "Список неотозванных ключей не изменён: \(describe(error))"
+        }
+    }
+
+    private func savePending(_ items: [PendingCleanup]) throws {
+        guard items != pendingCleanup else { return }
         try pending.save(items)
+        pendingCleanup = items
     }
 
     /// Called on launch: an interrupted deploy is compared with the servers. It is not resumed automatically.
@@ -481,7 +523,7 @@ enum DeployError: LocalizedError {
     case noHostKey(String)
     case linkDown(String)
     case noAlternativeRoute
-    case pendingCleanup(String)
+    case serverUnknown
     case proxyInUse(String)
 
     var errorDescription: String? {
@@ -491,8 +533,8 @@ enum DeployError: LocalizedError {
         case .noHostKey(let name): "Для \(name) не известен ключ сервера: подключитесь к нему один раз и подтвердите ключ"
         case .proxyInUse(let name): "Прокси на \(name) не удалён: правила этого узла ещё направляют трафик через него. Измените правила egress и повторите установку."
         case .linkDown(let name): "Связь \(name) создана, но порт на ingress не открылся: смотрите журнал selfvpn-link@\(name)"
-        case .noAlternativeRoute: "Связь не снята: нет другого живого egress, через который пойдёт трафик"
-        case .pendingCleanup(let name): "Узел \(name) недоступен: его управляемый ключ ещё не отозван, запись сохранена до следующей установки"
+        case .noAlternativeRoute: "Старая связь оставлена: ни один egress из цепочки пока не проходит проверку mihomo. Остальные изменения применены. Проверьте оставшиеся egress и повторите установку."
+        case .serverUnknown: "сервера нет в приложении"
         }
     }
 }

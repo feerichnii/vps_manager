@@ -356,8 +356,11 @@ final class ChainLogicTests: XCTestCase {
             NodeStatus.Link(name: "egress-2", host: "192.0.2.3", port: 22, user: "selfvpn-link", localPort: 16002,
                             remotePort: 1080, unit: "active", listening: true, inNode: true, alive: false, delayMS: 0),
         ]
-        XCTAssertTrue(LinkRemoval.alternativeAlive(links, keeping: ["egress-1"]))
-        XCTAssertFalse(LinkRemoval.alternativeAlive(links, keeping: ["egress-2"]))
+        XCTAssertEqual(LinkRemoval.liveLink(links, keeping: ["egress-1"]), "egress-1")
+        XCTAssertNil(LinkRemoval.liveLink(links, keeping: ["egress-2"]))
+        let notApplied = NodeStatus.Link(name: "egress-3", host: "192.0.2.4", port: 22, user: "selfvpn-link", localPort: 16003,
+                                         remotePort: 1080, unit: "active", listening: true, inNode: true, alive: nil, delayMS: 0)
+        XCTAssertNil(LinkRemoval.liveLink([notApplied], keeping: ["egress-3"]), "mihomo does not know this link before apply")
         XCTAssertTrue(LinkRemoval.ownsManagedKey(authorized: ["egress-2"], linkName: "egress-2"))
         XCTAssertFalse(LinkRemoval.ownsManagedKey(authorized: ["egress-1"], linkName: "egress-2"))
 
@@ -367,6 +370,32 @@ final class ChainLogicTests: XCTestCase {
         let item = PendingCleanup(linkName: "egress-2", host: "192.0.2.3", port: 22, serverName: "old")
         try store.save([item])
         XCTAssertEqual(store.load(), [item])
+    }
+
+    func testReturnedEgressIsNotRevokedByAnOldRecord() {
+        let returned = PendingCleanup(linkName: "egress-1", host: "192.0.2.2", port: 22, serverName: "a")
+        let renamed = PendingCleanup(linkName: "egress-3", host: "192.0.2.2", port: 22, serverName: "a")
+        let gone = PendingCleanup(linkName: "egress-1", host: "192.0.2.9", port: 22, serverName: "b")
+        let wanted = [LinkRemoval.Target(linkName: "egress-1", host: "192.0.2.2", port: 22)]
+        XCTAssertEqual(LinkRemoval.stillPending([returned, renamed, gone], wanted: wanted), [renamed, gone])
+        XCTAssertEqual(LinkRemoval.stillPending([returned], wanted: []), [returned])
+    }
+
+    @MainActor
+    func testPendingCleanupIsShownAndCanBeForgotten() throws {
+        let directory = FileManager.default.temporaryDirectory.appending(path: "forget-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let pending = PendingCleanupStore(url: directory.appending(path: "pending.json"))
+        let item = PendingCleanup(linkName: "egress-1", host: "192.0.2.9", port: 22, serverName: "gone")
+        try pending.save([item])
+        let deployer = ChainDeployer(
+            pool: SSHConnectionPool(keyProvider: { _ in throw SSHError.noKeyConfigured }),
+            store: OperationStore(directory: directory.appending(path: "operations")), pending: pending
+        )
+        XCTAssertEqual(deployer.pendingCleanup, [item])
+        deployer.forgetPendingCleanup()
+        XCTAssertEqual(deployer.pendingCleanup, [])
+        XCTAssertEqual(pending.load(), [])
     }
 
     func testEgressCheckComparesAddressesNotStrings() {
