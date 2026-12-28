@@ -9,11 +9,40 @@ enum RulesdError: LocalizedError, Equatable {
     case apiMismatch(server: Int, app: Int)
     case notInstalled
 
+    /// Error codes of the contract (`server/internal/apperr`). Unknown codes stay readable through `code`.
+    enum Kind: String, Sendable, CaseIterable {
+        case notInstalled = "not_installed"
+        case apiMismatch = "api_mismatch"
+        case validation
+        case revisionConflict = "revision_conflict"
+        case mihomoCheckFailed = "mihomo_check_failed"
+        case reloadFailedRolledBack = "reload_failed_rolled_back"
+        case reloadFailedDown = "reload_failed_down"
+        case linkUnreachable = "link_unreachable"
+        case permission
+        case `internal`
+        /// Another operation holds the node lock; nothing changed, retrying is safe.
+        case busy
+        /// The deadline passed: the outcome is unknown, not failed.
+        case timeout
+        /// Automatic rollback failed; a person has to look (docs/RECOVERY.md).
+        case recoveryRequired = "recovery_required"
+    }
+
+    var kind: Kind? { code.flatMap(Kind.init(rawValue:)) }
+
     var errorDescription: String? {
         switch self {
         case .server(_, let message, let detail):
-            if let detail, !detail.isEmpty { return "\(message): \(detail)" }
-            return message
+            var text = message
+            if let detail, !detail.isEmpty { text += ": \(detail)" }
+            switch kind {
+            case .busy: text += ". Узел занят другой операцией, ничего не изменено — повторите позже."
+            case .timeout: text += ". Результат неизвестен: проверьте состояние узла, прежде чем повторять."
+            case .recoveryRequired: text += ". Нужно ручное восстановление (docs/RECOVERY.md)."
+            default: break
+            }
+            return text
         case .transport(let output):
             if output.contains("a password is required") || output.contains("password is required") {
                 return "Нужен root или sudo без пароля (sudo -n). Вывод: \(output)"

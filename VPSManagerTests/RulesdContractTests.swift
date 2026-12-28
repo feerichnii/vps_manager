@@ -92,11 +92,155 @@ final class RulesdContractTests: XCTestCase {
         }
     }
 
+    // MARK: - Additive fields and new codes (T04)
+
+    private func decodeText<T: Decodable>(_ type: T.Type, _ text: String, exitCode: Int = 0) throws -> T {
+        try RulesdClient.decode(type, from: ExecResult(stdout: text, stderr: "", exitCode: exitCode, duration: 0))
+    }
+
+    private func golden(_ name: String) throws -> String {
+        try String(contentsOf: Self.testdata.appendingPathComponent("\(name).golden.json"), encoding: .utf8)
+    }
+
+    func testOldResponsesMeanUnknownNotHealthy() throws {
+        let status = try decode(NodeStatus.self, "status")
+        XCTAssertEqual(status.role, "ingress")
+        XCTAssertFalse(status.mihomo.active)
+        XCTAssertNil(status.operationID)
+        XCTAssertEqual(status.runtimeState, .unknown)
+        XCTAssertNil(status.recoveryRequired)
+
+        for name in ["apply", "rollback"] {
+            let result = try decode(ApplyResult.self, name)
+            XCTAssertNil(result.operationID, name)
+            XCTAssertEqual(result.runtimeState, .unknown, name)
+            XCTAssertNil(result.recoveryRequired, name)
+        }
+    }
+
+    func testNewResponsesCarryOperationFields() throws {
+        let apply = try decode(ApplyResult.self, "apply_operation")
+        XCTAssertEqual(apply.operationID, "op-20261228T120000Z-0001")
+        XCTAssertEqual(apply.runtimeState, .degraded)
+        XCTAssertEqual(apply.recoveryRequired, true)
+        XCTAssertTrue(apply.changed)
+
+        let rollback = try decode(ApplyResult.self, "rollback_operation")
+        XCTAssertNotNil(rollback.restoredID)
+        XCTAssertEqual(rollback.operationID, "op-20261228T120000Z-0001")
+
+        let status = try decode(NodeStatus.self, "status_operation")
+        XCTAssertEqual(status.runtimeState, .healthy)
+        XCTAssertNil(status.recoveryRequired, "false is omitted on the wire and stays «not said»")
+    }
+
+    func testUnknownFieldsAndValuesAreTolerated() throws {
+        let text = try golden("status_operation")
+            .replacingOccurrences(of: "\"runtime_state\": \"healthy\"", with: "\"runtime_state\": \"rebooting\", \"from_the_future\": {\"x\": 1}")
+        let status = try decodeText(NodeStatus.self, text)
+        XCTAssertEqual(status.runtimeState, .unknown, "an unknown state is not healthy")
+        XCTAssertEqual(status.operationID, "op-20261228T120000Z-0001")
+    }
+
+    func testMissingRequiredFieldIsAContractError() throws {
+        let text = try golden("status").replacingOccurrences(of: "\"role\": \"ingress\",", with: "")
+        XCTAssertThrowsError(try decodeText(NodeStatus.self, text)) { error in
+            guard case .transport(let message) = error as? RulesdError else { return XCTFail("\(error)") }
+            XCTAssertTrue(message.contains("контракт"), message)
+        }
+        let wrongType = try golden("apply_operation").replacingOccurrences(of: "\"recovery_required\": true", with: "\"recovery_required\": \"yes\"")
+        XCTAssertThrowsError(try decodeText(ApplyResult.self, wrongType))
+    }
+
+    func testMalformedResponseIsATransportError() {
+        for text in ["{\"role\": ", "", "not json", "[]"] {
+            XCTAssertThrowsError(try decodeText(NodeStatus.self, text), text) { error in
+                guard case .transport = error as? RulesdError else { return XCTFail("\(text): \(error)") }
+            }
+        }
+    }
+
+    func testNewErrorCodesAreRecognised() throws {
+        for (name, kind) in [
+            ("error_busy", RulesdError.Kind.busy),
+            ("error_timeout", .timeout),
+            ("error_recovery_required", .recoveryRequired),
+            ("error_not_installed", .notInstalled),
+        ] {
+            XCTAssertThrowsError(try RulesdClient.decode(ApplyResult.self, from: result(name, exitCode: 1))) { error in
+                XCTAssertEqual((error as? RulesdError)?.kind, kind, name)
+            }
+        }
+        let unknown = RulesdError.server(code: "from_the_future", message: "m", detail: nil)
+        XCTAssertNil(unknown.kind)
+        XCTAssertEqual(unknown.code, "from_the_future")
+        XCTAssertTrue(RulesdError.server(code: "timeout", message: "m", detail: nil).localizedDescription.contains("неизвестен"))
+    }
+
     func testSudoPasswordPromptIsExplained() {
         let output = ExecResult(stdout: "", stderr: "sudo: a password is required", exitCode: 1, duration: 0)
         XCTAssertThrowsError(try RulesdClient.decode(RulesSet.self, from: output)) { error in
             XCTAssertTrue(error.localizedDescription.contains("sudo -n"))
         }
+    }
+
+    // MARK: - Health needs evidence (T04)
+
+    private func chain() -> ChainConfig {
+        let ingress = Server(name: "in", host: "192.0.2.1", username: "root")
+        let egress = Server(name: "out", host: "192.0.2.2", username: "root")
+        let chain = Chain(name: "c")
+        let nodes = [
+            ChainNode(chainID: chain.id, serverID: ingress.id, role: .ingress),
+            ChainNode(chainID: chain.id, serverID: egress.id, role: .egress, linkName: "egress-1"),
+        ]
+        return chain.config(nodes: nodes, servers: [ingress, egress])
+    }
+
+    private func status(
+        controller: Bool = true, alive: Bool? = true, runtime: RulesdRuntimeState = .unknown, recovery: Bool? = nil
+    ) -> NodeStatus {
+        NodeStatus(
+            role: "ingress",
+            mihomo: .init(active: true, controller: controller, controllerError: nil),
+            links: [.init(name: "egress-1", host: "192.0.2.2", port: 22, user: "selfvpn-link", localPort: 16001,
+                          remotePort: 1080, unit: "active", listening: true, inNode: true, alive: alive, delayMS: 40)],
+            groups: [.init(name: "egress", type: "fallback", now: "egress-1", members: [])],
+            authorized: [],
+            runtimeState: runtime,
+            recoveryRequired: recovery
+        )
+    }
+
+    private func health(ingress: NodeStatus, egress: NodeStatus? = nil) -> ChainStatusService.Health {
+        let config = chain()
+        let egressStatus = egress ?? NodeStatus(
+            role: "egress", mihomo: .init(active: true, controller: true, controllerError: nil),
+            links: [], groups: [], authorized: ["ingress"]
+        )
+        return ChainStatusService.health(config: config, nodes: [
+            config.ingress!.id: .init(status: ingress, checkedAt: .now),
+            config.egress[0].id: .init(status: egressStatus, checkedAt: .now),
+        ])
+    }
+
+    func testStatusWithoutEvidenceIsNotHealthy() {
+        XCTAssertEqual(health(ingress: status()), .ok, "controller answered and the link is alive")
+        XCTAssertEqual(health(ingress: status(controller: false, alive: nil)), .unknown, "no controller, no data")
+        XCTAssertEqual(health(ingress: status(alive: nil)), .unknown, "no health check yet")
+        XCTAssertEqual(health(ingress: status(controller: false, alive: nil, runtime: .healthy)), .unknown,
+                       "a claim without evidence is not enough")
+    }
+
+    func testServerReportedStatesAreHonoured() {
+        guard case .degraded = health(ingress: status(runtime: .degraded)) else { return XCTFail("degraded") }
+        guard case .down = health(ingress: status(runtime: .down)) else { return XCTFail("down") }
+        let broken = NodeStatus(
+            role: "egress", mihomo: .init(active: true, controller: true, controllerError: nil),
+            links: [], groups: [], authorized: [], recoveryRequired: true
+        )
+        guard case .down(let why) = health(ingress: status(), egress: broken) else { return XCTFail("recovery") }
+        XCTAssertTrue(why.contains("восстановление"), why)
     }
 
     func testCommandQuotesEveryArgument() {

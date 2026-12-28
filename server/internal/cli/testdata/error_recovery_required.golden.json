@@ -1,0 +1,7 @@
+{
+  "error": {
+    "code": "recovery_required",
+    "message": "сообщение",
+    "detail": "подробности"
+  }
+}

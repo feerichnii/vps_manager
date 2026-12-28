@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/feerichnii/vps_manager/server/internal/apperr"
+	"github.com/feerichnii/vps_manager/server/internal/apply"
 	"github.com/feerichnii/vps_manager/server/internal/mihomoapi"
 	"github.com/feerichnii/vps_manager/server/internal/paths"
 	"github.com/feerichnii/vps_manager/server/internal/rules"
@@ -52,6 +53,7 @@ type statusResult struct {
 	Links      []linkStatus  `json:"links"`
 	Groups     []groupStatus `json:"groups"`
 	Authorized []string      `json:"authorized"`
+	apply.Operation
 }
 
 func aliveFrom(p mihomoapi.Proxy, known bool) (*bool, int) {

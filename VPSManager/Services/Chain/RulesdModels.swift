@@ -133,6 +133,28 @@ struct RulesDiff: Decodable, Sendable, Equatable {
     }
 }
 
+/// `runtime_state` (additive in api 1). A server that does not send it, or sends a value this build does not know,
+/// is `.unknown`: the absence of a claim is never read as "healthy".
+enum RulesdRuntimeState: String, Decodable, Sendable, Equatable {
+    case healthy
+    case starting
+    case degraded
+    case down
+    case unknown
+
+    init(from decoder: Decoder) throws {
+        self = Self(rawValue: try decoder.singleValueContainer().decode(String.self)) ?? .unknown
+    }
+}
+
+/// Fields every operation response may carry (`operation_id`, `runtime_state`, `recovery_required`).
+/// Older servers omit them, so each one is optional on the wire.
+enum RulesdOperationKeys: String, CodingKey {
+    case operationID = "operation_id"
+    case runtimeState = "runtime_state"
+    case recoveryRequired = "recovery_required"
+}
+
 struct ApplyResult: Decodable, Sendable, Equatable {
     let revision: String
     let nodeRevision: String
@@ -141,12 +163,32 @@ struct ApplyResult: Decodable, Sendable, Equatable {
     let warnings: [String]
     /// Only in `rollback` responses.
     let restoredID: String?
+    var operationID: String? = nil
+    var runtimeState: RulesdRuntimeState = .unknown
+    /// nil — the server did not say (older rulesd).
+    var recoveryRequired: Bool? = nil
 
     enum CodingKeys: String, CodingKey {
         case revision, changed, warnings
         case nodeRevision = "node_revision"
         case historyID = "history_id"
         case restoredID = "restored_id"
+    }
+}
+
+extension ApplyResult {
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        revision = try c.decode(String.self, forKey: .revision)
+        nodeRevision = try c.decode(String.self, forKey: .nodeRevision)
+        changed = try c.decode(Bool.self, forKey: .changed)
+        historyID = try c.decodeIfPresent(String.self, forKey: .historyID)
+        warnings = try c.decode([String].self, forKey: .warnings)
+        restoredID = try c.decodeIfPresent(String.self, forKey: .restoredID)
+        let op = try decoder.container(keyedBy: RulesdOperationKeys.self)
+        operationID = try op.decodeIfPresent(String.self, forKey: .operationID)
+        runtimeState = try op.decodeIfPresent(RulesdRuntimeState.self, forKey: .runtimeState) ?? .unknown
+        recoveryRequired = try op.decodeIfPresent(Bool.self, forKey: .recoveryRequired)
     }
 }
 
@@ -331,6 +373,29 @@ struct NodeStatus: Decodable, Sendable, Equatable {
     let links: [Link]
     let groups: [Group]
     let authorized: [String]
+    var operationID: String? = nil
+    var runtimeState: RulesdRuntimeState = .unknown
+    /// nil — the server did not say (older rulesd).
+    var recoveryRequired: Bool? = nil
+
+    enum CodingKeys: String, CodingKey {
+        case role, mihomo, links, groups, authorized
+    }
+}
+
+extension NodeStatus {
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        role = try c.decode(String.self, forKey: .role)
+        mihomo = try c.decode(Mihomo.self, forKey: .mihomo)
+        links = try c.decode([Link].self, forKey: .links)
+        groups = try c.decode([Group].self, forKey: .groups)
+        authorized = try c.decode([String].self, forKey: .authorized)
+        let op = try decoder.container(keyedBy: RulesdOperationKeys.self)
+        operationID = try op.decodeIfPresent(String.self, forKey: .operationID)
+        runtimeState = try op.decodeIfPresent(RulesdRuntimeState.self, forKey: .runtimeState) ?? .unknown
+        recoveryRequired = try op.decodeIfPresent(Bool.self, forKey: .recoveryRequired)
+    }
 }
 
 struct DoctorReport: Decodable, Sendable, Equatable {

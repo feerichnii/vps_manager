@@ -1,5 +1,5 @@
 // Package system — вызовы внешних программ (systemctl, ssh-keygen и др.) с таймаутом.
-// Программы ищутся через PATH: тесты подкладывают заглушки.
+// Программы ищутся через PATH: тесты подкладывают заглушки или подменяют runner.
 package system
 
 import (
@@ -10,6 +10,23 @@ import (
 )
 
 const defaultTimeout = 60 * time.Second
+
+// Runner запускает программу и возвращает объединённый stdout+stderr.
+type Runner func(ctx context.Context, name string, args ...string) ([]byte, error)
+
+func execRunner(ctx context.Context, name string, args ...string) ([]byte, error) {
+	return exec.CommandContext(ctx, name, args...).CombinedOutput()
+}
+
+// runner — точка подмены для тестов; в работе это exec.
+var runner Runner = execRunner
+
+// SetRunner подменяет запуск программ (только для тестов) и возвращает функцию восстановления.
+func SetRunner(r Runner) (restore func()) {
+	prev := runner
+	runner = r
+	return func() { runner = prev }
+}
 
 // Run запускает программу и возвращает объединённый stdout+stderr.
 func Run(name string, args ...string) ([]byte, error) {
@@ -24,7 +41,7 @@ func RunAs(user, name string, args ...string) ([]byte, error) {
 		args = append([]string{"-u", user, "--", name}, args...)
 		name = "runuser"
 	}
-	return exec.CommandContext(ctx, name, args...).CombinedOutput()
+	return runner(ctx, name, args...)
 }
 
 // Systemctl запускает systemctl.

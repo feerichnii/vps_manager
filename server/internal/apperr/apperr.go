@@ -17,6 +17,12 @@ const (
 	LinkUnreachable        = "link_unreachable"
 	Permission             = "permission"
 	Internal               = "internal"
+	// Busy — узел занят другой операцией (lock); ничего не изменено, повтор безопасен.
+	Busy = "busy"
+	// Timeout — операция не уложилась в срок; результат неизвестен, это не ошибка применения.
+	Timeout = "timeout"
+	// RecoveryRequired — автоматический откат не удался, нужен ручной разбор (docs/RECOVERY.md).
+	RecoveryRequired = "recovery_required"
 )
 
 type Error struct {

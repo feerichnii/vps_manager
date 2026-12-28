@@ -1,0 +1,7 @@
+{
+  "error": {
+    "code": "timeout",
+    "message": "сообщение",
+    "detail": "подробности"
+  }
+}

@@ -41,7 +41,7 @@ final class ChainDeployer {
     @ObservationIgnored private var current: DeployOperation?
 
     /// Name of the fallback group on the ingress that rules and the default route point to.
-    static let egressGroup = "egress"
+    nonisolated static let egressGroup = "egress"
 
     init(pool: SSHConnectionPool, components: ComponentStore = ComponentStore(), store: OperationStore = .standard) {
         self.pool = pool

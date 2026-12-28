@@ -45,6 +45,15 @@ type Result struct {
 	Changed      bool     `json:"changed"`
 	HistoryID    string   `json:"history_id,omitempty"`
 	Warnings     []string `json:"warnings"`
+	Operation
+}
+
+// Operation — аддитивные поля операции (api: 1). Пустые значения не выводятся: клиент обязан
+// считать их отсутствие «неизвестно», а не «всё в порядке».
+type Operation struct {
+	OperationID      string `json:"operation_id,omitempty"`
+	RuntimeState     string `json:"runtime_state,omitempty"` // healthy | starting | degraded | down
+	RecoveryRequired bool   `json:"recovery_required,omitempty"`
 }
 
 // Apply применяет узел и правила. Ошибки типизированы (*apperr.Error).

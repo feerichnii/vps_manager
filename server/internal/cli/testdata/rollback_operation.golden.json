@@ -1,0 +1,11 @@
+{
+  "revision": "sha256:<hex>",
+  "node_revision": "sha256:<hex>",
+  "changed": true,
+  "history_id": "<history-id>",
+  "warnings": [],
+  "operation_id": "op-20261228T120000Z-0001",
+  "runtime_state": "degraded",
+  "recovery_required": true,
+  "restored_id": "<history-id>"
+}

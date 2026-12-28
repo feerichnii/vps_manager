@@ -61,7 +61,9 @@ final class ChainStatusService {
     }
 
     /// The group on the ingress that carries traffic and its currently selected member.
-    var activeEgress: (group: String, member: String)? {
+    var activeEgress: (group: String, member: String)? { Self.activeEgress(config: config, nodes: nodes) }
+
+    nonisolated static func activeEgress(config: ChainConfig?, nodes: [UUID: NodeState]) -> (group: String, member: String)? {
         guard let ingress = config?.ingress, let group = nodes[ingress.id]?.status?.groups.first(where: { $0.name == ChainDeployer.egressGroup }),
               let now = group.now else { return nil }
         return (group.name, now)
@@ -76,7 +78,11 @@ final class ChainStatusService {
     }
 
     /// State of the servers only. What the user sees is `overall`, which also needs the tunnel and the traffic check.
-    var health: Health {
+    var health: Health { Self.health(config: config, nodes: nodes) }
+
+    /// `.ok` needs positive evidence: the ingress controller answered and at least one link is alive.
+    /// A status that merely lacks complaints (no checks yet, an older rulesd without `runtime_state`) is `.unknown`.
+    nonisolated static func health(config: ChainConfig?, nodes: [UUID: NodeState]) -> Health {
         guard let config else { return .unknown }
         guard let ingress = config.ingress else { return .down("сервер ingress удалён из приложения: измените цепочку") }
         guard !config.egress.isEmpty else { return .down("в цепочке не осталось egress: измените цепочку") }
@@ -95,11 +101,14 @@ final class ChainStatusService {
         }
         if problems.count == config.egress.count { return .down(problems.joined(separator: "; ")) }
 
-        if let active = activeEgress, let first = config.egress.first?.linkName, active.member != first {
+        if let active = activeEgress(config: config, nodes: nodes), let first = config.egress.first?.linkName, active.member != first {
             problems.insert("работает резервный \(active.member)", at: 0)
         }
         if !dead.isEmpty { problems.append("недоступно: " + dead.map(\.name).joined(separator: ", ")) }
-        return problems.isEmpty ? .ok : .degraded(problems.joined(separator: "; "))
+        if status.runtimeState == .degraded { problems.append("\(ingress.server.name): сервер сообщает о деградации") }
+        guard problems.isEmpty else { return .degraded(problems.joined(separator: "; ")) }
+        let proven = status.mihomo.controller && status.links.contains { $0.alive == true && $0.unit == "active" }
+        return proven ? .ok : .unknown
     }
 
     /// Verdict for the whole path: servers, tunnel and the end-to-end traffic check.
@@ -135,6 +144,8 @@ final class ChainStatusService {
 
     private nonisolated static func problem(of node: ChainConfig.Node, _ state: NodeState) -> String? {
         if let error = state.error { return "\(node.server.name): \(error)" }
+        if state.status?.recoveryRequired == true { return "\(node.server.name): нужно ручное восстановление (docs/RECOVERY.md)" }
+        if state.status?.runtimeState == .down { return "\(node.server.name): сервер сообщает, что узел не работает" }
         if state.status?.mihomo.active == false { return "\(node.server.name): mihomo не запущен" }
         return nil
     }
