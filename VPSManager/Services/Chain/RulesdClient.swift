@@ -70,13 +70,16 @@ struct RulesdClient: Sendable {
     static let supportedAPI = 1
     static let installedBinary = "/usr/local/bin/rulesd"
 
-    /// Server worst case for apply/rollback is about 125 s (server/internal/cli/cli.go: lock 15 + mihomo -t 30 +
-    /// restart 30 + readiness 10 + rollback 40). The client waits longer, so a slow but finished operation is not "unknown".
-    static let applyTimeout: TimeInterval = 150
+    /// Server worst case for apply/rollback is about 165 s (server/internal/cli/cli.go: lock 15 + recovery of an
+    /// interrupted operation 40 + mihomo -t 30 + restart 30 + readiness 10 + rollback 40). The client waits longer,
+    /// so a slow but finished operation is not "unknown".
+    static let applyTimeout: TimeInterval = 200
     /// install = preflight, units, release switch and the same apply budget, plus `enable --now`.
     static let installTimeout: TimeInterval = 300
-    /// Plain mutations wait for the node lock (15 s) before doing quick file work.
-    static let mutationTimeout: TimeInterval = 60
+    /// Plain mutations wait for the node lock (15 s) and recovery of an interrupted apply (40 s) before quick file work.
+    static let mutationTimeout: TimeInterval = 90
+    /// link add also probes the new link over SSH.
+    static let linkAddTimeout: TimeInterval = mutationTimeout + 40
 
     let pool: SSHConnectionPool
     var uploader: RemoteUploader { RemoteUploader(pool: pool) }
@@ -188,7 +191,7 @@ struct RulesdClient: Sendable {
         try await withStagedFile(Data((hostKey + "\n").utf8), named: "egress-host.pub", on: ingress) { path in
             var args = ["link", "add", "--name", name, "--host", egress.host, "--port", String(egress.port), "--host-key-file", path]
             if let group { args += ["--group", group] }
-            return try await call(args, on: ingress, timeout: 90, mutating: true)
+            return try await call(args, on: ingress, timeout: Self.linkAddTimeout, mutating: true)
         }
     }
 

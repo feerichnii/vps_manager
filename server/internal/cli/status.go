@@ -2,13 +2,17 @@ package cli
 
 import (
 	"context"
+	"errors"
 	"os"
 	"time"
 
 	"github.com/feerichnii/vps_manager/server/internal/apperr"
 	"github.com/feerichnii/vps_manager/server/internal/apply"
 	"github.com/feerichnii/vps_manager/server/internal/mihomoapi"
+	"github.com/feerichnii/vps_manager/server/internal/node"
 	"github.com/feerichnii/vps_manager/server/internal/paths"
+	"github.com/feerichnii/vps_manager/server/internal/readiness"
+	"github.com/feerichnii/vps_manager/server/internal/render"
 	"github.com/feerichnii/vps_manager/server/internal/rules"
 	"github.com/feerichnii/vps_manager/server/internal/sshkeys"
 	"github.com/feerichnii/vps_manager/server/internal/system"
@@ -134,12 +138,33 @@ func cmdStatus(ctx *Context, args []string) (any, error) {
 	}
 
 	// Без секрета контроллера готовность не доказать: runtime_state остаётся неизвестным.
-	if env, err := ctx.env(); err == nil && env["MIHOMO_SECRET"] != "" {
+	if spec, ok := ctx.runtimeSpec(n); ok {
 		rctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
-		res.RuntimeState = string(ctx.prober().Check(rctx, readinessSpec(n, env["MIHOMO_SECRET"])).State)
+		res.RuntimeState = string(ctx.prober().Check(rctx, spec).State)
 		cancel()
 	}
 	return res, nil
+}
+
+// runtimeSpec — что должно работать сейчас. Работает применённый mihomo.yaml (его порт и секрет),
+// а не желаемый node.yaml: после отката они расходятся. Конфига ещё нет — то, что запустит apply.
+func (c *Context) runtimeSpec(n *node.Node) (readiness.Spec, bool) {
+	cfg, err := os.ReadFile(c.Paths.Mihomo())
+	if err == nil {
+		rt, err := render.RuntimeOf(cfg)
+		if err != nil || rt.Secret == "" {
+			return readiness.Spec{}, false
+		}
+		return readiness.Spec{Unit: paths.MihomoUnit, SocksPort: rt.SocksPort, ControllerPort: rt.ControllerPort, ControllerSecret: rt.Secret}, true
+	}
+	if !errors.Is(err, os.ErrNotExist) {
+		return readiness.Spec{}, false
+	}
+	env, err := c.env()
+	if err != nil || env["MIHOMO_SECRET"] == "" {
+		return readiness.Spec{}, false
+	}
+	return readinessSpec(n, env["MIHOMO_SECRET"]), true
 }
 
 func trimState(out []byte) string {

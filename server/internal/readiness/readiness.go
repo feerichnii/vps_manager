@@ -136,6 +136,23 @@ func (p Prober) Check(ctx context.Context, s Spec) Report {
 	return Report{Healthy, ""}
 }
 
+// Running — служба запущена или запускается (ActiveState active/activating/reloading).
+// Ошибка — состояние неизвестно.
+func (p Prober) Running(unit string) (bool, error) {
+	out, err := p.Systemctl("show", "-p", "ActiveState", unit)
+	if err != nil {
+		return false, errors.New("systemctl show не ответил: " + firstLine(out, err))
+	}
+	switch st := parseProps(out)["ActiveState"]; st {
+	case "active", "activating", "reloading":
+		return true, nil
+	case "":
+		return false, errors.New("systemctl show не сообщил состояние службы")
+	default:
+		return false, nil
+	}
+}
+
 type ownership int
 
 const (

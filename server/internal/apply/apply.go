@@ -44,11 +44,33 @@ type Config struct {
 	// Reload перезапускает mihomo; nil — конфиг пишется без перезапуска.
 	Reload func() ([]byte, error)
 	// Ready — проверка готовности после reload (readiness.Prober.Wait); nil — не проверять.
-	// Успех — только Healthy или Degraded; иначе откат.
-	Ready        func(ctx context.Context, n *node.Node) readiness.Report
+	// Spec берётся из самого конфига (порт, секрет controller), поэтому откат проверяет прежний
+	// runtime, а не новый. Unit не заполнен. Успех — только Healthy или Degraded; иначе откат.
+	Ready        func(ctx context.Context, s readiness.Spec) readiness.Report
 	ReadyTimeout time.Duration // 0 — DefaultReadyWait
+	// Running — работала ли служба до операции; nil — считать, что работала, если был конфиг.
+	Running func() (bool, error)
+	// Stop останавливает службу, когда откат возвращает её в «не работала»; nil — не умеем.
+	Stop func() ([]byte, error)
+
+	// OpsDir — журналы операций (root-only); пусто — без журнала и восстановления после обрыва.
+	OpsDir string
 
 	Now func() time.Time
+}
+
+func (cfg Config) now() time.Time {
+	if cfg.Now != nil {
+		return cfg.Now()
+	}
+	return time.Now()
+}
+
+func (cfg Config) mode() os.FileMode {
+	if cfg.FileMode == 0 {
+		return 0o640
+	}
+	return cfg.FileMode
 }
 
 type Result struct {
@@ -69,11 +91,12 @@ type Operation struct {
 }
 
 // Apply применяет узел и правила. Ошибки типизированы (*apperr.Error).
+//
+// Ход операции записывается в журнал (Config.OpsDir) до замены конфига; при отказе возвращается
+// прежнее состояние целиком: конфиг или его отсутствие и прежний runtime, проверенный по прежнему
+// конфигу. Это откат транзакции, а не набора правил: rules.yaml и node.yaml откатывает вызывающий.
 func Apply(cfg Config, n *node.Node, f *rules.File) (*Result, error) {
-	mode := cfg.FileMode
-	if mode == 0 {
-		mode = 0o640
-	}
+	mode := cfg.mode()
 	cfgYAML, err := render.Render(n, f, render.Options{Getenv: cfg.Getenv})
 	if err != nil {
 		return nil, apperr.Wrap(apperr.Validation, "конфиг не собран", err)
@@ -90,6 +113,12 @@ func Apply(cfg Config, n *node.Node, f *rules.File) (*Result, error) {
 		return nil, apperr.Wrap(apperr.Permission, "не удалось прочитать текущий конфиг mihomo, ничего не изменено", err)
 	}
 	res.Changed = !hadPrev || string(prev) != string(cfgYAML)
+	wasRunning := hadPrev
+	if cfg.Running != nil {
+		if wasRunning, err = cfg.Running(); err != nil {
+			return nil, apperr.Wrap(apperr.Internal, "не удалось узнать состояние mihomo, ничего не изменено", err)
+		}
+	}
 
 	if err := os.MkdirAll(filepath.Dir(cfg.OutPath), 0o750); err != nil {
 		return nil, apperr.Wrap(apperr.Permission, "не удалось создать каталог конфига", err)
@@ -118,16 +147,32 @@ func Apply(cfg Config, n *node.Node, f *rules.File) (*Result, error) {
 		}
 	}
 
+	var op *opLog
+	if cfg.OpsDir != "" {
+		if op, err = begin(cfg.OpsDir, cfg.now, prev, hadPrev, wasRunning); err != nil {
+			return nil, apperr.Wrap(apperr.Permission, "не удалось записать журнал операции, ничего не изменено", err)
+		}
+		res.OperationID = op.j.ID
+	}
+	// Фаза не записалась — не повод останавливаться: reconcile сверяет диск со снимком сам.
+	phase := func(p Phase, problem string) {
+		if err := op.set(p, problem); err != nil {
+			res.Warnings = append(res.Warnings, err.Error())
+		}
+	}
+
 	if err := staged.Commit(); err != nil {
 		if !fsutil.Replaced(err) {
-			return nil, apperr.Wrap(apperr.Permission, "не удалось заменить конфиг", err)
+			phase(PhaseRolledBack, "конфиг не заменён")
+			return nil, apperr.Wrap(apperr.Permission, "не удалось заменить конфиг", err).WithOperation(res.OperationID)
 		}
 		res.Warnings = append(res.Warnings, err.Error())
 	}
+	phase(PhaseReplaced, "")
 
-	ready, err := reloadAndWait(cfg, n)
+	ready, err := reloadAndWait(cfg, cfgYAML, func() { phase(PhaseRestarted, "") })
 	if err != nil {
-		return nil, rollback(cfg, n, prev, hadPrev, mode, err)
+		return nil, cfg.rollback(op, prev, hadPrev, wasRunning, err)
 	}
 	res.RuntimeState = string(ready.State)
 	if ready.State == readiness.Degraded {
@@ -135,15 +180,19 @@ func Apply(cfg Config, n *node.Node, f *rules.File) (*Result, error) {
 	}
 
 	if cfg.HistoryDir != "" {
-		now := time.Now
-		if cfg.Now != nil {
-			now = cfg.Now
-		}
-		if id, err := recordHistory(cfg.HistoryDir, f, now()); err != nil {
+		if id, err := recordHistory(cfg.HistoryDir, f, cfg.now()); err != nil {
 			res.Warnings = append(res.Warnings, "история не записана: "+err.Error())
 		} else {
 			res.HistoryID = id
 		}
+	}
+	phase(PhaseCommitted, "")
+	if op != nil {
+		ops, _ := openOps(cfg.OpsDir, cfg.now)
+		for _, stuck := range unfinished(ops, op.j.ID) {
+			_ = stuck.set(PhaseSuperseded, "после неудачного восстановления применён и подтверждён новый конфиг ("+op.j.ID+")")
+		}
+		pruneOps(ops)
 	}
 	return res, nil
 }
@@ -161,49 +210,110 @@ func recordHistory(dir string, f *rules.File, now time.Time) (string, error) {
 	return e.ID, err
 }
 
-// reloadAndWait перезапускает mihomo и ждёт доказанной готовности. Без Ready состояние неизвестно
-// (Report{}), но это не ошибка: так работает запись конфига без проверки runtime.
-func reloadAndWait(cfg Config, n *node.Node) (readiness.Report, error) {
+// reloadAndWait перезапускает mihomo и ждёт доказанной готовности по конфигу conf. Без Ready
+// состояние неизвестно (Report{}), но это не ошибка: так работает запись конфига без проверки runtime.
+func reloadAndWait(cfg Config, conf []byte, restarted func()) (readiness.Report, error) {
 	if cfg.Reload == nil {
 		return readiness.Report{}, nil
 	}
 	if out, err := cfg.Reload(); err != nil {
 		return readiness.Report{}, fmt.Errorf("%w: %s", err, system.Tail(out))
 	}
+	if restarted != nil {
+		restarted()
+	}
 	if cfg.Ready == nil {
 		return readiness.Report{}, nil
 	}
-	timeout := cfg.ReadyTimeout
-	if timeout <= 0 {
-		timeout = DefaultReadyWait
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), timeout)
-	defer cancel()
-	r := cfg.Ready(ctx, n)
+	r := cfg.readyFor(conf)
 	if !r.State.Ready() {
 		state := string(r.State)
 		if state == "" {
 			state = "unknown"
 		}
-		return r, fmt.Errorf("после reload узел не готов за %s (%s): %s", timeout, state, r.Problem)
+		return r, fmt.Errorf("после reload узел не готов за %s (%s): %s", cfg.readyTimeout(), state, r.Problem)
 	}
 	return r, nil
 }
 
-// rollback возвращает прежний конфиг. Мало вернуть файл: после упавшего `systemctl restart`
-// mihomo лежит, поэтому прежний конфиг надо ещё и перезагрузить.
-func rollback(cfg Config, n *node.Node, prev []byte, hadPrev bool, mode os.FileMode, cause error) error {
-	if !hadPrev {
-		_ = os.Remove(cfg.OutPath)
-		return apperr.New(apperr.ReloadFailedDown, "reload упал, нового конфига нет, прежнего не было — mihomo может быть остановлен").WithDetail(cause.Error())
+func (cfg Config) readyTimeout() time.Duration {
+	if cfg.ReadyTimeout > 0 {
+		return cfg.ReadyTimeout
 	}
-	if err := fsutil.WriteFileAtomic(cfg.OutPath, prev, mode, cfg.Group); err != nil && !fsutil.Replaced(err) {
-		return apperr.New(apperr.ReloadFailedDown, "reload упал, и вернуть прежний конфиг не удалось — mihomo может быть остановлен").WithDetail(cause.Error() + "; " + err.Error())
+	return DefaultReadyWait
+}
+
+// readyFor ждёт готовности runtime, который описывает конфиг conf.
+func (cfg Config) readyFor(conf []byte) readiness.Report {
+	rt, err := render.RuntimeOf(conf)
+	if err != nil {
+		return readiness.Report{State: readiness.Unknown, Problem: err.Error()}
 	}
-	if _, err := reloadAndWait(cfg, n); err != nil {
-		return apperr.New(apperr.ReloadFailedDown, "reload упал; прежний конфиг возвращён, но его reload тоже упал — mihomo может быть остановлен").WithDetail(cause.Error() + "; " + err.Error())
+	ctx, cancel := context.WithTimeout(context.Background(), cfg.readyTimeout())
+	defer cancel()
+	return cfg.Ready(ctx, readiness.Spec{SocksPort: rt.SocksPort, ControllerPort: rt.ControllerPort, ControllerSecret: rt.Secret})
+}
+
+// restore возвращает состояние до операции: прежний конфиг (или его отсутствие) и прежний runtime.
+// Успех — только подтверждённый: служба работала — перезапущена и готова по прежнему конфигу
+// (его порт и секрет, а не новые); не работала — остановлена. Мало вернуть файл: после упавшего
+// `systemctl restart` mihomo лежит.
+func (cfg Config) restore(prev []byte, hadPrev, wasRunning bool) error {
+	if hadPrev {
+		if err := durable(fsutil.WriteFileAtomic(cfg.OutPath, prev, cfg.mode(), cfg.Group)); err != nil {
+			return fmt.Errorf("прежний конфиг не возвращён: %w", err)
+		}
+	} else if err := os.Remove(cfg.OutPath); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("новый конфиг не удалён: %w", err)
 	}
-	return apperr.New(apperr.ReloadFailedRolledBack, "reload упал, прежний конфиг возвращён и перезагружен").WithDetail(cause.Error())
+	if cfg.Reload == nil {
+		return nil
+	}
+	if wasRunning && hadPrev {
+		if _, err := reloadAndWait(cfg, prev, nil); err != nil {
+			return fmt.Errorf("прежний конфиг не поднялся: %w", err)
+		}
+		return nil
+	}
+	if cfg.Stop == nil {
+		return errors.New("остановить службу нечем")
+	}
+	if out, err := cfg.Stop(); err != nil {
+		return fmt.Errorf("служба не остановлена: %w: %s", err, system.Tail(out))
+	}
+	if cfg.Running != nil {
+		running, err := cfg.Running()
+		if err != nil {
+			return fmt.Errorf("остановка не подтверждена: %w", err)
+		}
+		if running {
+			return errors.New("служба всё ещё работает после остановки")
+		}
+	}
+	if wasRunning {
+		return errors.New("служба работала без конфига rulesd; вернуть это состояние нельзя, она остановлена")
+	}
+	return nil
+}
+
+// rollback — откат после неудачного reload: журнал закрывается rolled_back или остаётся
+// recovery_required (тогда следующая мутация повторит восстановление).
+func (cfg Config) rollback(op *opLog, prev []byte, hadPrev, wasRunning bool, cause error) error {
+	id := ""
+	if op != nil {
+		id = op.j.ID
+	}
+	if err := cfg.restore(prev, hadPrev, wasRunning); err != nil {
+		_ = op.set(PhaseRecoveryRequired, cause.Error()+"; откат: "+err.Error())
+		return apperr.New(apperr.ReloadFailedDown, "reload упал, и вернуть прежнее состояние не удалось — mihomo может быть остановлен").
+			WithDetail(cause.Error() + "; откат: " + err.Error()).WithOperation(id)
+	}
+	_ = op.set(PhaseRolledBack, cause.Error())
+	msg := "reload упал, прежний конфиг возвращён и перезагружен"
+	if !wasRunning {
+		msg = "reload упал, прежнее состояние возвращено: служба остановлена, как и была"
+	}
+	return apperr.New(apperr.ReloadFailedRolledBack, msg).WithDetail(cause.Error()).WithOperation(id)
 }
 
 // ErrCheckTimeout — `mihomo -t` не уложился в срок и убит вместе с дочерними процессами.

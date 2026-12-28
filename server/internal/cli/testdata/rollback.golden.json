@@ -4,6 +4,7 @@
   "changed": true,
   "history_id": "<history-id>",
   "warnings": [],
+  "operation_id": "<operation-id>",
   "runtime_state": "healthy",
   "restored_id": "<history-id>"
 }

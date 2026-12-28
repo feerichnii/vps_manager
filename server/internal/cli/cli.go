@@ -21,8 +21,10 @@ import (
 // APIVersion растёт при несовместимых изменениях формата ответов.
 const APIVersion = 1
 
-// Сроки серверных шагов. Худший случай apply/rollback — lock + mihomo -t + restart + готовность
-// + откат (restart + готовность) ≈ 15+30+30+10+30+10 = 125 с; клиент ждёт ответа дольше (RulesdClient).
+// Сроки серверных шагов. Худший случай apply/rollback — lock + восстановление прерванной операции
+// (restart + готовность) + mihomo -t + restart + готовность + откат (restart + готовность)
+// ≈ 15+40+30+30+10+40 = 165 с; клиент ждёт ответа дольше (RulesdClient). Прочие мутации до своей
+// работы тратят не больше lock + восстановление = 55 с.
 const (
 	DefaultLockWait      = 15 * time.Second
 	DefaultReloadTimeout = 30 * time.Second

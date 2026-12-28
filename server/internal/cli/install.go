@@ -344,7 +344,7 @@ func cmdInstall(ctx *Context, args []string) (any, error) {
 	}
 	st.add("directories", dirChanged, "")
 
-	unlock, err := ctx.lock()
+	unlock, err := ctx.lockForRepair()
 	if err != nil {
 		return nil, err
 	}

@@ -49,6 +49,9 @@ func syncDir(dir string) error {
 	return d.Sync()
 }
 
+// SyncDir сбрасывает на диск записи каталога (новые и переименованные файлы в нём).
+func SyncDir(dir string) error { return ops.syncDir(dir) }
+
 func lookupGroup(name string) (int, error) {
 	g, err := user.LookupGroup(name)
 	if err != nil {

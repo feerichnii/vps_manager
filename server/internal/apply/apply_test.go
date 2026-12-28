@@ -256,8 +256,8 @@ func TestApplyFirstReloadFailsRemovesConfig(t *testing.T) {
 	}
 }
 
-func readyAs(state readiness.State, problem string) func(context.Context, *node.Node) readiness.Report {
-	return func(context.Context, *node.Node) readiness.Report {
+func readyAs(state readiness.State, problem string) func(context.Context, readiness.Spec) readiness.Report {
+	return func(context.Context, readiness.Spec) readiness.Report {
 		return readiness.Report{State: state, Problem: problem}
 	}
 }
@@ -305,7 +305,7 @@ func TestApplyNotReadyRollsBackToReadyPrevious(t *testing.T) {
 	}
 	good, _ := os.ReadFile(cfg.OutPath)
 	// новый конфиг «поднимается», но не доказывает готовность; прежний — доказывает
-	cfg.Ready = func(context.Context, *node.Node) readiness.Report {
+	cfg.Ready = func(context.Context, readiness.Spec) readiness.Report {
 		if cur, _ := os.ReadFile(cfg.OutPath); strings.Contains(string(cur), "bad.example") {
 			return readiness.Report{State: readiness.Down, Problem: "порт слушает не mihomo"}
 		}

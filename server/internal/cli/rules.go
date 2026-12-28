@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 
 	"github.com/feerichnii/vps_manager/server/internal/apperr"
+	"github.com/feerichnii/vps_manager/server/internal/apply"
 	"github.com/feerichnii/vps_manager/server/internal/fsutil"
 	"github.com/feerichnii/vps_manager/server/internal/node"
 	"github.com/feerichnii/vps_manager/server/internal/rules"
@@ -79,7 +80,28 @@ type rulesReplaceResult struct {
 	Changed  bool   `json:"changed"`
 }
 
-func (c *Context) lock() (func(), error) {
+// lock берёт блокировку узла и доводит незавершённую операцию apply (journal). Если её не удалось
+// восстановить — recovery_required, ничего не изменено.
+func (c *Context) lock() (func(), error) { return c.lockReconciled(false) }
+
+// lockForRepair — для apply, rollback и install: они сами применяют желаемое состояние и проверяют
+// готовность, поэтому неудавшееся восстановление их не блокирует (успех закрывает его как superseded).
+func (c *Context) lockForRepair() (func(), error) { return c.lockReconciled(true) }
+
+func (c *Context) lockReconciled(repair bool) (func(), error) {
+	unlock, err := c.lockOnly()
+	if err != nil {
+		return nil, err
+	}
+	err = apply.Reconcile(c.Paths.Operations(), func() (apply.Config, error) { return applyConfig(c) })
+	if err != nil && !(repair && apperr.From(err).Code == apperr.RecoveryRequired) {
+		unlock()
+		return nil, err
+	}
+	return unlock, nil
+}
+
+func (c *Context) lockOnly() (func(), error) {
 	if _, err := os.Stat(c.Paths.Etc()); err != nil {
 		return nil, apperr.Newf(apperr.NotInstalled, "нет %s: узел не установлен", c.show(c.Paths.Etc()))
 	}

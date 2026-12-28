@@ -145,6 +145,28 @@ func TestUnitStates(t *testing.T) {
 	}
 }
 
+func TestRunningFollowsActiveState(t *testing.T) {
+	for show, want := range map[string]bool{
+		readinesstest.SystemctlShow("active", 1):     true,
+		readinesstest.SystemctlShow("activating", 0): true,
+		readinesstest.SystemctlShow("inactive", 0):   false,
+		readinesstest.SystemctlShow("failed", 0):     false,
+	} {
+		p := readiness.Prober{Systemctl: func(...string) ([]byte, error) { return []byte(show), nil }}
+		if got, err := p.Running("x.service"); err != nil || got != want {
+			t.Errorf("%q: %v %v", show, got, err)
+		}
+	}
+	for _, p := range []readiness.Prober{
+		{Systemctl: func(...string) ([]byte, error) { return nil, errors.New("no systemd") }},
+		{Systemctl: func(...string) ([]byte, error) { return []byte(""), nil }},
+	} {
+		if _, err := p.Running("x.service"); err == nil {
+			t.Error("неизвестное состояние должно быть ошибкой")
+		}
+	}
+}
+
 func TestSystemctlFailureIsUnknown(t *testing.T) {
 	w := newWorld(t)
 	w.prober.Systemctl = func(...string) ([]byte, error) { return nil, errors.New("exec: systemctl not found") }

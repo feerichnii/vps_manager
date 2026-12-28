@@ -32,6 +32,7 @@ var normalizers = []struct {
 	repl string
 }{
 	{regexp.MustCompile(`sha256:[0-9a-f]{64}`), "sha256:<hex>"},
+	{regexp.MustCompile(`op-\d{8}T\d{6}\.\d{3}Z-[0-9a-f]{12}`), "<operation-id>"},
 	{regexp.MustCompile(`\d{8}T\d{6}\.\d{3}Z-[0-9a-f]{12}`), "<history-id>"},
 	{regexp.MustCompile(`\d{4}-\d\d-\d\dT[\d:.]+Z`), "<time>"},
 }

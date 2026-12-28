@@ -44,9 +44,11 @@ final class RulesdDeadlineTests: XCTestCase {
     }
 
     func testClientWaitsLongerThanServerBudget() {
-        let serverApplyWorstCase: TimeInterval = 15 + 30 + 30 + 10 + 30 + 10
+        let lock: TimeInterval = 15, recovery: TimeInterval = 30 + 10
+        let serverApplyWorstCase = lock + recovery + 30 + 30 + 10 + recovery
         XCTAssertGreaterThan(RulesdClient.applyTimeout, serverApplyWorstCase)
         XCTAssertGreaterThan(RulesdClient.installTimeout, RulesdClient.applyTimeout)
-        XCTAssertGreaterThan(RulesdClient.mutationTimeout, 15)
+        XCTAssertGreaterThan(RulesdClient.mutationTimeout, lock + recovery)
+        XCTAssertGreaterThan(RulesdClient.linkAddTimeout, RulesdClient.mutationTimeout)
     }
 }

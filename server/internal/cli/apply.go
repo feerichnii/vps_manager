@@ -33,16 +33,22 @@ func applyConfig(ctx *Context) (apply.Config, error) {
 		OutPath:    ctx.Paths.Mihomo(),
 		CoreBin:    ctx.Paths.MihomoBin(),
 		HistoryDir: ctx.Paths.History(),
+		OpsDir:     ctx.Paths.Operations(),
 		Group:      paths.ServiceUser,
 		FileMode:   0o640,
 		Getenv:     getenv,
 		Reload: func() ([]byte, error) {
 			return system.SystemctlTimeout(DefaultReloadTimeout, "restart", paths.MihomoUnit)
 		},
-		Ready: func(rctx context.Context, n *node.Node) readiness.Report {
-			return prober.Wait(rctx, readinessSpec(n, secret))
+		Ready: func(rctx context.Context, s readiness.Spec) readiness.Report {
+			s.Unit = paths.MihomoUnit
+			return prober.Wait(rctx, s)
 		},
 		ReadyTimeout: ctx.Env.PortWait,
+		Running:      func() (bool, error) { return prober.Running(paths.MihomoUnit) },
+		Stop: func() ([]byte, error) {
+			return system.SystemctlTimeout(DefaultReloadTimeout, "stop", paths.MihomoUnit)
+		},
 	}, nil
 }
 
@@ -58,7 +64,7 @@ func cmdApply(ctx *Context, args []string) (any, error) {
 	if len(args) != 0 {
 		return nil, usageError{"apply не принимает аргументов"}
 	}
-	unlock, err := ctx.lock()
+	unlock, err := ctx.lockForRepair()
 	if err != nil {
 		return nil, err
 	}
@@ -121,14 +127,15 @@ type rollbackResult struct {
 	RestoredID string `json:"restored_id"`
 }
 
-// cmdRollback возвращает в работу набор правил из истории и применяет его.
-// Если применение не удалось, rules.yaml остаётся таким, каким был.
+// cmdRollback возвращает в работу набор правил из истории и применяет его. Это откат набора
+// правил (rules.yaml), а не узла: node.yaml и секреты остаются текущими. Если применение не
+// удалось, rules.yaml остаётся таким, каким был, а runtime откатывает транзакция apply.
 func cmdRollback(ctx *Context, args []string) (any, error) {
 	if len(args) != 1 {
 		return nil, usageError{"rollback ID"}
 	}
 	id := args[0]
-	unlock, err := ctx.lock()
+	unlock, err := ctx.lockForRepair()
 	if err != nil {
 		return nil, err
 	}

@@ -29,6 +29,7 @@ func (p Paths) Env() string        { return filepath.Join(p.Etc(), "env") }
 func (p Paths) Mihomo() string     { return filepath.Join(p.Etc(), "mihomo.yaml") }
 func (p Paths) History() string    { return filepath.Join(p.Etc(), "history") }
 func (p Paths) Links() string      { return filepath.Join(p.Etc(), "links") }
+func (p Paths) Operations() string { return filepath.Join(p.Etc(), "operations") }
 func (p Paths) Lib() string        { return p.abs(DefaultLib) }
 func (p Paths) Releases() string   { return filepath.Join(p.Lib(), "releases") }
 func (p Paths) Current() string    { return filepath.Join(p.Lib(), "current") }

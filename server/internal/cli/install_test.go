@@ -42,7 +42,8 @@ case "$1" in
   is-active) if [ -f $S/active.$U ]; then echo active; exit 0; else echo inactive; exit 3; fi;;
   enable) touch $S/enabled.$U $S/active.$U;;
   disable) rm -f $S/enabled.$U $S/active.$U;;
-  restart) touch $S/active.$U;;
+  stop) rm -f $S/active.$U;;
+  restart) if [ -f $S/fail.restart ]; then exit 1; fi; touch $S/active.$U;;
 esac
 exit 0`, state, readinesstest.MainPID))
 	fakeBin(t, "id", fmt.Sprintf(`[ -f %s/user.$2 ]`, state))

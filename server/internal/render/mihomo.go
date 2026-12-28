@@ -248,6 +248,44 @@ func Revisions(cfg []byte) (rulesRev, nodeRev string) {
 	return rulesRev, nodeRev
 }
 
+// Runtime — что должно работать по готовому mihomo.yaml: по нему проверяется готовность,
+// в том числе прежнего конфига при откате (у него может быть другой порт или секрет).
+type Runtime struct {
+	SocksPort      int
+	ControllerPort int
+	Secret         string
+}
+
+// RuntimeOf читает порты и секрет controller из готового конфига.
+func RuntimeOf(cfg []byte) (Runtime, error) {
+	var c struct {
+		SocksPort  int    `yaml:"socks-port"`
+		MixedPort  int    `yaml:"mixed-port"`
+		Controller string `yaml:"external-controller"`
+		Secret     string `yaml:"secret"`
+	}
+	if err := yaml.Unmarshal(cfg, &c); err != nil {
+		return Runtime{}, fmt.Errorf("конфиг mihomo не читается: %w", err)
+	}
+	rt := Runtime{SocksPort: c.SocksPort, Secret: c.Secret}
+	if rt.SocksPort == 0 {
+		rt.SocksPort = c.MixedPort
+	}
+	if c.Controller != "" {
+		_, port, err := net.SplitHostPort(c.Controller)
+		if err != nil {
+			return Runtime{}, fmt.Errorf("external-controller %q: %w", c.Controller, err)
+		}
+		if rt.ControllerPort, err = strconv.Atoi(port); err != nil {
+			return Runtime{}, fmt.Errorf("external-controller %q: %w", c.Controller, err)
+		}
+	}
+	if rt.SocksPort == 0 {
+		return Runtime{}, errors.New("в конфиге mihomo нет socks-port")
+	}
+	return rt, nil
+}
+
 // neededOutbounds — выходы, на которые ссылаются правила, с участниками групп.
 func neededOutbounds(n *node.Node, f *rules.File) map[string]bool {
 	needed := map[string]bool{}

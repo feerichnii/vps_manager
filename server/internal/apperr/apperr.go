@@ -29,6 +29,8 @@ type Error struct {
 	Code    string `json:"code"`
 	Message string `json:"message"`
 	Detail  string `json:"detail,omitempty"`
+	// OperationID — журнал операции на сервере (аддитивное поле): по нему виден ход и итог отката.
+	OperationID string `json:"operation_id,omitempty"`
 }
 
 func (e *Error) Error() string {
@@ -57,6 +59,13 @@ func Wrap(code, msg string, err error) *Error {
 func (e *Error) WithDetail(d string) *Error {
 	c := *e
 	c.Detail = d
+	return &c
+}
+
+// WithOperation возвращает копию ошибки с ID операции.
+func (e *Error) WithOperation(id string) *Error {
+	c := *e
+	c.OperationID = id
 	return &c
 }
 

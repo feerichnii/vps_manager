@@ -120,7 +120,9 @@ final class RulesdContractTests: XCTestCase {
 
     /// T08: the server proves readiness (unit + listener owner + SOCKS + controller) and says so.
     func testLiveResponsesCarryProvenRuntimeState() throws {
-        XCTAssertEqual(try decode(ApplyResult.self, "apply").runtimeState, .healthy)
+        let apply = try decode(ApplyResult.self, "apply")
+        XCTAssertEqual(apply.runtimeState, .healthy)
+        XCTAssertEqual(apply.operationID, "<operation-id>", "T09: every apply is journaled")
         XCTAssertEqual(try decode(ApplyResult.self, "rollback").runtimeState, .healthy)
         let stopped = try decode(NodeStatus.self, "status")
         XCTAssertFalse(stopped.mihomo.active)

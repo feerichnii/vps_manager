@@ -207,6 +207,28 @@ func TestRenderCustomSocksPort(t *testing.T) {
 	}
 }
 
+// RuntimeOf читает из готового конфига ровно то, по чему проверяется готовность.
+func TestRuntimeOfRenderedConfig(t *testing.T) {
+	n := egressNode()
+	n.SocksPort, n.ControllerPort = 21080, 29090
+	out, err := Render(n, rules.Seed(rules.RoleEgress, rules.OutDirect), Options{Getenv: env(map[string]string{"MIHOMO_SECRET": "s3cret"})})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rt, err := RuntimeOf(out)
+	if err != nil || rt != (Runtime{SocksPort: 21080, ControllerPort: 29090, Secret: "s3cret"}) {
+		t.Fatalf("%+v %v", rt, err)
+	}
+	if rt, err := RuntimeOf([]byte("mixed-port: 7890\n")); err != nil || rt.SocksPort != 7890 || rt.ControllerPort != 0 {
+		t.Fatalf("mixed-port: %+v %v", rt, err)
+	}
+	for _, bad := range []string{"rules: []\n", "socks-port: [\n", "socks-port: 1\nexternal-controller: nope\n"} {
+		if _, err := RuntimeOf([]byte(bad)); err == nil {
+			t.Errorf("%q: ожидалась ошибка", bad)
+		}
+	}
+}
+
 func TestRenderCIDR(t *testing.T) {
 	f := rules.Seed(rules.RoleEgress, rules.OutDirect)
 	f.Rules = []rules.Rule{
