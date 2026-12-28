@@ -62,6 +62,27 @@ enum TrafficProbe {
     /// Returns the caller's address as seen from the internet. Replace with an endpoint you control if you need
     /// to avoid depending on a third party.
     static let endpoint = URL(string: "https://www.cloudflare.com/cdn-cgi/trace")!
+    static let enabledKey = "chain.trafficProbeEnabled"
+
+    /// On by default so an existing chain keeps the end-to-end check. Off means the app sends no request to the
+    /// check endpoint. User traffic is never used for this check.
+    static var isEnabled: Bool {
+        #if DEBUG
+        if let enabledOverride { return enabledOverride }
+        #endif
+        return UserDefaults.standard.object(forKey: enabledKey) as? Bool ?? true
+    }
+
+    #if DEBUG
+    /// Tests flip this instead of the user's defaults.
+    nonisolated(unsafe) static var enabledOverride: Bool?
+    #endif
+
+    /// `nil` when the probe is switched off: no network request is made.
+    static func runIfEnabled(socksPort: Int, timeout: TimeInterval = 20) async throws -> Result? {
+        guard isEnabled else { return nil }
+        return try await run(socksPort: socksPort, timeout: timeout)
+    }
 
     static func run(socksPort: Int, timeout: TimeInterval = 20) async throws -> Result {
         let configuration = URLSessionConfiguration.ephemeral

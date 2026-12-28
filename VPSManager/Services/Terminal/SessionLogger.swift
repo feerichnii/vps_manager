@@ -61,7 +61,7 @@ final class SessionLogger: @unchecked Sendable {
     /// Writes a message line that is not part of the terminal stream (e.g. connection errors).
     func note(_ text: String) {
         queue.async { [self] in
-            writeRaw("# [\(timestampFormatter.string(from: Date()))] \(text)\n")
+            writeRaw("# [\(timestampFormatter.string(from: Date()))] \(masked(text))\n")
         }
     }
 
@@ -70,7 +70,7 @@ final class SessionLogger: @unchecked Sendable {
         queue.sync {
             let stamp = timestampFormatter.string(from: Date())
             if let rest = formatter.flush(), !paused { writeRaw("[\(stamp)] \(masked(rest))\n") }
-            writeRaw("# Сессия завершена \(stamp): \(reason)\n")
+            writeRaw("# Сессия завершена \(stamp): \(masked(reason))\n")
             try? handle?.close()
             handle = nil
         }

@@ -190,6 +190,7 @@ final class LogPolicyTests: XCTestCase {
             ("db_password: \"two words\"", "two words"),
             ("curl -H 'Authorization: Bearer eyJhbGciOi.payload.sig' x", "eyJhbGciOi.payload.sig"),
             ("mysql --password swordfish -u root", "swordfish"),
+            ("curl https://alice:synthetic-pass@example.com/x", "synthetic-pass"),
         ]
         for (input, secret) in cases {
             let output = masker.mask(input)
@@ -220,6 +221,49 @@ final class LogPolicyTests: XCTestCase {
         XCTAssertFalse(text.contains("topsecret"))
         XCTAssertFalse(text.contains("zzz999"))
         XCTAssertEqual(permissions(url), 0o600)
+    }
+
+    func testCommandLogRedactsStructuredErrorAndURLPassword() throws {
+        struct Boom: LocalizedError {
+            var errorDescription: String? { "failed https://bob:url-secret@example.com password=hidden-pass" }
+        }
+        let store = LogStore(root: root, settings: { LogSettings() })
+        let url = try XCTUnwrap(CommandLogWriter.write(
+            command: "true", server: server(), startedAt: .now, outcome: .failure(Boom()), store: store
+        ))
+        // Reading the file is the same text the log screen and a manual copy would show.
+        let exported = store.read(url)
+        XCTAssertFalse(exported.contains("url-secret"))
+        XCTAssertFalse(exported.contains("hidden-pass"))
+        XCTAssertTrue(exported.contains(SecretMasker.placeholder))
+    }
+
+    func testDisabledProbeMakesNoDecisionToContactTheEndpoint() async throws {
+        TrafficProbe.enabledOverride = false
+        defer { TrafficProbe.enabledOverride = nil }
+        XCTAssertFalse(TrafficProbe.isEnabled)
+        // Port 1 would fail if a request were sent. nil means the probe was skipped.
+        let result = try await TrafficProbe.runIfEnabled(socksPort: 1, timeout: 1)
+        XCTAssertNil(result)
+    }
+
+    func testJournalOnDiskRedactsStepDetail() throws {
+        let dir = root.appendingPathComponent("operations")
+        let store = OperationStore(directory: dir)
+        let operation = DeployOperation(
+            id: UUID(), chainID: UUID(), startedAt: .now, finishedAt: .now, status: .failed,
+            plannedServers: ["edge"],
+            steps: [DeployOperation.Step(
+                server: "edge", title: "Применить", state: .failed,
+                detail: "rulesd: password=journal-secret https://u:journal-url@host", remoteOperationID: nil
+            )]
+        )
+        try store.save(operation)
+        let text = try String(contentsOf: dir.appendingPathComponent("\(operation.id.uuidString).json"), encoding: .utf8)
+        XCTAssertFalse(text.contains("journal-secret"))
+        XCTAssertFalse(text.contains("journal-url"))
+        let mode = (try FileManager.default.attributesOfItem(atPath: dir.path)[.posixPermissions] as? NSNumber)?.intValue
+        XCTAssertEqual(mode, 0o700)
     }
 }
 

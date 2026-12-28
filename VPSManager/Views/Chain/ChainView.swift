@@ -4,6 +4,7 @@ import SwiftUI
 /// The «Цепочка» screen: status of every link, the tunnel switch for Surge, deploy journal and rule editors.
 struct ChainView: View {
     @Environment(AppServices.self) private var services
+    @AppStorage(TrafficProbe.enabledKey) private var trafficProbeEnabled = true
     @Environment(\.modelContext) private var context
     @Query(sort: \Chain.createdAt) private var chains: [Chain]
     @Query private var nodes: [ChainNode]
@@ -166,8 +167,10 @@ struct ChainView: View {
             }
             HStack {
                 Button("Проверить трафик сейчас") { Task { await services.tunnel.probeTraffic() } }
-                    .disabled(!services.tunnel.state.isUp)
-                Text("Проверка идёт через локальный порт, то есть через весь путь: туннель, ingress, связь, egress.")
+                    .disabled(!services.tunnel.state.isUp || !trafficProbeEnabled)
+                Text(trafficProbeEnabled
+                     ? "Отдельный HTTPS-запрос на cloudflare.com через локальный порт: туннель, ingress, связь, egress. Пользовательский трафик не используется. Выключить можно в Настройках → Безопасность."
+                     : "Внешняя проверка выключена: приложение не обращается к проверочному адресу.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
@@ -246,7 +249,10 @@ struct ChainView: View {
 
         switch services.tunnel.traffic {
         case .unknown:
-            rows.append(("Трафик", .neutral, services.tunnel.state.isUp ? "проверка через минуту" : "—"))
+            let waiting = !trafficProbeEnabled
+                ? "внешняя проверка выключена"
+                : (services.tunnel.state.isUp ? "проверка через минуту" : "—")
+            rows.append(("Трафик", .neutral, waiting))
         case let .ok(ip, latencyMS, _):
             let activeNode = status.activeEgress.flatMap { active in
                 config.egress.first(where: { $0.linkName == active.member })

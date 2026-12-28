@@ -365,6 +365,10 @@ final class TunnelService {
     /// tunnel went down is dropped.
     func probeTraffic() async {
         guard state.isUp else { return }
+        guard TrafficProbe.isEnabled else {
+            traffic = .unknown
+            return
+        }
         let port = localPort
         let outcome: TrafficState
         do {

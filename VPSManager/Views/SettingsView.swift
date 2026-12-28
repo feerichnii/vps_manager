@@ -14,7 +14,7 @@ struct SettingsView: View {
             LicensesView()
                 .tabItem { Label("Лицензии", systemImage: "doc.plaintext") }
         }
-        .frame(width: 560, height: 460)
+        .frame(width: 560, height: 560)
     }
 }
 
@@ -66,7 +66,7 @@ struct LogSettingsView: View {
 
             Section("Приватность") {
                 Toggle("Скрывать секреты в логах", isOn: $maskSecrets)
-                Text("Маскируются ключи AWS, токены GitHub/GitLab/Slack, `password=…`, `token=…`, заголовки Authorization и блоки приватных ключей. Это только эвристика: пароль, введённый в программе без эха, не попадает в лог, но секреты в нестандартном формате будут записаны как есть. Для ввода паролей используйте кнопку «Пауза лога» в терминале.")
+                Text("Маскируются ключи AWS, токены GitHub/GitLab/Slack, `password=…`, `token=…`, заголовки Authorization, пароль в URL и блоки приватных ключей. Это только эвристика, не универсальная очистка: пароль, введённый в программе без эха, не попадает в лог, но секреты в нестандартном формате будут записаны как есть. Запись сырого вывода терминала включается переключателем выше. Для ввода паролей используйте кнопку «Пауза лога» в терминале.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
                 Toggle("Исключить логи из резервных копий (Time Machine)", isOn: $excludeFromBackup)
@@ -79,6 +79,7 @@ struct LogSettingsView: View {
 
 struct SecuritySettingsView: View {
     @AppStorage(KeychainSettings.requireUserPresenceKey) private var requireUserPresence = false
+    @AppStorage(TrafficProbe.enabledKey) private var trafficProbeEnabled = true
     @State private var message: String?
 
     private var protectedKeychain: Bool { KeychainStore.currentBacking == .dataProtection }
@@ -111,6 +112,13 @@ struct SecuritySettingsView: View {
                         if let message { Text(message).font(.caption).foregroundStyle(.secondary) }
                     }
                 }
+            }
+
+            Section("Внешняя проверка цепочки") {
+                Toggle("Проверять внешний IP цепочки", isOn: $trafficProbeEnabled)
+                Text("Проверка — отдельный HTTPS-запрос на https://www.cloudflare.com/cdn-cgi/trace через локальный SOCKS-порт. Пользовательский трафик для неё не используется. Cloudflare видит адрес выхода цепочки и время запроса; логин, пароль и содержимое соединений не отправляются. Выключите переключатель, чтобы приложение не обращалось к этому адресу.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
             }
         }
         .formStyle(.grouped)

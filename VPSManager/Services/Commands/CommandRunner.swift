@@ -71,7 +71,7 @@ enum CommandLogWriter {
             if result.truncated { text += "# Вывод обрезан (слишком большой)\n" }
             text += "# Код возврата: \(result.exitCode), длительность: \(String(format: "%.1f", result.duration)) с\n"
         case .failure(let error):
-            text += "# Ошибка: \(describe(error))\n"
+            text += "# Ошибка: \(protect(describe(error)))\n"
         }
         if settings.maskSecrets { text += "# Маскирование секретов включено; это не гарантия.\n" }
 

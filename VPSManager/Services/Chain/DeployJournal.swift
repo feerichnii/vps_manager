@@ -155,9 +155,20 @@ struct OperationStore {
     }
 
     func save(_ operation: DeployOperation) throws {
-        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(
+            at: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700]
+        )
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: directory.path(percentEncoded: false))
+        // Structured error text is redacted before it reaches disk. The live UI still shows the original message.
+        var stored = operation
+        stored.reconcileNote = stored.reconcileNote.map { SecretMasker.mask(text: $0) }
+        stored.steps = stored.steps.map { step in
+            var step = step
+            step.detail = step.detail.map { SecretMasker.mask(text: $0) }
+            return step
+        }
         let url = fileURL(for: operation.id)
-        let data = try Self.encoder.encode(operation)
+        let data = try Self.encoder.encode(stored)
         try data.write(to: url, options: [.atomic])
         try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path(percentEncoded: false))
         let handle = try FileHandle(forWritingTo: url)

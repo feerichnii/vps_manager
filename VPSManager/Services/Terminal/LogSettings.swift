@@ -72,6 +72,8 @@ struct SecretMasker: Sendable {
             (rx(#"(?i)\b(Authorization\s*:\s*(?:Bearer|Basic|Token)\s+)\S+"#), "$1\(hidden)"),
             (rx(#"(?i)((?:password|passwd|passphrase|secret|token|api[_-]?key|access[_-]?key|private[_-]?key)\s*[=:]\s*)(?:"[^"]*"|'[^']*'|\S+)"#), "$1\(hidden)"),
             (rx(#"(?i)(\s--?(?:password|passwd|token|secret)(?:\s+|=))\S+"#), "$1\(hidden)"),
+            // Credentials in a URL. The host stays visible; user and password do not.
+            (rx(#"(?i)\b([a-z][a-z0-9+.-]*://)([^/\s:@]+):([^/\s@]+)@"#), "$1\(hidden):\(hidden)@"),
         ]
     }()
 
