@@ -2,6 +2,25 @@ import XCTest
 @testable import VPSManager
 
 final class ChainLogicTests: XCTestCase {
+    func testChainScreenNamesPendingUnknownDegradedAndRecovery() {
+        let recovery = NodeStatus(
+            role: "egress", mihomo: .init(active: true, controller: true, controllerError: nil),
+            links: [], groups: [], authorized: [], runtimeState: .unknown, recoveryRequired: true
+        )
+        let detail = ChainPresentation.nodeDetail(error: nil, status: recovery, diff: nil)
+        XCTAssertTrue(detail?.contains("нужно ручное восстановление") == true, detail ?? "")
+        XCTAssertFalse(detail?.contains("состояние неизвестно") == true, "an omitted runtime_state is not shown as a node fault")
+
+        let degraded = NodeStatus(
+            role: "ingress", mihomo: .init(active: true, controller: true, controllerError: nil),
+            links: [], groups: [], authorized: [], runtimeState: .degraded
+        )
+        XCTAssertTrue(ChainPresentation.nodeDetail(error: nil, status: degraded, diff: nil)?.contains("деградация") == true)
+        XCTAssertEqual(ChainPresentation.withPending("связь недоступна", pending: 2), "связь недоступна · не применено: 2")
+        XCTAssertEqual(ChainPresentation.withPending("связь недоступна", pending: 0), "связь недоступна")
+        XCTAssertEqual(ChainPresentation.nodeDetail(error: nil, status: nil, diff: nil), nil)
+    }
+
     func testRuleInputMirrorsServerNormalization() {
         XCTAssertEqual(RuleInput.normalize(" *.Yandex.RU. ", match: .domainSuffix), "yandex.ru")
         XCTAssertEqual(RuleInput.normalize(".ru", match: .domainSuffix), "ru")

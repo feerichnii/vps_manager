@@ -108,16 +108,26 @@ struct ChainView: View {
         switch health {
         case .ok:
             NoticeBanner(health: .normal, title: "Цепочка работает", message: activeLine) { tunnelToggle(config) }
+                .accessibilityElement(children: .combine)
+                .accessibilityLabel(ChainPresentation.bannerLabel(title: "Цепочка работает", message: activeLine))
         case .degraded(let why):
-            NoticeBanner(health: .warning, title: "Цепочка работает с оговорками", message: why) { tunnelToggle(config) }
+            NoticeBanner(health: .warning, title: "Цепочка работает с оговорками", message: ChainPresentation.withPending(why, pending: services.chainStatus.pendingChanges)) { tunnelToggle(config) }
+                .accessibilityElement(children: .combine)
+                .accessibilityLabel(ChainPresentation.bannerLabel(title: "Цепочка работает с оговорками", message: why))
         case .down(let why):
-            NoticeBanner(health: .critical, title: "Цепочка не работает", message: why) { tunnelToggle(config) }
+            NoticeBanner(health: .critical, title: "Цепочка не работает", message: ChainPresentation.withPending(why, pending: services.chainStatus.pendingChanges)) { tunnelToggle(config) }
+                .accessibilityElement(children: .combine)
+                .accessibilityLabel(ChainPresentation.bannerLabel(title: "Цепочка не работает", message: why))
         case .off:
-            NoticeBanner(health: .neutral, title: "Туннель выключен", message: "Трафик через цепочку не идёт. Включите туннель, чтобы начать.") {
+            NoticeBanner(health: .neutral, title: "Туннель выключен", message: ChainPresentation.withPending("Трафик через цепочку не идёт. Включите туннель, чтобы начать.", pending: services.chainStatus.pendingChanges)) {
                 tunnelToggle(config)
             }
+            .accessibilityElement(children: .combine)
+            .accessibilityLabel("Туннель выключен")
         case .unknown:
             NoticeBanner(health: .neutral, title: "Проверяю цепочку…", message: tunnel.title) { tunnelToggle(config) }
+                .accessibilityElement(children: .combine)
+                .accessibilityLabel("Состояние цепочки неизвестно")
         }
     }
 
@@ -137,6 +147,7 @@ struct ChainView: View {
             Text("Туннель")
         }
         .toggleStyle(.switch)
+        .accessibilityLabel("Туннель цепочки")
     }
 
     private func tunnelPanel(_ chain: Chain, _ config: ChainConfig) -> some View {
@@ -455,6 +466,8 @@ struct ChainDiagram: View {
         // The ideal width keeps a long error text from forcing the vertical layout.
         .frame(minWidth: 180, idealWidth: 200, maxWidth: .infinity, alignment: .leading)
         .panel(tint: health == .critical ? health.color : nil, padding: 12)
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel("\(title), \(subtitle), \(detail ?? "нет данных")")
     }
 
     private var tunnelHealth: Health {
@@ -470,18 +483,13 @@ struct ChainDiagram: View {
 
     private func nodeHealth(_ node: ChainConfig.Node) -> Health {
         guard let state = state(node) else { return .neutral }
-        if state.error != nil { return .critical }
+        if state.error != nil || state.status?.recoveryRequired == true { return .critical }
         return state.status?.mihomo.active == true ? .normal : .critical
     }
 
     private func nodeDetail(_ node: ChainConfig.Node) -> String? {
         guard let state = state(node) else { return "нет данных" }
-        if let error = state.error { return error }
-        guard let status = state.status else { return nil }
-        var parts = [status.mihomo.active ? "mihomo работает" : "mihomo остановлен"]
-        if state.diff?.pending == true { parts.append("есть неприменённые правки") }
-        if state.diff?.secretChanged == true { parts.append("секрет изменён — примените") }
-        return parts.joined(separator: " · ")
+        return ChainPresentation.nodeDetail(error: state.error, status: state.status, diff: state.diff)
     }
 
     private func link(_ node: ChainConfig.Node) -> NodeStatus.Link? {
@@ -494,7 +502,7 @@ struct ChainDiagram: View {
     }
 
     private func linkHealth(_ node: ChainConfig.Node) -> Health {
-        if state(node)?.error != nil { return .critical }
+        if state(node)?.error != nil || state(node)?.status?.recoveryRequired == true { return .critical }
         guard let link = link(node) else { return .neutral }
         if link.unit != "active" || link.alive == false { return .critical }
         return link.alive == true ? .normal : .warning
@@ -502,10 +510,35 @@ struct ChainDiagram: View {
 
     private func linkDetail(_ node: ChainConfig.Node) -> String? {
         if let error = state(node)?.error { return error }
+        if state(node)?.status?.recoveryRequired == true { return "нужно ручное восстановление" }
         guard let link = link(node) else { return "связь не настроена" }
         if link.unit != "active" { return "связь: \(link.unit)" }
         if link.alive == false { return "egress не отвечает" }
         return link.delayMS > 0 ? "задержка \(link.delayMS) мс" : "связь работает"
+    }
+}
+
+/// Text the chain screen shows for pending, unknown, degraded and recovery. Kept free of views so tests can lock it.
+enum ChainPresentation {
+    static func withPending(_ message: String, pending: Int) -> String {
+        pending > 0 ? "\(message) · не применено: \(pending)" : message
+    }
+
+    static func bannerLabel(title: String, message: String?) -> String {
+        guard let message, !message.isEmpty else { return title }
+        return "\(title). \(message)"
+    }
+
+    static func nodeDetail(error: String?, status: NodeStatus?, diff: RulesDiff?) -> String? {
+        if let error { return error }
+        guard let status else { return nil }
+        var parts: [String] = []
+        if status.recoveryRequired == true { parts.append("нужно ручное восстановление") }
+        parts.append(status.mihomo.active ? "mihomo работает" : "mihomo остановлен")
+        if diff?.pending == true { parts.append("есть неприменённые правки") }
+        if diff?.secretChanged == true { parts.append("секрет изменён — примените") }
+        if status.runtimeState == .degraded { parts.append("деградация") }
+        return parts.joined(separator: " · ")
     }
 }
 

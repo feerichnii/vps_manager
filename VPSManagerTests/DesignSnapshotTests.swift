@@ -104,6 +104,7 @@ final class DesignSnapshotTests: XCTestCase {
             try render(DockerView(server: loaded), name: "docker-notinstalled", scheme: scheme, services: services, size: CGSize(width: 1000, height: 420))
             try render(DockerView(server: empty), name: "docker-empty", scheme: scheme, services: services, size: CGSize(width: 1000, height: 520))
             try render(DockerView(server: broken), name: "docker-unavailable", scheme: scheme, services: services, size: CGSize(width: 1000, height: 520))
+            try render(ChainView(), name: "chain-empty", scheme: scheme, services: services, size: CGSize(width: 1000, height: 700))
         }
     }
 }
