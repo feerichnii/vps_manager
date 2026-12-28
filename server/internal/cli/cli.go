@@ -4,6 +4,7 @@ package cli
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -27,7 +28,6 @@ const (
 // Env — всё, что команды берут снаружи; тесты подменяют.
 type Env struct {
 	Version string
-	Getenv  func(string) string
 	Geteuid func() int
 	// PortWait — сколько ждать SOCKS-порт после reload; 0 — 5 секунд.
 	PortWait time.Duration
@@ -35,13 +35,6 @@ type Env struct {
 	SkipPortCheck bool
 	Stdout        io.Writer
 	Stderr        io.Writer
-}
-
-func (e Env) getenv(k string) string {
-	if e.Getenv != nil {
-		return e.Getenv(k)
-	}
-	return os.Getenv(k)
 }
 
 func (e Env) euid() int {
@@ -58,19 +51,37 @@ type Context struct {
 	envFile map[string]string
 }
 
-// getenv — переменные из /etc/selfvpn/env, затем окружение процесса.
-func (c *Context) getenv(k string) string {
-	if c.envFile == nil {
-		m, err := envfile.Load(c.Paths.Env())
-		if err != nil {
-			m = map[string]string{}
-		}
-		c.envFile = m
+// env — /etc/selfvpn/env, прочитанный один раз за команду: все шаги операции видят один снимок.
+// Окружение процесса не подмешивается. Файла нет — ошибка: его создаёт install до первого apply.
+func (c *Context) env() (map[string]string, error) {
+	if c.envFile != nil {
+		return c.envFile, nil
 	}
-	if v, ok := c.envFile[k]; ok {
-		return v
+	m, err := envfile.Load(c.Paths.Env())
+	var syntax *envfile.SyntaxError
+	switch {
+	case errors.Is(err, os.ErrNotExist):
+		return nil, apperr.Newf(apperr.NotInstalled, "нет %s: повторите install", c.show(c.Paths.Env()))
+	case errors.As(err, &syntax):
+		return nil, apperr.Wrap(apperr.Validation, c.show(c.Paths.Env())+" повреждён", err)
+	case err != nil:
+		return nil, apperr.Wrap(apperr.Permission, "не удалось прочитать "+c.show(c.Paths.Env()), err)
 	}
-	return c.Env.getenv(k)
+	c.envFile = m
+	return m, nil
+}
+
+// envSnapshot — копия env для одной операции: дальнейшие правки Context её не меняют.
+func (c *Context) envSnapshot() (func(string) string, error) {
+	m, err := c.env()
+	if err != nil {
+		return nil, err
+	}
+	cp := make(map[string]string, len(m))
+	for k, v := range m {
+		cp[k] = v
+	}
+	return envfile.Getter(cp, nil), nil
 }
 
 // show убирает тестовый --root из пути, чтобы в сообщениях были настоящие пути.

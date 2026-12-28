@@ -3,6 +3,7 @@
 package apply
 
 import (
+	"errors"
 	"fmt"
 	"net"
 	"os"
@@ -21,6 +22,9 @@ import (
 
 // DefaultPortWait — сколько ждём, пока mihomo после reload поднимет SOCKS-порт.
 const DefaultPortWait = 5 * time.Second
+
+// readFile подменяют тесты, чтобы получить EACCES/EIO.
+var readFile = os.ReadFile
 
 type Config struct {
 	OutPath    string // куда писать конфиг mihomo
@@ -70,6 +74,15 @@ func Apply(cfg Config, n *node.Node, f *rules.File) (*Result, error) {
 	nodeRev, _ := n.Revision()
 	res := &Result{Revision: rev, NodeRevision: nodeRev, Warnings: []string{}}
 
+	// Прежний конфиг — до любой мутации: без него нечем откатиться. Нет файла — первый apply;
+	// любая другая ошибка (EACCES, EIO) — состояние неизвестно, runtime не трогаем.
+	prev, err := readFile(cfg.OutPath)
+	hadPrev := err == nil
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return nil, apperr.Wrap(apperr.Permission, "не удалось прочитать текущий конфиг mihomo, ничего не изменено", err)
+	}
+	res.Changed = !hadPrev || string(prev) != string(cfgYAML)
+
 	if err := os.MkdirAll(filepath.Dir(cfg.OutPath), 0o750); err != nil {
 		return nil, apperr.Wrap(apperr.Permission, "не удалось создать каталог конфига", err)
 	}
@@ -87,8 +100,6 @@ func Apply(cfg Config, n *node.Node, f *rules.File) (*Result, error) {
 		}
 	}
 
-	prev, prevErr := os.ReadFile(cfg.OutPath)
-	res.Changed = prevErr != nil || string(prev) != string(cfgYAML)
 	if err := staged.Commit(); err != nil {
 		if !fsutil.Replaced(err) {
 			return nil, apperr.Wrap(apperr.Permission, "не удалось заменить конфиг", err)
@@ -97,7 +108,7 @@ func Apply(cfg Config, n *node.Node, f *rules.File) (*Result, error) {
 	}
 
 	if err := reloadAndWait(cfg, n); err != nil {
-		return nil, rollback(cfg, n, prev, prevErr, mode, err)
+		return nil, rollback(cfg, n, prev, hadPrev, mode, err)
 	}
 
 	if cfg.HistoryDir != "" {
@@ -144,8 +155,8 @@ func reloadAndWait(cfg Config, n *node.Node) error {
 
 // rollback возвращает прежний конфиг. Мало вернуть файл: после упавшего `systemctl restart`
 // mihomo лежит, поэтому прежний конфиг надо ещё и перезагрузить.
-func rollback(cfg Config, n *node.Node, prev []byte, prevErr error, mode os.FileMode, cause error) error {
-	if prevErr != nil {
+func rollback(cfg Config, n *node.Node, prev []byte, hadPrev bool, mode os.FileMode, cause error) error {
+	if !hadPrev {
 		_ = os.Remove(cfg.OutPath)
 		return apperr.New(apperr.ReloadFailedDown, "reload упал, нового конфига нет, прежнего не было — mihomo может быть остановлен").WithDetail(cause.Error())
 	}

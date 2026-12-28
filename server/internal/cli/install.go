@@ -514,7 +514,11 @@ func ensureEnv(ctx *Context) (bool, error) {
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return false, apperr.Wrap(apperr.Permission, "не удалось прочитать env", err)
 	}
-	if envfile.Parse(string(cur))["MIHOMO_SECRET"] != "" {
+	vars, err := envfile.ParseStrict(string(cur))
+	if err != nil {
+		return false, apperr.Wrap(apperr.Validation, ctx.show(path)+" повреждён: исправьте вручную, install его не перезаписывает", err)
+	}
+	if vars["MIHOMO_SECRET"] != "" {
 		if fi, err := os.Stat(path); err == nil && fi.Mode().Perm() != 0o640 {
 			_ = os.Chmod(path, 0o640)
 		}

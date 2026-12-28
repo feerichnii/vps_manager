@@ -81,7 +81,11 @@ func cmdStatus(ctx *Context, args []string) (any, error) {
 	cctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
 	defer cancel()
 	if res.Mihomo.Active {
-		if proxies, err = ctx.controller(n).Proxies(cctx); err != nil {
+		client, err := ctx.controller(n)
+		if err == nil {
+			proxies, err = client.Proxies(cctx)
+		}
+		if err != nil {
 			res.Mihomo.Error = err.Error()
 			proxies = nil
 		} else {

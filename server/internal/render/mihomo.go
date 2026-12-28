@@ -13,7 +13,6 @@ import (
 	"net"
 	"net/netip"
 	"net/url"
-	"os"
 	"strconv"
 	"strings"
 
@@ -26,7 +25,7 @@ import (
 // Options — входные данные для рендера.
 type Options struct {
 	// Getenv отдаёт значения переменных для выходов с from_env (PROXY_URL)
-	// и MIHOMO_SECRET. nil — окружение процесса.
+	// и MIHOMO_SECRET. nil — переменных нет (окружение процесса не используется).
 	Getenv func(string) string
 }
 
@@ -138,7 +137,7 @@ func Render(n *node.Node, f *rules.File, opt Options) ([]byte, error) {
 	}
 	getenv := opt.Getenv
 	if getenv == nil {
-		getenv = os.Getenv
+		getenv = func(string) string { return "" }
 	}
 
 	cfg := config{

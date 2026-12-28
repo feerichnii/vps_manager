@@ -25,8 +25,12 @@ type routeResult struct {
 }
 
 // controller создаёт клиент external-controller из node.yaml и MIHOMO_SECRET.
-func (c *Context) controller(n *node.Node) *mihomoapi.Client {
-	return &mihomoapi.Client{Port: n.ControllerPort, Secret: c.getenv("MIHOMO_SECRET")}
+func (c *Context) controller(n *node.Node) (*mihomoapi.Client, error) {
+	env, err := c.env()
+	if err != nil {
+		return nil, err
+	}
+	return &mihomoapi.Client{Port: n.ControllerPort, Secret: env["MIHOMO_SECRET"]}, nil
 }
 
 func cmdRoute(ctx *Context, args []string) (any, error) {
@@ -62,7 +66,11 @@ func cmdRoute(ctx *Context, args []string) (any, error) {
 	case o != nil && o.IsGroup():
 		cctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
-		proxies, err := ctx.controller(n).Proxies(cctx)
+		client, err := ctx.controller(n)
+		var proxies map[string]mihomoapi.Proxy
+		if err == nil {
+			proxies, err = client.Proxies(cctx)
+		}
 		if err != nil {
 			res.ResolvedError = "mihomo не отвечает: " + err.Error()
 		} else {

@@ -57,9 +57,10 @@ func cmdSecretStatus(ctx *Context, args []string) (any, error) {
 	if _, err := loadNode(ctx); err != nil {
 		return nil, err
 	}
-	m, err := envfile.Load(ctx.Paths.Env())
-	if err != nil {
-		return nil, apperr.Wrap(apperr.Permission, "не удалось прочитать env", err)
+	// Здесь отсутствие env допустимо: ни одна переменная честно не задана.
+	m, err := ctx.env()
+	if err != nil && apperr.From(err).Code != apperr.NotInstalled {
+		return nil, err
 	}
 	res := secretStatusResult{Set: map[string]bool{}}
 	for name := range secretNames {
@@ -146,8 +147,14 @@ func cmdSecretUnset(ctx *Context, args []string) (any, error) {
 func (c *Context) writeEnvVar(name, value string) (bool, error) {
 	path := c.Paths.Env()
 	cur, err := os.ReadFile(path)
-	if err != nil && !errors.Is(err, os.ErrNotExist) {
+	if errors.Is(err, os.ErrNotExist) {
+		return false, apperr.Newf(apperr.NotInstalled, "нет %s: повторите install", c.show(path))
+	}
+	if err != nil {
 		return false, apperr.Wrap(apperr.Permission, "не удалось прочитать env", err)
+	}
+	if _, err := envfile.ParseStrict(string(cur)); err != nil {
+		return false, apperr.Wrap(apperr.Validation, c.show(path)+" повреждён, правка отменена", err)
 	}
 	var out bytes.Buffer
 	found := false

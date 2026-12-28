@@ -20,7 +20,6 @@ func run(t *testing.T, root string, args ...string) (int, string) {
 	var out, errb bytes.Buffer
 	env := Env{
 		Version:       "0.3.0",
-		Getenv:        func(string) string { return "" },
 		Geteuid:       func() int { return 0 },
 		PortWait:      300 * time.Millisecond,
 		SkipPortCheck: true,
@@ -101,6 +100,7 @@ func installedRoot(t *testing.T) string {
 	}
 	writeFile(t, p.Node(), sampleNode, 0o640)
 	writeFile(t, p.Rules(), sampleRules, 0o640)
+	writeFile(t, p.Env(), "MIHOMO_SECRET=test-controller-secret\n", 0o640)
 	return root
 }
 

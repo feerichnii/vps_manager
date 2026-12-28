@@ -240,3 +240,112 @@ func TestRollbackRestoresRulesOnFailure(t *testing.T) {
 		t.Fatal("rules.yaml не восстановлен после неудачного rollback")
 	}
 }
+
+// assertRuntimeUntouched: ни mihomo.yaml, ни systemctl не тронуты.
+func assertRuntimeUntouched(t *testing.T, e *applyEnv, wantCfg string) {
+	t.Helper()
+	p := paths.Paths{Root: e.root}
+	cfg, err := os.ReadFile(p.Mihomo())
+	if wantCfg == "" && err == nil || wantCfg != "" && string(cfg) != wantCfg {
+		t.Fatalf("mihomo.yaml изменён: %v\n%s", err, cfg)
+	}
+	if _, err := os.Stat(e.sysLog); err == nil {
+		t.Fatal("systemctl вызван")
+	}
+}
+
+func TestApplyEnvProblemsChangeNothing(t *testing.T) {
+	cases := []struct {
+		name, env, code string
+	}{
+		{"malformed", "MIHOMO_SECRET=s\nhttp://user:hunter2@proxy\n", "validation"},
+		{"missing", "", "not_installed"},
+		{"no controller secret", "# пусто\n", "validation"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			e := newApplyEnv(t)
+			p := paths.Paths{Root: e.root}
+			if c.env == "" {
+				os.Remove(p.Env())
+			} else {
+				writeFile(t, p.Env(), c.env, 0o640)
+			}
+			t.Setenv("MIHOMO_SECRET", "from-process-env")
+
+			code, out := run(t, e.root, "apply", "--json")
+
+			if code == 0 || decodeError(t, out)["code"] != c.code {
+				t.Fatalf("код %d: %s", code, out)
+			}
+			if strings.Contains(out, "hunter2") {
+				t.Fatalf("ответ раскрывает содержимое env: %s", out)
+			}
+			assertRuntimeUntouched(t, e, "")
+		})
+	}
+}
+
+func TestApplyUnreadableConfigChangesNothing(t *testing.T) {
+	e := newApplyEnv(t)
+	p := paths.Paths{Root: e.root}
+	writeFile(t, p.Mihomo(), "old: config\n", 0o000)
+	t.Cleanup(func() { os.Chmod(p.Mihomo(), 0o640) })
+
+	code, out := run(t, e.root, "apply", "--json")
+
+	if code == 0 || decodeError(t, out)["code"] != "permission" {
+		t.Fatalf("код %d: %s", code, out)
+	}
+	os.Chmod(p.Mihomo(), 0o640)
+	assertRuntimeUntouched(t, e, "old: config\n")
+}
+
+func TestRollbackRestoreFailureIsRecoveryRequired(t *testing.T) {
+	e := newApplyEnv(t)
+	p := paths.Paths{Root: e.root}
+	if code, out := run(t, e.root, "apply", "--json"); code != 0 {
+		t.Fatal(out)
+	}
+	_, hist := run(t, e.root, "history", "--json")
+	var h struct{ Entries []struct{ ID string } }
+	_ = json.Unmarshal([]byte(hist), &h)
+	rev := revisionOf(t, e.root)
+	run(t, e.root, "rules", "replace", "--file", ruleFile(t, `{"default":"direct","rules":[]}`), "--if-revision", rev, "--json")
+
+	// mihomo -t падает и заодно закрывает каталог на запись: вернуть rules.yaml нельзя
+	writeFile(t, p.MihomoBin(), "#!/bin/sh\nchmod 500 "+p.Etc()+"\nexit 1\n", 0o755)
+	t.Cleanup(func() { os.Chmod(p.Etc(), 0o750) })
+
+	code, out := run(t, e.root, "rollback", h.Entries[0].ID, "--json")
+
+	if code == 0 {
+		t.Fatal("ожидалась ошибка")
+	}
+	errObj := decodeError(t, out)
+	if errObj["code"] != "recovery_required" {
+		t.Fatalf("%v", errObj)
+	}
+	detail, _ := errObj["detail"].(string)
+	if !strings.Contains(detail, "mihomo_check_failed") || !strings.Contains(detail, "восстановление") {
+		t.Fatalf("detail без исходной и rollback-ошибки: %q", detail)
+	}
+}
+
+func TestSecretSetMalformedEnvKeepsFile(t *testing.T) {
+	root := installedRoot(t)
+	p := paths.Paths{Root: root}
+	bad := "MIHOMO_SECRET=s\ngarbage line\n"
+	writeFile(t, p.Env(), bad, 0o640)
+	value := filepath.Join(t.TempDir(), "v")
+	writeFile(t, value, "http://u:p@proxy.example:8080", 0o600)
+
+	code, out := run(t, root, "secret", "set", "--name", "PROXY_URL", "--file", value, "--json")
+
+	if code == 0 || decodeError(t, out)["code"] != "validation" {
+		t.Fatalf("код %d: %s", code, out)
+	}
+	if got, _ := os.ReadFile(p.Env()); string(got) != bad {
+		t.Fatalf("env переписан: %q", got)
+	}
+}

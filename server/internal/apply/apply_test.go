@@ -7,6 +7,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -229,5 +230,49 @@ func TestApplyNoReloadWritesOnly(t *testing.T) {
 	cfg.Reload = nil
 	if _, err := Apply(cfg, testNode(), rulesWith("a.example")); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestApplyUnreadablePreviousConfigChangesNothing(t *testing.T) {
+	for name, readErr := range map[string]error{
+		"EACCES": &os.PathError{Op: "open", Path: "mihomo.yaml", Err: syscall.EACCES},
+		"EIO":    &os.PathError{Op: "read", Path: "mihomo.yaml", Err: syscall.EIO},
+	} {
+		t.Run(name, func(t *testing.T) {
+			cfg, dir := baseConfig(t)
+			if err := os.WriteFile(cfg.OutPath, []byte("old\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			reloaded := false
+			cfg.Reload = func() ([]byte, error) { reloaded = true; return nil, nil }
+			saved := readFile
+			readFile = func(string) ([]byte, error) { return nil, readErr }
+			t.Cleanup(func() { readFile = saved })
+
+			_, err := Apply(cfg, testNode(), rulesWith("a.example"))
+
+			if codeOf(err) != apperr.Permission {
+				t.Fatalf("err = %v, want permission", err)
+			}
+			if reloaded {
+				t.Fatal("reload вызван при неизвестном прежнем конфиге")
+			}
+			if data, _ := os.ReadFile(cfg.OutPath); string(data) != "old\n" {
+				t.Fatalf("конфиг изменён: %q", data)
+			}
+			if entries, _ := os.ReadDir(dir); len(entries) != 1 {
+				t.Fatalf("в каталоге лишние файлы: %v", entries)
+			}
+		})
+	}
+}
+
+func TestApplyFirstRunWithoutPreviousConfig(t *testing.T) {
+	cfg, _ := baseConfig(t)
+
+	res, err := Apply(cfg, testNode(), rulesWith("a.example"))
+
+	if err != nil || !res.Changed {
+		t.Fatalf("res %+v, err %v", res, err)
 	}
 }

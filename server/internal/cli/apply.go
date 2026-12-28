@@ -17,13 +17,20 @@ func applyConfig(ctx *Context) (apply.Config, error) {
 	if _, err := os.Stat(ctx.Paths.MihomoBin()); err != nil {
 		return apply.Config{}, apperr.Newf(apperr.NotInstalled, "нет %s: ядро mihomo не установлено", ctx.show(ctx.Paths.MihomoBin()))
 	}
+	getenv, err := ctx.envSnapshot()
+	if err != nil {
+		return apply.Config{}, err
+	}
+	if getenv("MIHOMO_SECRET") == "" {
+		return apply.Config{}, apperr.Newf(apperr.Validation, "в %s нет MIHOMO_SECRET: контроллер mihomo остался бы без пароля, повторите install", ctx.show(ctx.Paths.Env()))
+	}
 	return apply.Config{
 		OutPath:     ctx.Paths.Mihomo(),
 		CoreBin:     ctx.Paths.MihomoBin(),
 		HistoryDir:  ctx.Paths.History(),
 		Group:       paths.ServiceUser,
 		FileMode:    0o640,
-		Getenv:      ctx.getenv,
+		Getenv:      getenv,
 		Reload:      func() ([]byte, error) { return system.Systemctl("restart", paths.MihomoUnit) },
 		WaitPort:    true,
 		PortTimeout: ctx.Env.PortWait,
@@ -133,10 +140,20 @@ func cmdRollback(ctx *Context, args []string) (any, error) {
 	}
 	res, err := applyLocked(ctx)
 	if err != nil {
-		_ = restoreRules(ctx, old)
+		if rerr := restoreRules(ctx, old); rerr != nil {
+			return nil, rulesNotRestored(err, rerr)
+		}
 		return nil, err
 	}
 	return rollbackResult{Result: res, RestoredID: id}, nil
+}
+
+// rulesNotRestored: применение записи истории не удалось, а вернуть прежний rules.yaml не вышло —
+// на диске набор, который не работает в mihomo. Нужна ручная проверка, а не повтор.
+func rulesNotRestored(applyErr, restoreErr error) error {
+	e := apperr.From(applyErr)
+	return apperr.New(apperr.RecoveryRequired, "rollback не применился, и прежний rules.yaml не восстановлен").
+		WithDetail(e.Code + ": " + e.Error() + "; восстановление: " + restoreErr.Error())
 }
 
 func restoreRules(ctx *Context, data []byte) error {
