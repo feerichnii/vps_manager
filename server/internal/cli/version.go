@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"regexp"
 	"time"
 )
@@ -16,6 +17,10 @@ type versionResult struct {
 	Role      string `json:"role"`
 	// Features — аддитивные возможности в рамках api: клиент включает их, только если сервер их назвал.
 	Features []string `json:"features"`
+	// RulesdSHA256 и MihomoSHA256 — digest фактически установленных бинарников (аддитивно).
+	// Клиент по ним решает, что узел уже актуален, не скачивая mihomo. Пусто — файла нет.
+	RulesdSHA256 string `json:"rulesd_sha256,omitempty"`
+	MihomoSHA256 string `json:"mihomo_sha256,omitempty"`
 }
 
 var mihomoVer = regexp.MustCompile(`\bv\d+\.\d+\.\d+\S*`)
@@ -27,6 +32,8 @@ func cmdVersion(ctx *Context, _ []string) (any, error) {
 	}
 	res.Mihomo = mihomoVersion(ctx.Paths.MihomoBin())
 	res.Role = string(detectRole(ctx))
+	res.RulesdSHA256, _ = fileSHA(filepath.Join(ctx.Paths.Current(), "rulesd"))
+	res.MihomoSHA256, _ = fileSHA(ctx.Paths.MihomoBin())
 	return res, nil
 }
 

@@ -227,11 +227,17 @@ struct RulesdClient: Sendable {
     }
 
     /// `binary` is the staged rulesd on a fresh server, the installed one on updates.
-    func install(role: ChainRole, releaseDirectory: String, binary: String, on server: ServerConfig) async throws -> InstallResult {
-        try await call(
-            ["install", "--role", role.rawValue, "--release-dir", releaseDirectory],
-            binary: binary, on: server, timeout: Self.installTimeout, mutating: true
-        )
+    /// `rulesdSHA256` / `mihomoSHA256` are checked on the server before either binary is executed. nil — older call.
+    func install(
+        role: ChainRole, releaseDirectory: String, binary: String,
+        rulesdSHA256: String? = nil, mihomoSHA256: String? = nil,
+        on server: ServerConfig
+    ) async throws -> InstallResult {
+        var args = ["install", "--role", role.rawValue, "--release-dir", releaseDirectory]
+        if let rulesdSHA256, let mihomoSHA256 {
+            args += ["--rulesd-sha256", rulesdSHA256, "--mihomo-sha256", mihomoSHA256]
+        }
+        return try await call(args, binary: binary, on: server, timeout: Self.installTimeout, mutating: true)
     }
 
     func uninstall(purge: Bool, on server: ServerConfig) async throws -> UninstallResult {

@@ -95,43 +95,85 @@ struct ComponentStore: Sendable {
 
     // MARK: mihomo
 
+    /// Test hook: when set, replaces the committed pin. nil — `MihomoPin`.
+    var pinOverride: [ServerArch: MihomoPin.Asset]?
+
+    private func pin(for arch: ServerArch) -> MihomoPin.Asset? {
+        if let pinOverride { return pinOverride[arch] }
+        return MihomoPin.asset(for: arch)
+    }
+
+    /// Production builds refuse an unpinned mihomo. Debug builds may follow the latest GitHub release.
+    var requirePin: Bool = {
+        #if DEBUG
+        false
+        #else
+        true
+        #endif
+    }()
+
+    /// Cache first. GitHub is asked only when the pinned asset is not already on disk with the right digest.
+    /// A cached file whose digest does not match is deleted and never uploaded.
     func mihomo(for arch: ServerArch) async throws -> VerifiedBinary {
+        if let pin = pin(for: arch) {
+            return try await pinnedMihomo(pin, arch: arch)
+        }
+        if requirePin || (pinOverride == nil && MihomoPin.tag != nil) {
+            throw ComponentError.noDigest("mihomo \(arch.rawValue)")
+        }
+        return try await unpinnedMihomo(for: arch)
+    }
+
+    /// SHA-256 of the unpacked binary the pin expects, or nil when this build has no pin.
+    func expectedMihomoBinarySHA256(for arch: ServerArch) -> String? {
+        pin(for: arch)?.binarySHA256
+    }
+
+    private func pinnedMihomo(_ pin: MihomoPin.Asset, arch: ServerArch) async throws -> VerifiedBinary {
+        let cached = cacheRoot.appendingPathComponent("mihomo/\(pin.tag)/\(pin.name)")
+        if let data = try? Data(contentsOf: cached) {
+            if Self.sha256(data) == pin.sha256 {
+                return VerifiedBinary(name: "mihomo", version: pin.tag, data: data, gzipped: true)
+            }
+            try? FileManager.default.removeItem(at: cached)
+        }
+        let data = try await download(pin.url, name: pin.name)
+        guard Self.sha256(data) == pin.sha256 else { throw ComponentError.checksumMismatch(pin.name) }
+        try? FileManager.default.createDirectory(at: cached.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try? data.write(to: cached, options: .atomic)
+        return VerifiedBinary(name: "mihomo", version: pin.tag, data: data, gzipped: true)
+    }
+
+    /// Debug-only path used while no pin is committed.
+    private func unpinnedMihomo(for arch: ServerArch) async throws -> VerifiedBinary {
         let release = try await MihomoPin.release(session: session)
         guard let asset = release.asset(for: arch) else {
             throw ComponentError.download("в релизе \(release.tag) нет файла для \(arch.rawValue)")
         }
-        let expected: String
-        if let pinned = try MihomoPin.sha256(for: arch, tag: release.tag) {
-            expected = pinned
-        } else if MihomoPin.tag != nil {
-            throw ComponentError.noDigest(asset.name)
-        } else if let digest = asset.sha256 {
-            expected = digest
-        } else {
-            throw ComponentError.noDigest(asset.name)
-        }
-
+        guard let expected = asset.sha256 else { throw ComponentError.noDigest(asset.name) }
         let cached = cacheRoot.appendingPathComponent("mihomo/\(release.tag)/\(asset.name)")
         if let data = try? Data(contentsOf: cached), Self.sha256(data) == expected {
             return VerifiedBinary(name: "mihomo", version: release.tag, data: data, gzipped: true)
         }
+        let data = try await download(asset.url, name: asset.name)
+        guard Self.sha256(data) == expected else { throw ComponentError.checksumMismatch(asset.name) }
+        try? FileManager.default.createDirectory(at: cached.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try? data.write(to: cached, options: .atomic)
+        return VerifiedBinary(name: "mihomo", version: release.tag, data: data, gzipped: true)
+    }
 
-        let data: Data
+    private func download(_ url: URL, name: String) async throws -> Data {
         do {
-            let (body, response) = try await session.data(from: asset.url)
+            let (body, response) = try await session.data(from: url)
             guard (response as? HTTPURLResponse)?.statusCode == 200 else {
                 throw ComponentError.download("HTTP \((response as? HTTPURLResponse)?.statusCode ?? 0)")
             }
-            data = body
+            return body
         } catch let error as ComponentError {
             throw error
         } catch {
             throw ComponentError.download(describe(error))
         }
-        guard Self.sha256(data) == expected else { throw ComponentError.checksumMismatch(asset.name) }
-        try? FileManager.default.createDirectory(at: cached.deletingLastPathComponent(), withIntermediateDirectories: true)
-        try? data.write(to: cached, options: .atomic)
-        return VerifiedBinary(name: "mihomo", version: release.tag, data: data, gzipped: true)
     }
 
     static func sha256(_ data: Data) -> String {
@@ -141,15 +183,42 @@ struct ComponentStore: Sendable {
 
 /// Which mihomo release the app installs.
 ///
-/// `tag` and `sha256ByArch` pin an exact build; the hashes were computed from the downloaded assets, not taken
-/// from GitHub. While `tag` is set, a missing hash for an architecture is an error: the GitHub digest is not used.
-/// While it is empty, the latest release is used and verified against the digest GitHub publishes for the asset.
+/// Each architecture pins the release tag, asset name, download URL, SHA-256 of the `.gz` and SHA-256 of the
+/// unpacked binary. The hashes were computed from the downloaded assets (`scripts/pin_mihomo.py`), not taken from
+/// GitHub. A missing pin is an error in production; only a debug build without a pin follows the latest release.
 enum MihomoPin {
+    struct Asset: Sendable, Equatable {
+        let tag: String
+        let name: String
+        let url: URL
+        /// SHA-256 of the downloaded `.gz`.
+        let sha256: String
+        /// SHA-256 of the binary after `gunzip`. Compared with the digest of the installed mihomo.
+        let binarySHA256: String
+    }
+
     static let tag: String? = "v1.19.34"
-    static let sha256ByArch: [ServerArch: String] = [
-        .amd64: "2763f5b414527f7baf6dc57e3f82f3ab561eedf34bfd7c2f2cde1f7e592efe06",
-        .arm64: "daaf78a6240a282cdfd75bcbf98fe321f6bd52765cc29e79f344191198f0b50f",
+    static let assets: [ServerArch: Asset] = [
+        .amd64: Asset(
+            tag: "v1.19.34",
+            name: "mihomo-linux-amd64-compatible-v1.19.34.gz",
+            url: URL(string: "https://github.com/MetaCubeX/mihomo/releases/download/v1.19.34/mihomo-linux-amd64-compatible-v1.19.34.gz")!,
+            sha256: "2763f5b414527f7baf6dc57e3f82f3ab561eedf34bfd7c2f2cde1f7e592efe06",
+            binarySHA256: "5b6644c487e5dffae86b0e0e9bb5cec445579a3a9d03977c09576fee2aeefc01"
+        ),
+        .arm64: Asset(
+            tag: "v1.19.34",
+            name: "mihomo-linux-arm64-v1.19.34.gz",
+            url: URL(string: "https://github.com/MetaCubeX/mihomo/releases/download/v1.19.34/mihomo-linux-arm64-v1.19.34.gz")!,
+            sha256: "daaf78a6240a282cdfd75bcbf98fe321f6bd52765cc29e79f344191198f0b50f",
+            binarySHA256: "022da41e03ce70641a2f50c485b4f69ade8f1c7aeeece2cf1ec45c614a029441"
+        ),
     ]
+
+    static func asset(for arch: ServerArch) -> Asset? {
+        guard let tag, let asset = assets[arch], asset.tag == tag else { return nil }
+        return asset
+    }
 
     struct Release: Sendable {
         struct Asset: Sendable {
@@ -180,11 +249,6 @@ enum MihomoPin {
 
         let tag_name: String
         let assets: [Asset]
-    }
-
-    static func sha256(for arch: ServerArch, tag releaseTag: String) throws -> String? {
-        guard let tag, tag == releaseTag else { return nil }
-        return sha256ByArch[arch]
     }
 
     static func release(session: URLSession) async throws -> Release {

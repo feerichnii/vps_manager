@@ -225,7 +225,7 @@ const usageText = `rulesd <команда> [--json]
   rollback [--operation-id OP] ID
   operation OP
   doctor
-  install --role ingress|egress --release-dir DIR [--socks-port N]
+  install --role ingress|egress --release-dir DIR [--socks-port N] [--rulesd-sha256 H --mihomo-sha256 H]
   uninstall [--purge]
   link keygen | link authorize --name N --public-key KEY | link revoke --name N
   link add --name N --host H --host-key-file F [...] | link remove --name N

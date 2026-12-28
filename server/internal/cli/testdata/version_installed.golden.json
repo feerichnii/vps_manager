@@ -6,5 +6,6 @@
   "role": "ingress",
   "features": [
     "operation_id"
-  ]
+  ],
+  "mihomo_sha256": "0d38a988b71c11e811e0ff252837ababe3fc3db0a50fdc1a6f5d2193fcf51abe"
 }

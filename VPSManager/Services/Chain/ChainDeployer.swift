@@ -196,14 +196,18 @@ final class ChainDeployer {
             return arch
         }
         let rulesd = try await step(server.name, "rulesd", summary: { $0.version }) { try components.rulesd(for: arch) }
-        let mihomo = try await step(server.name, "mihomo", summary: { $0.version }) { try await components.mihomo(for: arch) }
+        let rulesdSHA = ComponentStore.sha256(rulesd.data)
 
-        if let installed = try? await client.version(on: server), installed.installed,
-           installed.api == RulesdClient.supportedAPI, installed.rulesd == rulesd.version, installed.mihomo == mihomo.version,
-           installed.role == node.role.rawValue {
+        // Identity of the installed binaries is checked before any download. A current node needs neither GitHub nor the cache.
+        if let expected = components.expectedMihomoBinarySHA256(for: arch),
+           let installed = try? await client.version(on: server),
+           InstallIdentity.isCurrent(installed, role: node.role.rawValue, rulesdSHA256: rulesdSHA, mihomoSHA256: expected) {
             append(server.name, "Установка", status: .skipped, detail: "уже актуально: \(installed.rulesd) / \(installed.mihomo)")
             return "\(installed.rulesd)_\(installed.mihomo)"
         }
+
+        let mihomo = try await step(server.name, "mihomo", summary: { $0.version }) { try await components.mihomo(for: arch) }
+        let mihomoBinarySHA = components.expectedMihomoBinarySHA256(for: arch)
 
         let staging = try await step(server.name, "Каталог для загрузки", summary: { $0 }) {
             try await uploader.makeStagingDirectory(on: server)
@@ -216,18 +220,26 @@ final class ChainDeployer {
             try await uploader.upload(mihomo.data, to: staging + "/mihomo.gz", mode: "0644", on: server) { [weak self] fraction in
                 Task { @MainActor in self?.updateLast(detail: "mihomo \(Int(fraction * 100))%") }
             }
+            try await Self.requireRemoteDigest(uploader, staging + "/rulesd", rulesdSHA, name: "rulesd", on: server)
+            try await Self.requireRemoteDigest(uploader, staging + "/mihomo.gz", ComponentStore.sha256(mihomo.data), name: "mihomo.gz", on: server)
             let unpack = try await pool.run(
                 "gunzip -f \(shellQuote(staging + "/mihomo.gz")) && chmod 0755 \(shellQuote(staging + "/mihomo"))",
                 on: server, timeout: 60
             )
             guard unpack.succeeded else { throw UploadError.remote(unpack.combinedOutput) }
+            if let mihomoBinarySHA {
+                try await Self.requireRemoteDigest(uploader, staging + "/mihomo", mihomoBinarySHA, name: "mihomo", on: server)
+            }
             finishLast(.done, detail: "rulesd \(rulesd.version), mihomo \(mihomo.version)")
 
             let installed = try await step(
                 server.name, "Установка (\(node.role.title))",
                 summary: { $0.changed ? "релиз \($0.release)" : "без изменений" }
             ) {
-                try await client.install(role: node.role, releaseDirectory: staging, binary: staging + "/rulesd", on: server)
+                try await client.install(
+                    role: node.role, releaseDirectory: staging, binary: staging + "/rulesd",
+                    rulesdSHA256: rulesdSHA, mihomoSHA256: mihomoBinarySHA, on: server
+                )
             }
             await uploader.cleanup(staging, on: server)
             return installed.release
@@ -236,6 +248,14 @@ final class ChainDeployer {
             await uploader.cleanup(staging, on: server)
             throw error
         }
+    }
+
+    /// The uploaded file must still match what was verified on the Mac. A mismatch is not executed.
+    private static func requireRemoteDigest(
+        _ uploader: RemoteUploader, _ path: String, _ expected: String, name: String, on server: ServerConfig
+    ) async throws {
+        let got = try await uploader.remoteSHA256(path, on: server)
+        guard got == expected else { throw ComponentError.checksumMismatch(name) }
     }
 
     /// Runs one journal step: a line appears as «running», then turns «done» with `summary(result)` or «failed».

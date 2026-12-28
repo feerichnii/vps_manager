@@ -12,8 +12,28 @@ struct RulesdVersion: Decodable, Sendable, Equatable {
     let role: String
     /// Additive capabilities within api 1. nil on an older server.
     let features: [String]?
+    /// Digests of the installed binaries. nil on an older server: identity is then unknown, not current.
+    let rulesdSha256: String?
+    let mihomoSha256: String?
+
+    enum CodingKeys: String, CodingKey {
+        case api, rulesd, mihomo, installed, role, features
+        case rulesdSha256 = "rulesd_sha256"
+        case mihomoSha256 = "mihomo_sha256"
+    }
 
     func supports(_ feature: String) -> Bool { features?.contains(feature) == true }
+}
+
+/// Whether the node already runs exactly these binaries. Version strings are not enough: the same tag can be rebuilt.
+enum InstallIdentity {
+    static func isCurrent(_ installed: RulesdVersion, role: String, rulesdSHA256: String, mihomoSHA256: String) -> Bool {
+        installed.installed
+            && installed.api == RulesdClient.supportedAPI
+            && installed.role == role
+            && installed.rulesdSha256 == rulesdSHA256
+            && installed.mihomoSha256 == mihomoSHA256
+    }
 }
 
 enum RuleMatch: String, Codable, CaseIterable, Sendable {

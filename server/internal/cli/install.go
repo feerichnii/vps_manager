@@ -2,6 +2,7 @@ package cli
 
 import (
 	"bytes"
+	"context"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
@@ -21,10 +22,12 @@ import (
 	"time"
 
 	"github.com/feerichnii/vps_manager/server/internal/apperr"
+	"github.com/feerichnii/vps_manager/server/internal/apply"
 	"github.com/feerichnii/vps_manager/server/internal/envfile"
 	"github.com/feerichnii/vps_manager/server/internal/fsutil"
 	"github.com/feerichnii/vps_manager/server/internal/node"
 	"github.com/feerichnii/vps_manager/server/internal/paths"
+	"github.com/feerichnii/vps_manager/server/internal/readiness"
 	"github.com/feerichnii/vps_manager/server/internal/render"
 	"github.com/feerichnii/vps_manager/server/internal/rules"
 	"github.com/feerichnii/vps_manager/server/internal/system"
@@ -208,21 +211,52 @@ type installFlags struct {
 	role       rules.Role
 	releaseDir string
 	socksPort  int
+	// rulesdSHA, mihomoSHA — ожидаемые digest распакованных бинарников; пусто — клиент их не прислал (старое приложение).
+	rulesdSHA, mihomoSHA string
 }
+
+var sha256Hex = regexp.MustCompile(`^[0-9a-f]{64}$`)
 
 func parseInstallFlags(args []string) (*installFlags, error) {
 	fs := newFlags("install")
 	role := fs.String("role", "", "ingress или egress")
 	dir := fs.String("release-dir", "", "каталог с бинарями rulesd и mihomo")
 	port := fs.Int("socks-port", 0, "SOCKS5-порт узла (по умолчанию 1080), только для нового node.yaml")
+	rulesdSHA := fs.String("rulesd-sha256", "", "ожидаемый SHA-256 rulesd из --release-dir")
+	mihomoSHA := fs.String("mihomo-sha256", "", "ожидаемый SHA-256 mihomo из --release-dir")
 	if err := fs.Parse(args); err != nil || fs.NArg() != 0 || *role == "" || *dir == "" {
-		return nil, usageError{"install --role ingress|egress --release-dir DIR [--socks-port N]"}
+		return nil, usageError{"install --role ingress|egress --release-dir DIR [--socks-port N] [--rulesd-sha256 H --mihomo-sha256 H]"}
+	}
+	if (*rulesdSHA == "") != (*mihomoSHA == "") {
+		return nil, apperr.New(apperr.Validation, "--rulesd-sha256 и --mihomo-sha256 задаются вместе")
+	}
+	for _, h := range []string{*rulesdSHA, *mihomoSHA} {
+		if h != "" && !sha256Hex.MatchString(h) {
+			return nil, apperr.Newf(apperr.Validation, "некорректный SHA-256 %q", h)
+		}
 	}
 	r := rules.Role(*role)
 	if r != rules.RoleIngress && r != rules.RoleEgress {
 		return nil, apperr.Newf(apperr.Validation, "неизвестная роль %q: нужна ingress или egress", *role)
 	}
-	return &installFlags{role: r, releaseDir: *dir, socksPort: *port}, nil
+	return &installFlags{role: r, releaseDir: *dir, socksPort: *port, rulesdSHA: *rulesdSHA, mihomoSHA: *mihomoSHA}, nil
+}
+
+// verifyRelease сверяет digest бинарников до их запуска: между загрузкой и install файл в staging мог быть подменён.
+func verifyRelease(dir, rulesdSHA, mihomoSHA string) error {
+	if rulesdSHA == "" {
+		return nil
+	}
+	for _, want := range []struct{ name, sha string }{{"rulesd", rulesdSHA}, {"mihomo", mihomoSHA}} {
+		got, err := fileSHA(filepath.Join(dir, want.name))
+		if err != nil {
+			return apperr.Wrap(apperr.Validation, "не удалось прочитать "+want.name+" из --release-dir", err)
+		}
+		if got != want.sha {
+			return apperr.Newf(apperr.Validation, "SHA-256 %s не совпал с ожидаемым, бинарник не запускался", want.name)
+		}
+	}
+	return nil
 }
 
 // checkRelease проверяет каталог релиза и возвращает имя релиза.
@@ -275,6 +309,9 @@ func cmdInstall(ctx *Context, args []string) (any, error) {
 	st := &steps{}
 
 	// 1. проверки до любых изменений
+	if err := verifyRelease(fl.releaseDir, fl.rulesdSHA, fl.mihomoSHA); err != nil {
+		return nil, err
+	}
 	release, err := ctx.checkRelease(fl.releaseDir)
 	if err != nil {
 		return nil, err
@@ -438,9 +475,10 @@ func cmdInstall(ctx *Context, args []string) (any, error) {
 	needApply := restart || ctx.applyPending(n)
 	if needApply {
 		if _, err := applyLocked(ctx, restart); err != nil {
-			if prev != "" && switched {
-				_, _ = replaceSymlink(p.Current(), prev)
-				_, _ = system.Systemctl("restart", paths.MihomoUnit)
+			if rerr := ctx.restoreRelease(prev, switched); rerr != nil {
+				e := apperr.From(err)
+				return nil, apperr.New(apperr.RecoveryRequired, "обновление не удалось, и прежний релиз не восстановлен").
+					WithDetail(e.Code + ": " + e.Error() + "; восстановление: " + rerr.Error())
 			}
 			return nil, err
 		}
@@ -452,7 +490,12 @@ func cmdInstall(ctx *Context, args []string) (any, error) {
 		enabled = true
 	}
 	if out, err := system.Systemctl("enable", "--now", paths.MihomoUnit); err != nil {
-		return nil, apperr.New(apperr.Internal, "systemctl enable --now не удался").WithDetail(system.Tail(out))
+		e := apperr.New(apperr.Internal, "systemctl enable --now не удался").WithDetail(system.Tail(out))
+		if rerr := ctx.restoreRelease(prev, switched); rerr != nil {
+			return nil, apperr.New(apperr.RecoveryRequired, "служба не включилась, и прежний релиз не восстановлен").
+				WithDetail(e.Error() + "; восстановление: " + rerr.Error())
+		}
+		return nil, e
 	}
 	st.add("enable", !enabled, "")
 
@@ -460,6 +503,56 @@ func cmdInstall(ctx *Context, args []string) (any, error) {
 		ctx.pruneReleases(relDir)
 	}
 	return installResult{Role: fl.role, Release: release, Changed: st.changed(), Steps: st.list}, nil
+}
+
+// restoreRelease возвращает current на прежний релиз и проверяет, что mihomo с ним готов.
+// Прежнего релиза не было — current снимается, служба останавливается. Нечего восстанавливать — nil.
+func (c *Context) restoreRelease(prev string, switched bool) error {
+	if !switched {
+		return nil
+	}
+	p := c.Paths
+	if prev == "" {
+		if err := os.Remove(p.Current()); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+		// apply уже остановил службу, если она не работала до установки.
+		if system.IsActive(paths.MihomoUnit) {
+			if out, err := system.SystemctlTimeout(DefaultReloadTimeout, "stop", paths.MihomoUnit); err != nil {
+				return fmt.Errorf("служба не остановлена: %s", system.Tail(out))
+			}
+		}
+		return nil
+	}
+	if _, err := replaceSymlink(p.Current(), prev); err != nil {
+		return err
+	}
+	cfg, err := applyConfig(c)
+	if err != nil {
+		return err
+	}
+	conf, err := os.ReadFile(p.Mihomo())
+	if err != nil {
+		return err
+	}
+	if out, err := cfg.Reload(); err != nil {
+		return fmt.Errorf("прежний mihomo не перезапустился: %s", system.Tail(out))
+	}
+	rt, err := render.RuntimeOf(conf)
+	if err != nil {
+		return err
+	}
+	timeout := cfg.ReadyTimeout
+	if timeout <= 0 {
+		timeout = apply.DefaultReadyWait
+	}
+	rctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	r := cfg.Ready(rctx, readiness.Spec{SocksPort: rt.SocksPort, ControllerPort: rt.ControllerPort, ControllerSecret: rt.Secret})
+	if !r.State.Ready() {
+		return fmt.Errorf("прежний mihomo не готов (%s): %s", r.State, r.Problem)
+	}
+	return nil
 }
 
 // applyPending — mihomo.yaml отсутствует или собран из других правил/узла.

@@ -4,10 +4,11 @@
     python3 scripts/pin_mihomo.py            # последний релиз
     python3 scripts/pin_mihomo.py v1.19.17   # конкретный тег
 
-Скачивает оба файла (linux amd64-compatible и arm64), сам считает SHA-256, сверяет с digest, который
-публикует GitHub, и переписывает tag и sha256ByArch. Изменение потом просматривается и коммитится, как
-обновление Package.resolved.
+Скачивает оба файла (linux amd64-compatible и arm64), сам считает SHA-256 архива и распакованного
+бинарника, сверяет архив с digest, который публикует GitHub, и переписывает tag и assets.
+Изменение потом просматривается и коммитится, как обновление Package.resolved.
 """
+import gzip
 import hashlib
 import json
 import pathlib
@@ -45,16 +46,30 @@ def main() -> None:
         published = (asset.get("digest") or "").removeprefix("sha256:")
         if published and published != digest:
             sys.exit(f"{name}: SHA-256 не совпал с digest GitHub ({digest} != {published})")
-        pins[arch] = digest
-        print(f"{name}: {digest}")
+        pins[arch] = (name, asset["browser_download_url"], digest, hashlib.sha256(gzip.decompress(data)).hexdigest())
+        print(f"{name}: {digest} binary {pins[arch][3]}")
 
     src = TARGET.read_text(encoding="utf-8")
     src, n1 = re.subn(r"static let tag: String\? = [^\n]*", f'static let tag: String? = "{tag}"', src)
-    body = ", ".join(f'.{arch}: "{pins[arch]}"' for arch in ("amd64", "arm64"))
-    src, n2 = re.subn(r"static let sha256ByArch: \[ServerArch: String\] = [^\n]*",
-                      f"static let sha256ByArch: [ServerArch: String] = [{body}]", src)
+    block = ["    static let assets: [ServerArch: Asset] = ["]
+    for arch in ("amd64", "arm64"):
+        name, url, digest, binary = pins[arch]
+        block.append(f"        .{arch}: Asset(")
+        block.append(f'            tag: "{tag}",')
+        block.append(f'            name: "{name}",')
+        block.append(f'            url: URL(string: "{url}")!,')
+        block.append(f'            sha256: "{digest}",')
+        block.append(f'            binarySHA256: "{binary}"')
+        block.append("        ),")
+    block.append("    ]")
+    src, n2 = re.subn(
+        r"    static let assets: \[ServerArch: Asset\] = \[\n(?:.*\n)*?    \]",
+        "\n".join(block),
+        src,
+        count=1,
+    )
     if n1 != 1 or n2 != 1:
-        sys.exit("не нашёл MihomoPin.tag / sha256ByArch в ComponentStore.swift")
+        sys.exit("не нашёл MihomoPin.tag / assets в ComponentStore.swift")
     TARGET.write_text(src, encoding="utf-8")
     print(f"закреплён mihomo {tag}")
 

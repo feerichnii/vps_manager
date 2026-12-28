@@ -166,8 +166,33 @@ final class ChainLogicTests: XCTestCase {
 
     func testMihomoPinOnlyCoversTheExactTag() throws {
         XCTAssertEqual(MihomoPin.tag, "v1.19.34")
-        XCTAssertEqual(try MihomoPin.sha256(for: .amd64, tag: "v1.19.34"), "2763f5b414527f7baf6dc57e3f82f3ab561eedf34bfd7c2f2cde1f7e592efe06")
-        XCTAssertNil(try MihomoPin.sha256(for: .amd64, tag: "v1.19.35"))
+        let amd = try XCTUnwrap(MihomoPin.asset(for: .amd64))
+        XCTAssertEqual(amd.sha256, "2763f5b414527f7baf6dc57e3f82f3ab561eedf34bfd7c2f2cde1f7e592efe06")
+        XCTAssertEqual(amd.binarySHA256, "5b6644c487e5dffae86b0e0e9bb5cec445579a3a9d03977c09576fee2aeefc01")
+        XCTAssertEqual(amd.name, "mihomo-linux-amd64-compatible-v1.19.34.gz")
+        XCTAssertEqual(amd.url.host, "github.com")
+        XCTAssertEqual(MihomoPin.asset(for: .arm64)?.binarySHA256, "022da41e03ce70641a2f50c485b4f69ade8f1c7aeeece2cf1ec45c614a029441")
+    }
+
+    func testCurrentNodeIsDecidedByBinaryDigestNotVersion() throws {
+        let rulesd = String(repeating: "a", count: 64)
+        let mihomo = String(repeating: "b", count: 64)
+        let current = RulesdVersion(
+            api: 1, rulesd: "0.3.0", mihomo: "v1.19.34", installed: true, role: "ingress",
+            features: nil, rulesdSha256: rulesd, mihomoSha256: mihomo
+        )
+        XCTAssertTrue(InstallIdentity.isCurrent(current, role: "ingress", rulesdSHA256: rulesd, mihomoSHA256: mihomo))
+        let sameVersionOtherBytes = RulesdVersion(
+            api: 1, rulesd: "0.3.0", mihomo: "v1.19.34", installed: true, role: "ingress",
+            features: nil, rulesdSha256: rulesd, mihomoSha256: String(repeating: "c", count: 64)
+        )
+        XCTAssertFalse(InstallIdentity.isCurrent(sameVersionOtherBytes, role: "ingress", rulesdSHA256: rulesd, mihomoSHA256: mihomo))
+        let legacy = try JSONDecoder().decode(
+            RulesdVersion.self,
+            from: Data(#"{"api":1,"rulesd":"0.3.0","mihomo":"v1.19.34","installed":true,"role":"ingress"}"#.utf8)
+        )
+        XCTAssertFalse(InstallIdentity.isCurrent(legacy, role: "ingress", rulesdSHA256: rulesd, mihomoSHA256: mihomo),
+                       "older server reports no digest: identity unknown")
     }
 
     func testTrafficProbeReadsEgressAddressFromTrace() {

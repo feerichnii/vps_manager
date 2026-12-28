@@ -76,9 +76,11 @@ flowchart LR
 
 ## Пин mihomo
 
-- Версия задана в `ComponentStore.MihomoPin.tag` (сейчас `v1.19.34`), SHA-256 для amd64 и arm64 — в `sha256ByArch`.
-- Если тег закреплён, а хеша нет, загрузка отклоняется (`noDigest`). Хеш из API GitHub используется только для незакреплённого тега.
-- Обновление: выбрать новый тег, скачать оба архива, посчитать SHA-256 локально, сверить с digest на GitHub, поменять тег и хеши одним коммитом, прогнать `testMihomoPinOnlyCoversTheExactTag` и `make test`.
+- Для каждой архитектуры в `MihomoPin.assets` закреплены тег, имя файла, URL, SHA-256 архива и SHA-256 распакованного бинарника (сейчас `v1.19.34`).
+- Сначала читается локальный кэш и сверяется digest; GitHub нужен только при промахе. Актуальный узел узнаётся по digest установленных бинарников (`version.rulesd_sha256` / `mihomo_sha256`) до любой загрузки.
+- Production-сборка без pin завершается ошибкой. Debug без pin может взять последний релиз GitHub.
+- После загрузки digest файлов на сервере сверяется до `gunzip` и до `install`; `install` ещё раз сверяет digest до запуска бинарников.
+- Обновление: `python3 scripts/pin_mihomo.py <tag>`, прогнать `testMihomoPinOnlyCoversTheExactTag` и `make test`.
 
 ## Потоки данных
 
