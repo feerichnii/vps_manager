@@ -1,18 +1,27 @@
 import Foundation
 
-/// Disables SSH password login on the server safely:
-/// backup (the last 3 are kept), `sshd -t` validation, a check of the *effective* configuration
-/// (drop-ins, `Match` blocks), reload, a probe login on a separate connection and automatic rollback.
+/// Disables SSH password login on the server safely.
+///
+/// One operation = one UUID. Before touching anything the script takes a server-wide lock, snapshots
+/// `sshd_config` and the drop-in (bytes, mode, owner, or the fact that the drop-in did not exist) into a root-only
+/// operation directory, replaces files atomically, validates with `sshd -t` and the *effective* configuration for
+/// the real connection (`sshd -T -C`), arms a server-side rollback timer and only then reloads sshd.
+/// The app then proves key login on a separate connection and commits the operation (which cancels the timer).
+/// If the probe fails the app restores by operation ID; if the app loses the connection the timer restores.
 enum PasswordAuthHardening {
     struct Options: Equatable, Sendable {
         /// Also writes `PermitRootLogin prohibit-password` (root may still log in with a key).
+        /// A stricter effective value (`no`, `forced-commands-only`) is never weakened.
         var prohibitRootPassword = false
+        /// The server restores the snapshot after this many seconds unless the operation was committed.
+        var watchdogSeconds = 120
     }
 
-    /// Where sshd keeps its configuration. Overridden only by tests.
+    /// Where sshd keeps its configuration and where operations are recorded. Overridden only by tests.
     struct Paths: Equatable, Sendable {
         var config = "/etc/ssh/sshd_config"
         var dropInDirectory = "/etc/ssh/sshd_config.d"
+        var stateDirectory = "/var/lib/vpsmanager/hardening"
     }
 
     enum Failure: LocalizedError, Equatable {
@@ -20,8 +29,13 @@ enum PasswordAuthHardening {
         case configInvalid(String)
         case reloadFailed(String)
         case effectiveNotDisabled(String)
+        case busy(String)
+        case watchdogUnavailable
         case lockedOutRestored
         case lockedOut
+        case rolledBackByTimer
+        case commitUnconfirmed(String)
+        case recoveryRequired(String)
         case unexpected(String)
 
         var errorDescription: String? {
@@ -34,81 +48,212 @@ enum PasswordAuthHardening {
                 "Не удалось перезагрузить sshd, конфигурация восстановлена. \(output)"
             case .effectiveNotDisabled(let detail):
                 "Настройка не действует: другой файл конфигурации или блок Match переопределяет её (\(detail.trimmingCharacters(in: .whitespaces))). Изменения откатены, вход по паролю остаётся включённым. Проверьте `sshd -T` на сервере."
+            case .busy(let detail):
+                "На сервере уже идёт другая операция отключения пароля (\(detail.trimmingCharacters(in: .whitespaces))). Ничего не изменено. Дождитесь её завершения (не дольше пары минут) или см. docs/RECOVERY.md."
+            case .watchdogUnavailable:
+                "На сервере нет systemd-run или setsid, поэтому нельзя поставить таймер автоматического отката. Без него менять sshd небезопасно, ничего не изменено."
             case .lockedOutRestored:
-                "После изменения вход по ключу не прошёл проверку, поэтому конфигурация автоматически возвращена из резервной копии. Вход по паролю остаётся включённым."
+                "После изменения вход по ключу не прошёл проверку, поэтому конфигурация автоматически возвращена из снимка. Вход по паролю остаётся включённым."
             case .lockedOut:
-                "После изменения вход по ключу перестал работать, а автоматически вернуть конфигурацию не удалось! Проверьте доступ через консоль хостинга. Резервные копии: sshd_config.vpsmanager-*.bak (docs/RECOVERY.md)."
+                "После изменения вход по ключу не прошёл проверку, а вернуть конфигурацию через текущее соединение не удалось. Таймер на сервере вернёт её сам (по умолчанию через 2 минуты). Если доступ не появится, используйте консоль хостинга (docs/RECOVERY.md)."
+            case .rolledBackByTimer:
+                "Проверка входа заняла слишком долго, и таймер на сервере уже вернул прежнюю конфигурацию. Вход по паролю остаётся включённым, попробуйте ещё раз."
+            case .commitUnconfirmed(let operation):
+                "Вход по ключу работает, но подтвердить операцию \(operation) не удалось. Если подтверждение не дошло до сервера, таймер вернёт прежнюю конфигурацию. Проверьте состояние сервера (docs/RECOVERY.md)."
+            case .recoveryRequired(let operation):
+                "Не удалось автоматически вернуть конфигурацию sshd (операция \(operation)). Нужен ручной откат через консоль хостинга: docs/RECOVERY.md."
             case .unexpected(let output):
                 "Не удалось отключить вход по паролю: \(output)"
             }
         }
     }
 
-    /// Keeps this many `sshd_config.vpsmanager-*.bak` files.
+    /// Keeps this many `sshd_config.vpsmanager-*.bak` files and finished operation directories.
     static let backupsToKeep = 3
 
-    /// Raw script body (before being wrapped into `sh -c`).
-    static func scriptBody(options: Options = Options(), paths: Paths = Paths()) -> String {
+    /// Operation IDs are lowercase canonical UUIDs; anything else never reaches a shell.
+    static func isValidOperationID(_ id: String) -> Bool {
+        id.count == 36 && id == id.lowercased() && UUID(uuidString: id) != nil
+    }
+
+    /// Variables and functions shared by the main script, the watchdog, commit and restore. Expects `$SUDO`.
+    private static func commonShell(paths: Paths) -> String {
         #"""
-        set -e
-        if [ "$(id -u)" -eq 0 ]; then
-          SUDO=""
-        elif sudo -n true 2>/dev/null; then
-          SUDO="sudo -n"
-        else
-          echo "NEED_PRIVILEGES" >&2
-          exit 20
-        fi
         CFG=\#(shellQuote(paths.config))
         DROPDIR=\#(shellQuote(paths.dropInDirectory))
         DROPIN="$DROPDIR/00-vpsmanager.conf"
-        BACKUP="$CFG.vpsmanager-$(date +%Y%m%d%H%M%S).bak"
+        STATE=\#(shellQuote(paths.stateDirectory))
+        LOCK="$STATE/.lock"
         SSHD="$(command -v sshd || true)"
         [ -n "$SSHD" ] || SSHD=/usr/sbin/sshd
-        WANT_ROOT=\#(options.prohibitRootPassword ? 1 : 0)
-        $SUDO cp -p "$CFG" "$BACKUP"
-        MODE=main
-        if [ -d "$DROPDIR" ] && grep -qiE "^[[:space:]]*Include[[:space:]].*$(basename "$DROPDIR")" "$CFG"; then MODE=dropin; fi
-        restore() {
-          if [ "$MODE" = dropin ]; then $SUDO rm -f "$DROPIN"; else $SUDO cp -p "$BACKUP" "$CFG"; fi
-        }
         reload_sshd() {
           $SUDO systemctl reload ssh 2>/dev/null || $SUDO systemctl reload sshd 2>/dev/null || $SUDO service ssh reload 2>/dev/null || $SUDO service sshd reload 2>/dev/null
         }
+        restore_files() {
+          $SUDO cp -p "$1/sshd_config" "$CFG.restore-vpsmanager" && $SUDO mv -f "$CFG.restore-vpsmanager" "$CFG" || return 1
+          if $SUDO test -f "$1/dropin.absent"; then
+            $SUDO rm -f "$DROPIN" || return 1
+          elif $SUDO test -f "$1/dropin"; then
+            $SUDO cp -p "$1/dropin" "$DROPIN.restore-vpsmanager" && $SUDO mv -f "$DROPIN.restore-vpsmanager" "$DROPIN" || return 1
+          fi
+        }
+        release_lock() {
+          if [ "$($SUDO cat "$LOCK/op" 2>/dev/null)" = "$(basename "$1")" ]; then $SUDO rm -rf "$LOCK"; fi
+        }
+        wait_outcome() {
+          i=0
+          while [ $i -lt 30 ]; do
+            for s in committed restored recovery_required; do
+              if $SUDO test -f "$1/$s"; then echo "$s"; return 0; fi
+            done
+            sleep 1
+            i=$((i + 1))
+          done
+          echo unknown
+        }
+        """#
+    }
+
+    private static let privileges = #"""
+    if [ "$(id -u)" -eq 0 ]; then
+      SUDO=""
+    elif sudo -n true 2>/dev/null; then
+      SUDO="sudo -n"
+    else
+      echo "NEED_PRIVILEGES" >&2
+      exit 20
+    fi
+    """#
+
+    /// Raw script body (before being wrapped into `sh -c`).
+    static func scriptBody(
+        options: Options = Options(),
+        paths: Paths = Paths(),
+        operationID: String = UUID().uuidString.lowercased()
+    ) -> String {
+        precondition(isValidOperationID(operationID))
+        let op = paths.stateDirectory + "/" + operationID
+        let seconds = max(1, options.watchdogSeconds)
+        return #"""
+        set -e
+        \#(privileges)
+        \#(commonShell(paths: paths))
+        ID=\#(shellQuote(operationID))
+        OP="$STATE/$ID"
+        WANT_ROOT=\#(options.prohibitRootPassword ? 1 : 0)
+        BEGIN_MARK="# vpsmanager-hardening begin"
+        END_MARK="# vpsmanager-hardening end"
+        LOCKED=0 MUTATED=0 RELOAD_TRIED=0 DONE=0 ROLLED=0 T=""
+        rollback() {
+          [ "$ROLLED" = 1 ] && return 0
+          ROLLED=1
+          if [ "$MUTATED" = 1 ]; then
+            # The watchdog may have fired already; whoever creates "decided" owns the outcome.
+            $SUDO mkdir "$OP/decided" 2>/dev/null || return 0
+            if ! restore_files "$OP"; then
+              $SUDO touch "$OP/recovery_required" || true
+              return 1
+            fi
+            if [ "$RELOAD_TRIED" = 1 ]; then reload_sshd || true; fi
+            $SUDO touch "$OP/restored" || true
+          elif [ "$LOCKED" = 1 ]; then
+            $SUDO rm -rf "$OP" || true
+          fi
+          if [ "$LOCKED" = 1 ]; then release_lock "$OP"; fi
+        }
+        fail() {
+          code="$1"
+          shift
+          if ! rollback; then
+            DONE=1
+            echo "RECOVERY_REQUIRED op=$ID: $*" >&2
+            exit 26
+          fi
+          DONE=1
+          echo "$*" >&2
+          exit "$code"
+        }
+        on_exit() {
+          if [ -n "$T" ]; then $SUDO rm -f "$T" 2>/dev/null || true; fi
+          if [ "$DONE" != 1 ]; then rollback || true; fi
+        }
+        trap on_exit EXIT
+        trap 'exit 129' HUP INT TERM
+
+        # Evaluate sshd exactly for this connection; an unknown answer is an error, never a fallback.
+        set -- ${SSH_CONNECTION:-}
+        [ $# -ge 4 ] || fail 23 "EFFECTIVE_NOT_DISABLED:connection=unknown (SSH_CONNECTION is empty)"
+        ME="$(id -un)"
+        CONN="user=$ME,host=$1,addr=$1,laddr=$3,lport=$4"
+        effective() { $SUDO "$SSHD" -T -C "$CONN" 2>/dev/null; }
+        value() { printf '%s\n' "$1" | awk -v k="$2" 'tolower($1)==k {print tolower($2); exit}'; }
+
+        # No rollback timer, no change.
+        command -v systemd-run >/dev/null 2>&1 || command -v setsid >/dev/null 2>&1 || fail 25 "NO_WATCHDOG"
+
+        $SUDO mkdir -p "$STATE"
+        $SUDO chmod 700 "$STATE"
+        if ! $SUDO mkdir "$LOCK" 2>/dev/null; then
+          fail 24 "BUSY op=$($SUDO cat "$LOCK/op" 2>/dev/null || echo unknown)"
+        fi
+        LOCKED=1
+        printf '%s\n' "$ID" | $SUDO tee "$LOCK/op" >/dev/null
+
+        $SUDO mkdir -m 700 "$OP"
+        $SUDO cp -p "$CFG" "$OP/sshd_config"
+        if $SUDO test -e "$DROPIN"; then $SUDO cp -p "$DROPIN" "$OP/dropin"; else $SUDO touch "$OP/dropin.absent"; fi
+        BACKUP="$CFG.vpsmanager-$(date +%Y%m%d%H%M%S).bak"
+        $SUDO cp -p "$CFG" "$BACKUP"
+
+        MODE=main
+        if [ -d "$DROPDIR" ] && $SUDO grep -qiE "^[[:space:]]*Include[[:space:]].*$(basename "$DROPDIR")" "$CFG"; then MODE=dropin; fi
+
+        BEFORE="$(effective)" || fail 23 "EFFECTIVE_NOT_DISABLED:sshd -T -C failed"
+        [ -n "$BEFORE" ] || fail 23 "EFFECTIVE_NOT_DISABLED:sshd -T -C returned nothing"
         # KbdInteractiveAuthentication is what PAM password prompts use. ChallengeResponseAuthentication is only
         # written where this sshd still knows the old name (newer versions treat it as a deprecated alias).
-        KNOWN="$($SUDO "$SSHD" -T 2>/dev/null || true)"
         DIRECTIVES="PasswordAuthentication no
         KbdInteractiveAuthentication no"
-        if printf '%s\n' "$KNOWN" | grep -qi '^challengeresponseauthentication'; then
+        if printf '%s\n' "$BEFORE" | grep -qi '^challengeresponseauthentication'; then
           DIRECTIVES="$DIRECTIVES
         ChallengeResponseAuthentication no"
         fi
         if [ "$WANT_ROOT" = 1 ]; then
-          DIRECTIVES="$DIRECTIVES
-        PermitRootLogin prohibit-password"
+          case "$(value "$BEFORE" permitrootlogin)" in
+            no|forced-commands-only) ;;
+            *) DIRECTIVES="$DIRECTIVES
+        PermitRootLogin prohibit-password" ;;
+          esac
         fi
+
+        # New content goes to a temp file next to the target (same filesystem), then an atomic rename.
         if [ "$MODE" = dropin ]; then
           # sshd takes the first value it sees; 00-* is read before 50-cloud-init.conf and friends.
-          printf '%s\n' "$DIRECTIVES" | $SUDO tee "$DROPIN" >/dev/null
+          T="$($SUDO mktemp "$DROPDIR/.vpsmanager-new.XXXXXX")"
+          if $SUDO test -e "$DROPIN"; then $SUDO cp -p "$DROPIN" "$T"; else $SUDO chmod 644 "$T"; fi
+          printf '%s\n' "$DIRECTIVES" | $SUDO tee "$T" >/dev/null
+          MUTATED=1
+          $SUDO mv -f "$T" "$DROPIN"
         else
-          T="$(mktemp)"
-          { printf '%s\n' "$DIRECTIVES"; cat "$CFG"; } > "$T"
-          $SUDO cp "$T" "$CFG"
-          rm -f "$T"
+          T="$($SUDO mktemp "$CFG.new-vpsmanager.XXXXXX")"
+          $SUDO cp -p "$CFG" "$T"
+          # A previous run's block is replaced, not stacked.
+          REST="$($SUDO awk -v b="$BEGIN_MARK" -v e="$END_MARK" '$0==b {s=1; next} $0==e {s=0; next} !s' "$CFG")"
+          printf '%s\n%s\n%s\n%s\n' "$BEGIN_MARK" "$DIRECTIVES" "$END_MARK" "$REST" | $SUDO tee "$T" >/dev/null
+          MUTATED=1
+          $SUDO mv -f "$T" "$CFG"
         fi
+        T=""
+
         if ! OUT="$($SUDO "$SSHD" -t 2>&1)"; then
-          restore
-          echo "SSHD_TEST_FAILED: $OUT" >&2
-          exit 21
+          fail 21 "SSHD_TEST_FAILED: $OUT"
         fi
-        # What sshd would really apply to this user, after drop-ins and Match blocks.
-        ME="$(id -un)"
-        EFF="$($SUDO "$SSHD" -T -C "user=$ME,host=localhost,addr=127.0.0.1" 2>/dev/null || $SUDO "$SSHD" -T 2>/dev/null || true)"
-        value() { printf '%s\n' "$EFF" | awk -v k="$1" 'tolower($1)==k {print tolower($2); exit}'; }
-        PA="$(value passwordauthentication)"
-        KI="$(value kbdinteractiveauthentication)"
-        PRL="$(value permitrootlogin)"
+        # What sshd would really apply to this connection, after drop-ins and Match blocks.
+        EFF="$(effective)" || fail 23 "EFFECTIVE_NOT_DISABLED:sshd -T -C failed"
+        [ -n "$EFF" ] || fail 23 "EFFECTIVE_NOT_DISABLED:sshd -T -C returned nothing"
+        PA="$(value "$EFF" passwordauthentication)"
+        KI="$(value "$EFF" kbdinteractiveauthentication)"
+        PRL="$(value "$EFF" permitrootlogin)"
         BAD=""
         [ "$PA" = no ] || BAD="passwordauthentication=${PA:-unknown}"
         if [ -n "$KI" ] && [ "$KI" != no ]; then BAD="$BAD kbdinteractiveauthentication=$KI"; fi
@@ -118,49 +263,109 @@ enum PasswordAuthHardening {
             *) BAD="$BAD permitrootlogin=${PRL:-unknown}" ;;
           esac
         fi
-        if [ -n "$BAD" ]; then
-          restore
-          echo "EFFECTIVE_NOT_DISABLED:$BAD" >&2
-          exit 23
-        fi
-        if ! reload_sshd; then
-          restore
-          reload_sshd || true
-          echo "RELOAD_FAILED" >&2
-          exit 22
-        fi
-        ls -1 "$CFG".vpsmanager-*.bak 2>/dev/null | sort -r | tail -n +\#(backupsToKeep + 1) | while IFS= read -r OLD; do $SUDO rm -f "$OLD"; done || true
-        echo "OK passwordauthentication=$PA kbdinteractiveauthentication=${KI:-n/a} permitrootlogin=${PRL:-n/a} backup=$BACKUP mode=$MODE"
-        """#
-    }
+        [ -z "$BAD" ] || fail 23 "EFFECTIVE_NOT_DISABLED:$BAD"
 
-    static func script(options: Options = Options(), paths: Paths = Paths()) -> String {
-        shellScript(scriptBody(options: options, paths: paths))
-    }
-
-    /// Restores the state recorded by a successful run (used when the follow-up login fails).
-    static func restoreScript(backup: String, mode: String, paths: Paths = Paths()) -> String? {
-        guard backup.hasPrefix(paths.config + ".vpsmanager-"), backup.hasSuffix(".bak"),
-              backup.allSatisfy({ $0.isLetter || $0.isNumber || "/._-".contains($0) }),
-              mode == "dropin" || mode == "main" else { return nil }
-        let body = #"""
-        set -e
-        if [ "$(id -u)" -eq 0 ]; then SUDO=""; else SUDO="sudo -n"; fi
-        if [ \#(shellQuote(mode)) = dropin ]; then
-          $SUDO rm -f \#(shellQuote(paths.dropInDirectory + "/00-vpsmanager.conf"))
+        # Rollback timer, armed before reload. It survives the SSH session; commit cancels it.
+        $SUDO tee "$OP/watchdog.sh" >/dev/null <<'VPSMANAGER_WATCHDOG'
+        SUDO=""
+        \#(commonShell(paths: paths))
+        OP=\#(shellQuote(op))
+        sleep \#(seconds)
+        mkdir "$OP/decided" 2>/dev/null || exit 0
+        if restore_files "$OP" && "$SSHD" -t >/dev/null 2>&1 && reload_sshd; then
+          touch "$OP/restored"
+          release_lock "$OP"
         else
-          $SUDO cp -p \#(shellQuote(backup)) \#(shellQuote(paths.config))
+          touch "$OP/recovery_required"
         fi
-        $SUDO systemctl reload ssh 2>/dev/null || $SUDO systemctl reload sshd 2>/dev/null || $SUDO service ssh reload 2>/dev/null || $SUDO service sshd reload 2>/dev/null
-        echo RESTORED
+        VPSMANAGER_WATCHDOG
+        if command -v systemd-run >/dev/null 2>&1 &&
+           $SUDO systemd-run --unit="vpsmanager-hardening-$ID" --collect --quiet /bin/sh "$OP/watchdog.sh" >/dev/null 2>&1; then
+          WATCHDOG=systemd-run
+        elif command -v setsid >/dev/null 2>&1; then
+          $SUDO setsid nohup /bin/sh "$OP/watchdog.sh" </dev/null >/dev/null 2>&1 &
+          WATCHDOG=setsid
+        else
+          fail 25 "NO_WATCHDOG"
+        fi
+
+        RELOAD_TRIED=1
+        reload_sshd || fail 22 "RELOAD_FAILED"
+        ls -1 "$CFG".vpsmanager-*.bak 2>/dev/null | sort -r | tail -n +\#(backupsToKeep + 1) | while IFS= read -r OLD; do $SUDO rm -f "$OLD"; done || true
+        DONE=1
+        echo "OK passwordauthentication=$PA kbdinteractiveauthentication=${KI:-n/a} permitrootlogin=${PRL:-n/a} backup=$BACKUP mode=$MODE op=$ID watchdog=$WATCHDOG"
         """#
-        return shellScript(body)
+    }
+
+    static func script(
+        options: Options = Options(),
+        paths: Paths = Paths(),
+        operationID: String = UUID().uuidString.lowercased()
+    ) -> String {
+        shellScript(scriptBody(options: options, paths: paths, operationID: operationID))
+    }
+
+    /// Confirms a verified operation: cancels the rollback timer under the same lock and releases the lock.
+    /// Exit 27 means the timer already restored the old configuration, 26 that recovery is required.
+    static func commitScript(operationID: String, paths: Paths = Paths()) -> String? {
+        guard isValidOperationID(operationID) else { return nil }
+        return shellScript(#"""
+        set -e
+        \#(privileges)
+        \#(commonShell(paths: paths))
+        OP="$STATE/"\#(shellQuote(operationID))
+        $SUDO test -d "$OP" || { echo "UNKNOWN_OPERATION" >&2; exit 1; }
+        if $SUDO mkdir "$OP/decided" 2>/dev/null; then
+          $SUDO touch "$OP/committed"
+          release_lock "$OP"
+          $SUDO ls -1t "$STATE" 2>/dev/null | grep -E '^[0-9a-f-]{36}$' | tail -n +\#(backupsToKeep + 1) | while IFS= read -r OLD; do
+            if $SUDO test -d "$STATE/$OLD/decided"; then $SUDO rm -rf "$STATE/$OLD"; fi
+          done || true
+          echo "COMMITTED"
+          exit 0
+        fi
+        case "$(wait_outcome "$OP")" in
+          committed) echo "COMMITTED" ;;
+          restored) echo "ROLLED_BACK" >&2; exit 27 ;;
+          *) echo "RECOVERY_REQUIRED" >&2; exit 26 ;;
+        esac
+        """#)
+    }
+
+    /// Returns `sshd_config` and the drop-in to the exact bytes and metadata recorded before the operation
+    /// (an absent drop-in is removed), validates and reloads sshd. Exit 26 means manual recovery is required.
+    static func restoreScript(operationID: String, paths: Paths = Paths()) -> String? {
+        guard isValidOperationID(operationID) else { return nil }
+        return shellScript(#"""
+        set -e
+        \#(privileges)
+        \#(commonShell(paths: paths))
+        OP="$STATE/"\#(shellQuote(operationID))
+        $SUDO test -d "$OP" || { echo "RECOVERY_REQUIRED: unknown operation" >&2; exit 26; }
+        if $SUDO mkdir "$OP/decided" 2>/dev/null; then
+          if restore_files "$OP" && $SUDO "$SSHD" -t >/dev/null 2>&1 && reload_sshd; then
+            $SUDO touch "$OP/restored"
+            release_lock "$OP"
+            echo "RESTORED"
+            exit 0
+          fi
+          $SUDO touch "$OP/recovery_required" || true
+          echo "RECOVERY_REQUIRED" >&2
+          exit 26
+        fi
+        case "$(wait_outcome "$OP")" in
+          restored) echo "RESTORED" ;;
+          committed) echo "ALREADY_COMMITTED" >&2; exit 1 ;;
+          *) echo "RECOVERY_REQUIRED" >&2; exit 26 ;;
+        esac
+        """#)
     }
 
     struct Report: Equatable, Sendable {
         var summary: String
         var backup: String?
         var mode: String?
+        var operationID: String?
     }
 
     static func parseReport(_ stdout: String) -> Report {
@@ -168,18 +373,22 @@ enum PasswordAuthHardening {
         func value(_ key: String) -> String? {
             line.split(separator: " ").first { $0.hasPrefix(key + "=") }.map { String($0.dropFirst(key.count + 1)) }
         }
-        return Report(summary: line, backup: value("backup"), mode: value("mode"))
+        return Report(summary: line, backup: value("backup"), mode: value("mode"), operationID: value("op"))
     }
 
     /// Runs the hardening, then proves key login still works on a *separate* connection while the original
-    /// one stays open. If the probe fails, the configuration is restored through the original connection.
+    /// one stays open, and commits. If the probe fails, the snapshot is restored through the original connection;
+    /// if that connection is gone too, the server-side timer restores it.
     static func disable(
         on server: ServerConfig,
         using pool: SSHConnectionPool,
         options: Options = Options(),
         paths: Paths = Paths()
     ) async throws -> String {
-        let result = try await pool.run(script(options: options, paths: paths), on: server, timeout: 60)
+        let operationID = UUID().uuidString.lowercased()
+        let result = try await pool.run(
+            script(options: options, paths: paths, operationID: operationID), on: server, timeout: 60
+        )
         guard result.succeeded else {
             let output = (result.stderr + result.stdout).trimmingCharacters(in: .whitespacesAndNewlines)
             switch result.exitCode {
@@ -187,6 +396,9 @@ enum PasswordAuthHardening {
             case 21: throw Failure.configInvalid(output)
             case 22: throw Failure.reloadFailed(output)
             case 23: throw Failure.effectiveNotDisabled(output.replacingOccurrences(of: "EFFECTIVE_NOT_DISABLED:", with: ""))
+            case 24: throw Failure.busy(output)
+            case 25: throw Failure.watchdogUnavailable
+            case 26: throw Failure.recoveryRequired(operationID)
             default: throw Failure.unexpected(output)
             }
         }
@@ -197,15 +409,25 @@ enum PasswordAuthHardening {
             if attempt > 0 { try? await Task.sleep(for: .seconds(1)) }
             probeWorks = (try? await pool.probe(server)) == true
         }
-        if !probeWorks {
-            guard let backup = report.backup, let mode = report.mode,
-                  let restore = restoreScript(backup: backup, mode: mode, paths: paths),
-                  let restored = try? await pool.run(restore, on: server, timeout: 30),
-                  restored.succeeded else {
+        guard probeWorks else {
+            guard let restore = restoreScript(operationID: operationID, paths: paths),
+                  let restored = try? await pool.run(restore, on: server, timeout: 60) else {
                 throw Failure.lockedOut
             }
-            throw Failure.lockedOutRestored
+            if restored.succeeded { throw Failure.lockedOutRestored }
+            if restored.exitCode == 26 { throw Failure.recoveryRequired(operationID) }
+            throw Failure.lockedOut
         }
-        return report.summary
+
+        guard let commit = commitScript(operationID: operationID, paths: paths),
+              let committed = try? await pool.run(commit, on: server, timeout: 60) else {
+            throw Failure.commitUnconfirmed(operationID)
+        }
+        switch committed.exitCode {
+        case 0: return report.summary
+        case 27: throw Failure.rolledBackByTimer
+        case 26: throw Failure.recoveryRequired(operationID)
+        default: throw Failure.commitUnconfirmed(operationID)
+        }
     }
 }

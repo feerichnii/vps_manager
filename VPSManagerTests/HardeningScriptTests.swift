@@ -8,10 +8,14 @@ final class FakeSSHHost {
     let bin: URL
     let config: URL
     let dropIns: URL
+    let state: URL
     let log: URL
 
+    /// What the script sees as `$SSH_CONNECTION` when run directly (client ip/port, server ip/port).
+    static let connection = "203.0.113.5 50022 198.51.100.7 22"
+
     var paths: PasswordAuthHardening.Paths {
-        .init(config: config.path, dropInDirectory: dropIns.path)
+        .init(config: config.path, dropInDirectory: dropIns.path, stateDirectory: state.path)
     }
 
     init(config text: (FakeSSHHost) -> String) throws {
@@ -19,6 +23,7 @@ final class FakeSSHHost {
         bin = root.appendingPathComponent("bin")
         config = root.appendingPathComponent("sshd_config")
         dropIns = root.appendingPathComponent("sshd_config.d")
+        state = root.appendingPathComponent("state")
         log = root.appendingPathComponent("calls.log")
         let fm = FileManager.default
         try fm.createDirectory(at: bin, withIntermediateDirectories: true)
@@ -41,11 +46,29 @@ final class FakeSSHHost {
         echo "service $*" >> "$FAKE_LOG"
         exit 1
         """)
+        // Both watchdog launchers run the timer detached, like the real ones.
+        try install("systemd-run", """
+        #!/bin/sh
+        echo "systemd-run $*" >> "$FAKE_LOG"
+        [ "$FAKE_SYSTEMD_RUN_FAIL" = "1" ] && exit 1
+        while [ $# -gt 0 ]; do case "$1" in --*) shift ;; *) break ;; esac; done
+        nohup "$@" </dev/null >/dev/null 2>&1 &
+        exit 0
+        """)
+        try install("setsid", """
+        #!/bin/sh
+        echo "setsid $*" >> "$FAKE_LOG"
+        exec "$@"
+        """)
         try install("sshd", Self.fakeSSHD)
         try text(self).write(to: config, atomically: true, encoding: .utf8)
     }
 
     deinit { try? FileManager.default.removeItem(at: root) }
+
+    func removeTool(_ name: String) throws {
+        try FileManager.default.removeItem(at: bin.appendingPathComponent(name))
+    }
 
     private func install(_ name: String, _ body: String) throws {
         let url = bin.appendingPathComponent(name)
@@ -71,13 +94,20 @@ final class FakeSSHHost {
             .filter { $0.hasPrefix("sshd_config.vpsmanager-") }.sorted()
     }
     var dropIn: URL { dropIns.appendingPathComponent("00-vpsmanager.conf") }
+    var lockExists: Bool { FileManager.default.fileExists(atPath: state.appendingPathComponent(".lock").path) }
+
+    func operation(_ id: String) -> URL { state.appendingPathComponent(id) }
+
+    func marker(_ name: String, of id: String) -> Bool {
+        FileManager.default.fileExists(atPath: operation(id).appendingPathComponent(name).path)
+    }
 
     /// Runs a script body like `sh -c` on the server would.
     func run(_ script: String, env: [String: String] = [:]) throws -> (status: Int32, out: String, err: String) {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/bin/sh")
         process.arguments = ["-c", script]
-        process.environment = environment(env)
+        process.environment = environment(["SSH_CONNECTION": Self.connection].merging(env) { $1 })
         let out = Pipe(), err = Pipe()
         process.standardOutput = out
         process.standardError = err
@@ -93,6 +123,7 @@ final class FakeSSHHost {
     /// Minimal model of `sshd -t` / `sshd -T [-C user=…]`: Include expansion, first value wins, Match User/all overrides.
     static let fakeSSHD = #"""
     #!/bin/sh
+    echo "sshd $*" >> "$FAKE_LOG"
     case "$1" in
       -t)
         [ "$FAKE_SSHD_T_FAIL" = "1" ] && { echo "line 1: Bad configuration option" >&2; exit 1; }
@@ -152,16 +183,34 @@ final class HardeningScriptTests: XCTestCase {
         return host
     }
 
-    private func script(_ host: FakeSSHHost, root: Bool = false) -> String {
-        PasswordAuthHardening.scriptBody(options: .init(prohibitRootPassword: root), paths: host.paths)
+    private func script(
+        _ host: FakeSSHHost, root: Bool = false, watchdog: Int = 120, id: String = UUID().uuidString.lowercased()
+    ) -> String {
+        PasswordAuthHardening.scriptBody(
+            options: .init(prohibitRootPassword: root, watchdogSeconds: watchdog), paths: host.paths, operationID: id
+        )
     }
+
+    /// Body of a `sh -c '…'` command line produced by commit/restore.
+    private func body(_ wrapped: String?) throws -> String {
+        let line = try XCTUnwrap(wrapped)
+        XCTAssertTrue(line.hasPrefix("sh -c '"))
+        return String(line.dropFirst("sh -c '".count).dropLast()).replacingOccurrences(of: "'\\''", with: "'")
+    }
+
+    private func waitUntil(_ timeout: TimeInterval = 10, _ condition: () -> Bool) {
+        let deadline = Date().addingTimeInterval(timeout)
+        while !condition(), Date() < deadline { Thread.sleep(forTimeInterval: 0.1) }
+    }
+
+    private static let block = "# vpsmanager-hardening begin\nPasswordAuthentication no\nKbdInteractiveAuthentication no\n"
 
     func testMainConfigModePrependsDirectivesAndKeepsOriginalInBackup() throws {
         let host = try standardHost()
         let original = host.configText
         let result = try host.run(script(host))
         XCTAssertEqual(result.status, 0, result.err)
-        XCTAssertTrue(host.configText.hasPrefix("PasswordAuthentication no\nKbdInteractiveAuthentication no\n"))
+        XCTAssertTrue(host.configText.hasPrefix(Self.block), host.configText)
         XCTAssertFalse(host.configText.contains("ChallengeResponseAuthentication"), "unknown to this sshd, so not written")
         XCTAssertEqual(host.backups.count, 1)
         let backup = try String(contentsOf: host.root.appendingPathComponent(host.backups[0]), encoding: .utf8)
@@ -280,18 +329,213 @@ final class HardeningScriptTests: XCTestCase {
         XCTAssertTrue(result.err.contains("permitrootlogin=yes"))
     }
 
-    func testRestoreScriptRejectsForeignPaths() {
+    func testRestoreAndCommitRejectAnythingButAnOperationID() {
         let paths = PasswordAuthHardening.Paths()
-        XCTAssertNil(PasswordAuthHardening.restoreScript(backup: "/etc/passwd", mode: "main", paths: paths))
-        XCTAssertNil(PasswordAuthHardening.restoreScript(
-            backup: "/etc/ssh/sshd_config.vpsmanager-1.bak; rm -rf /", mode: "main", paths: paths
-        ))
-        XCTAssertNil(PasswordAuthHardening.restoreScript(
-            backup: "/etc/ssh/sshd_config.vpsmanager-1.bak", mode: "weird", paths: paths
-        ))
-        XCTAssertNotNil(PasswordAuthHardening.restoreScript(
-            backup: "/etc/ssh/sshd_config.vpsmanager-20240101000000.bak", mode: "dropin", paths: paths
-        ))
+        for bad in [
+            "/etc/passwd", "../../etc", "x; rm -rf /", "", "6F9619FF-8B86-D011-B42D-00C04FC964FF",
+            "6f9619ff-8b86-d011-b42d-00c04fc964ff; rm -rf /", "6f9619ff8b86d011b42d00c04fc964ff",
+        ] {
+            XCTAssertNil(PasswordAuthHardening.restoreScript(operationID: bad, paths: paths), bad)
+            XCTAssertNil(PasswordAuthHardening.commitScript(operationID: bad, paths: paths), bad)
+        }
+        let good = "6f9619ff-8b86-d011-b42d-00c04fc964ff"
+        XCTAssertNotNil(PasswordAuthHardening.restoreScript(operationID: good, paths: paths))
+        XCTAssertNotNil(PasswordAuthHardening.commitScript(operationID: good, paths: paths))
+    }
+
+    // MARK: - Exact rollback, lock, watchdog (T01)
+
+    func testReportCarriesOperationIDAndLockIsHeldUntilCommit() throws {
+        let host = try standardHost()
+        let id = UUID().uuidString.lowercased()
+        let result = try host.run(script(host, id: id))
+        XCTAssertEqual(result.status, 0, result.err)
+        XCTAssertEqual(PasswordAuthHardening.parseReport(result.out).operationID, id)
+        XCTAssertTrue(host.lockExists, "the operation stays locked until it is committed or restored")
+        XCTAssertTrue(host.marker("sshd_config", of: id))
+        XCTAssertTrue(host.marker("dropin.absent", of: id))
+
+        let commit = try host.run(body(PasswordAuthHardening.commitScript(operationID: id, paths: host.paths)))
+        XCTAssertEqual(commit.status, 0, commit.err)
+        XCTAssertTrue(host.marker("committed", of: id))
+        XCTAssertFalse(host.lockExists)
+    }
+
+    func testRepeatedHardeningIsIdempotent() throws {
+        let host = try standardHost()
+        let first = UUID().uuidString.lowercased()
+        XCTAssertEqual(try host.run(script(host, id: first)).status, 0)
+        _ = try host.run(body(PasswordAuthHardening.commitScript(operationID: first, paths: host.paths)))
+        let afterFirst = host.configText
+
+        let second = UUID().uuidString.lowercased()
+        let result = try host.run(script(host, id: second))
+        XCTAssertEqual(result.status, 0, result.err)
+        _ = try host.run(body(PasswordAuthHardening.commitScript(operationID: second, paths: host.paths)))
+        XCTAssertEqual(host.configText, afterFirst, "a second run must not stack another block")
+        XCTAssertEqual(host.configText.components(separatedBy: "PasswordAuthentication no").count, 2)
+    }
+
+    func testRestoreByOperationKeepsExistingDropInBytesAndMode() throws {
+        let host = try dropInHost()
+        let previous = "# managed by hand\nPasswordAuthentication yes\nMaxAuthTries 3\n"
+        try previous.write(to: host.dropIn, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: host.dropIn.path)
+        let main = host.configText
+        let id = UUID().uuidString.lowercased()
+
+        let result = try host.run(script(host, id: id))
+        XCTAssertEqual(result.status, 0, result.err)
+        XCTAssertEqual(PasswordAuthHardening.parseReport(result.out).mode, "dropin")
+        XCTAssertNotEqual(try String(contentsOf: host.dropIn, encoding: .utf8), previous)
+
+        let restore = try host.run(body(PasswordAuthHardening.restoreScript(operationID: id, paths: host.paths)))
+        XCTAssertEqual(restore.status, 0, restore.err)
+        XCTAssertEqual(try String(contentsOf: host.dropIn, encoding: .utf8), previous, "the old drop-in must come back, not vanish")
+        let mode = try FileManager.default.attributesOfItem(atPath: host.dropIn.path)[.posixPermissions] as? Int
+        XCTAssertEqual(mode, 0o600)
+        XCTAssertEqual(host.configText, main)
+        XCTAssertTrue(host.marker("restored", of: id))
+        XCTAssertFalse(host.lockExists)
+        XCTAssertTrue(host.calls.contains("systemctl reload ssh"))
+    }
+
+    func testFailedCheckRestoresExistingDropInInsteadOfDeletingIt() throws {
+        let host = try dropInHost(passwordLine: "PasswordAuthentication yes\n")
+        let previous = "MaxAuthTries 3\n"
+        try previous.write(to: host.dropIn, atomically: true, encoding: .utf8)
+        let result = try host.run(script(host))
+        XCTAssertEqual(result.status, 23, result.err)
+        XCTAssertEqual(try String(contentsOf: host.dropIn, encoding: .utf8), previous)
+        XCTAssertFalse(host.lockExists)
+    }
+
+    func testStricterPermitRootLoginIsNotWeakened() throws {
+        for strict in ["no", "forced-commands-only"] {
+            let host = try standardHost(extra: "PermitRootLogin \(strict)\n")
+            let result = try host.run(script(host, root: true))
+            XCTAssertEqual(result.status, 0, result.err)
+            XCTAssertFalse(host.configText.contains("PermitRootLogin prohibit-password"), strict)
+            XCTAssertTrue(result.out.contains("permitrootlogin=\(strict)"), result.out)
+        }
+    }
+
+    func testReloadFailureRestoresBothFiles() throws {
+        let host = try dropInHost()
+        let previous = "MaxAuthTries 3\n"
+        try previous.write(to: host.dropIn, atomically: true, encoding: .utf8)
+        let main = host.configText
+        let id = UUID().uuidString.lowercased()
+        let result = try host.run(script(host, id: id), env: ["FAKE_RELOAD_FAIL": "1"])
+        XCTAssertEqual(result.status, 22, result.err)
+        XCTAssertEqual(host.configText, main)
+        XCTAssertEqual(try String(contentsOf: host.dropIn, encoding: .utf8), previous)
+        XCTAssertTrue(host.marker("restored", of: id))
+        XCTAssertFalse(host.lockExists)
+    }
+
+    func testWatchdogRestoresWhenTheOperationIsNeverCommitted() throws {
+        let host = try standardHost()
+        let original = host.configText
+        let id = UUID().uuidString.lowercased()
+        let result = try host.run(script(host, watchdog: 1, id: id))
+        XCTAssertEqual(result.status, 0, result.err)
+        XCTAssertNotEqual(host.configText, original)
+
+        // The SSH session is gone: nobody commits. The detached timer must bring the old file back.
+        waitUntil { host.marker("restored", of: id) }
+        XCTAssertTrue(host.marker("restored", of: id))
+        XCTAssertEqual(host.configText, original)
+        XCTAssertFalse(host.lockExists)
+        XCTAssertEqual(host.calls.components(separatedBy: "systemctl reload ssh").count, 3, "reload after apply and after restore")
+
+        // A late commit learns that the timer already rolled back.
+        let commit = try host.run(body(PasswordAuthHardening.commitScript(operationID: id, paths: host.paths)))
+        XCTAssertEqual(commit.status, 27, commit.err)
+    }
+
+    func testCommitCancelsTheWatchdog() throws {
+        let host = try standardHost()
+        let id = UUID().uuidString.lowercased()
+        XCTAssertEqual(try host.run(script(host, watchdog: 1, id: id)).status, 0)
+        let hardened = host.configText
+        let commit = try host.run(body(PasswordAuthHardening.commitScript(operationID: id, paths: host.paths)))
+        XCTAssertEqual(commit.status, 0, commit.err)
+
+        Thread.sleep(forTimeInterval: 2.5)
+        XCTAssertEqual(host.configText, hardened)
+        XCTAssertFalse(host.marker("restored", of: id))
+        XCTAssertTrue(host.marker("committed", of: id))
+    }
+
+    func testParallelRunGetsBusyAndChangesNothing() throws {
+        let host = try standardHost()
+        let first = UUID().uuidString.lowercased()
+        XCTAssertEqual(try host.run(script(host, id: first)).status, 0)
+        let hardened = host.configText
+
+        let second = try host.run(script(host))
+        XCTAssertEqual(second.status, 24, second.err)
+        XCTAssertTrue(second.err.contains("BUSY op=\(first)"), second.err)
+        XCTAssertEqual(host.configText, hardened)
+        XCTAssertTrue(host.lockExists, "the other operation's lock must stay")
+
+        _ = try host.run(body(PasswordAuthHardening.commitScript(operationID: first, paths: host.paths)))
+        XCTAssertEqual(try host.run(script(host)).status, 0, "free again after commit")
+    }
+
+    func testNoWatchdogMeansNoChange() throws {
+        let host = try standardHost()
+        try host.removeTool("systemd-run")
+        try host.removeTool("setsid")
+        let original = host.configText
+        let result = try host.run(script(host))
+        XCTAssertEqual(result.status, 25, result.err)
+        XCTAssertEqual(host.configText, original)
+        XCTAssertTrue(host.backups.isEmpty)
+        XCTAssertFalse(host.lockExists)
+    }
+
+    func testWatchdogPrefersSystemdRunAndFallsBackToSetsid() throws {
+        let systemd = try standardHost()
+        let id = UUID().uuidString.lowercased()
+        XCTAssertEqual(try systemd.run(script(systemd, id: id)).status, 0)
+        XCTAssertTrue(systemd.calls.contains("systemd-run --unit=vpsmanager-hardening-\(id)"), systemd.calls)
+        XCTAssertFalse(systemd.calls.contains("setsid "))
+
+        let fallback = try standardHost()
+        let result = try fallback.run(script(fallback), env: ["FAKE_SYSTEMD_RUN_FAIL": "1"])
+        XCTAssertEqual(result.status, 0, result.err)
+        waitUntil { fallback.calls.contains("setsid nohup /bin/sh") }
+        XCTAssertTrue(fallback.calls.contains("setsid nohup /bin/sh"), fallback.calls)
+        XCTAssertTrue(result.out.contains("watchdog=setsid"))
+    }
+
+    func testEffectiveConfigIsEvaluatedForTheRealConnection() throws {
+        let host = try standardHost()
+        XCTAssertEqual(try host.run(script(host)).status, 0)
+        XCTAssertTrue(
+            host.calls.contains("-T -C user=\(NSUserName()),host=203.0.113.5,addr=203.0.113.5,laddr=198.51.100.7,lport=22"),
+            host.calls
+        )
+    }
+
+    func testUnknownConnectionIsAnErrorNotAFallback() throws {
+        let host = try standardHost()
+        let original = host.configText
+        let result = try host.run(script(host), env: ["SSH_CONNECTION": ""])
+        XCTAssertEqual(result.status, 23, result.err)
+        XCTAssertTrue(result.err.contains("connection=unknown"))
+        XCTAssertEqual(host.configText, original)
+        XCTAssertFalse(host.lockExists)
+    }
+
+    func testRestoreOfUnknownOperationRequiresRecovery() throws {
+        let host = try standardHost()
+        let restore = try host.run(body(PasswordAuthHardening.restoreScript(
+            operationID: UUID().uuidString.lowercased(), paths: host.paths
+        )))
+        XCTAssertEqual(restore.status, 26, restore.err)
     }
 }
 
@@ -342,7 +586,10 @@ final class HardeningFlowTests: XCTestCase {
 
         let report = try await PasswordAuthHardening.disable(on: server, using: pool, paths: host.paths)
         XCTAssertTrue(report.contains("passwordauthentication=no"), report)
-        XCTAssertTrue(host.configText.hasPrefix("PasswordAuthentication no"))
+        XCTAssertTrue(host.configText.hasPrefix("# vpsmanager-hardening begin\nPasswordAuthentication no"))
+        let id = try XCTUnwrap(PasswordAuthHardening.parseReport(report).operationID)
+        XCTAssertTrue(host.marker("committed", of: id), "a verified operation is committed")
+        XCTAssertFalse(host.lockExists)
         await pool.disconnectAll()
     }
 
@@ -363,6 +610,7 @@ final class HardeningFlowTests: XCTestCase {
             XCTAssertEqual(error, .lockedOutRestored)
         }
         XCTAssertEqual(host.configText, original, "the configuration must be back as it was")
+        XCTAssertFalse(host.lockExists)
         await pool.disconnectAll()
     }
 }

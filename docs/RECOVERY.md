@@ -2,31 +2,47 @@
 
 ## Если после отключения входа по паролю пропал доступ
 
-Приложение само проверяет вход по ключу отдельным соединением и при неудаче возвращает конфигурацию. Если вы всё же потеряли доступ (например, оборвалась связь посреди операции), используйте консоль хостинга (VNC/serial/«rescue»-режим) и войдите под root.
+Каждая операция получает ID (UUID). Ход операции:
+
+1. Блокировка `/var/lib/vpsmanager/hardening/.lock`: вторая операция получает отказ «уже идёт другая операция» и ничего не меняет.
+2. Снимок в каталоге операции `/var/lib/vpsmanager/hardening/<ID>/` (права `0700`, только root): `sshd_config` и `dropin` копируются с правами и владельцем; если drop-in `00-vpsmanager.conf` не существовал, вместо копии лежит флаг `dropin.absent`.
+3. Атомарная замена файла, `sshd -t`, проверка действующих значений `sshd -T -C` для вашего фактического подключения.
+4. До перезагрузки sshd ставится таймер отката (`systemd-run`, юнит `vpsmanager-hardening-<ID>`, или фоновый процесс через `setsid`). Через 2 минуты он вернёт снимок, если операция не подтверждена. Таймер переживает обрыв SSH.
+5. Перезагрузка sshd, затем приложение проверяет вход по ключу отдельным соединением и подтверждает операцию (`committed`). Если проверка не прошла, приложение возвращает снимок само.
+
+Итог операции виден по файлам в её каталоге: `committed` — подтверждена, `restored` — возвращён снимок, `recovery_required` — автоматический откат не удался, нужен ручной.
+
+Если вы всё же потеряли доступ, сначала подождите 2–3 минуты: таймер вернёт конфигурацию сам. Если доступ не вернулся, используйте консоль хостинга (VNC/serial/«rescue»-режим) и войдите под root.
+
+### Ручной откат по ID операции
+
+```sh
+ls -1t /var/lib/vpsmanager/hardening/          # последние операции, новые сверху
+cat /var/lib/vpsmanager/hardening/.lock/op     # ID незавершённой операции, если она есть
+OP=/var/lib/vpsmanager/hardening/<ID>
+ls "$OP"                                       # committed / restored / recovery_required
+cp -p "$OP/sshd_config" /etc/ssh/sshd_config
+if [ -f "$OP/dropin.absent" ]; then
+  rm -f /etc/ssh/sshd_config.d/00-vpsmanager.conf
+else
+  cp -p "$OP/dropin" /etc/ssh/sshd_config.d/00-vpsmanager.conf
+fi
+sshd -t && (systemctl reload ssh || systemctl reload sshd)
+touch "$OP/decided" "$OP/restored"             # чтобы таймер не делал ничего поверх
+rm -rf /var/lib/vpsmanager/hardening/.lock     # снять блокировку
+```
+
+Блокировка остаётся, если операция закончилась `recovery_required` или процесс оборвался до установки таймера: новая операция не начнётся, пока вы не проверите конфигурацию и не удалите `.lock`.
 
 ### Резервные копии
 
-Перед изменением создаётся `/etc/ssh/sshd_config.vpsmanager-ГГГГММДДЧЧММСС.bak`; хранятся три последние. Посмотреть:
+Дополнительно перед изменением создаётся `/etc/ssh/sshd_config.vpsmanager-ГГГГММДДЧЧММСС.bak`; хранятся три последние, как и три последних завершённых каталога операций. Посмотреть:
 
 ```sh
 ls -1 /etc/ssh/sshd_config.vpsmanager-*.bak
 ```
 
-### Вариант 1. Drop-in файл (современные дистрибутивы)
-
-Если в `sshd_config` есть строка `Include /etc/ssh/sshd_config.d/*.conf`, приложение создаёт один файл. Удалите его:
-
-```sh
-rm -f /etc/ssh/sshd_config.d/00-vpsmanager.conf
-sshd -t && systemctl reload ssh || systemctl reload sshd
-```
-
-### Вариант 2. Правка основного файла
-
-```sh
-cp -p /etc/ssh/sshd_config.vpsmanager-ВЫБРАННЫЙ.bak /etc/ssh/sshd_config
-sshd -t && systemctl reload ssh || systemctl reload sshd
-```
+Если в `sshd_config` есть строка `Include /etc/ssh/sshd_config.d/*.conf`, приложение пишет настройки в drop-in `00-vpsmanager.conf`, иначе — блоком между строками `# vpsmanager-hardening begin` и `# vpsmanager-hardening end` в начале `sshd_config`. Существовавший до операции drop-in при откате возвращается побайтно, а не удаляется.
 
 Вместо `systemctl` на старых системах используйте `service ssh reload` или `service sshd reload`.
 
