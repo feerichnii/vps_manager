@@ -271,6 +271,37 @@ final class ChainLogicTests: XCTestCase {
         XCTAssertEqual(kept.last?.status, .succeeded)
     }
 
+    func testJournalWriteFailureIsVisibleAndOldJournalsStillDecode() throws {
+        let directory = FileManager.default.temporaryDirectory.appending(path: "ops-file-\(UUID().uuidString)")
+        try Data("not a directory".utf8).write(to: directory)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = OperationStore(directory: directory)
+        let operation = DeployOperation(
+            id: UUID(), chainID: UUID(), startedAt: .now, finishedAt: nil, status: .running,
+            plannedServers: ["ingress"], steps: []
+        )
+        XCTAssertThrowsError(try store.save(operation))
+
+        let legacy = """
+        {"id":"\(UUID().uuidString)","chainID":"\(UUID().uuidString)","startedAt":"2026-12-28T10:00:00Z",
+         "status":"interrupted","plannedServers":["ingress"],
+         "steps":[{"server":"ingress","title":"Применить","state":"running"}]}
+        """
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        let decoded = try decoder.decode(DeployOperation.self, from: Data(legacy.utf8))
+        XCTAssertNil(decoded.steps.first?.remoteOperationID)
+        XCTAssertNil(decoded.reconcileNote)
+
+        var unknown = operation
+        unknown.status = .unknown
+        unknown.reconcileNote = "Сверка: ingress: healthy."
+        let text = RecoveryPlan.text(for: unknown) ?? ""
+        XCTAssertTrue(text.contains("успех не подтверждён"))
+        XCTAssertTrue(text.contains("ingress: healthy"))
+        XCTAssertFalse(text.contains("установка завершена"))
+    }
+
     func testEgressCheckComparesAddressesNotStrings() {
         XCTAssertEqual(TrafficProbe.EgressCheck.evaluate(observed: "203.0.113.10", expected: nil), .unchecked)
         XCTAssertEqual(TrafficProbe.EgressCheck.evaluate(observed: "203.0.113.10", expected: ""), .unchecked)

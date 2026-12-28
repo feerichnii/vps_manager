@@ -286,7 +286,7 @@ struct ChainView: View {
                 StateRow(health: .critical, text: failure)
             }
             if !services.deployer.isRunning, let operation = services.deployer.operation, let text = RecoveryPlan.text(for: operation) {
-                StateRow(health: operation.status == .interrupted ? .warning : .critical, text: text)
+                StateRow(health: operation.status == .failed ? .critical : .warning, text: text)
             }
             if !services.deployer.log.isEmpty {
                 VStack(alignment: .leading, spacing: 4) {
@@ -312,6 +312,7 @@ struct ChainView: View {
         case .done: Image(systemName: "checkmark.circle.fill").foregroundStyle(.green).frame(width: 14)
         case .skipped: Image(systemName: "arrow.uturn.right.circle").foregroundStyle(.secondary).frame(width: 14)
         case .failed: Image(systemName: "xmark.octagon.fill").foregroundStyle(.red).frame(width: 14)
+        case .unknown: Image(systemName: "questionmark.circle").foregroundStyle(.orange).frame(width: 14)
         }
     }
 

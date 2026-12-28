@@ -10,6 +10,8 @@ struct DeployOperation: Codable, Identifiable, Equatable, Sendable {
         case failed
         /// The app stopped while the deploy was running, so what reached the servers is unknown.
         case interrupted
+        /// A step may have reached a server, but the journal could not be written afterwards.
+        case unknown
     }
 
     enum StepState: String, Codable, Sendable {
@@ -17,6 +19,8 @@ struct DeployOperation: Codable, Identifiable, Equatable, Sendable {
         case done
         case skipped
         case failed
+        /// The step started and its outcome was not recorded.
+        case unknown
     }
 
     struct Step: Codable, Equatable, Sendable {
@@ -24,6 +28,8 @@ struct DeployOperation: Codable, Identifiable, Equatable, Sendable {
         var title: String
         var state: StepState
         var detail: String?
+        /// rulesd operation id of this step, when the server returned one. Never a secret.
+        var remoteOperationID: String? = nil
     }
 
     /// Operation id: unique per deploy, so a journal entry can be matched with the app's logs.
@@ -35,6 +41,8 @@ struct DeployOperation: Codable, Identifiable, Equatable, Sendable {
     /// Servers in the order the deploy visits them (ingress first).
     var plannedServers: [String]
     var steps: [Step]
+    /// Filled on the next launch by comparing the journal with the servers. Absent until then.
+    var reconcileNote: String? = nil
 }
 
 /// What the user does after a deploy that did not finish. Built from the journal alone, so it reads the same after
@@ -48,8 +56,15 @@ enum RecoveryPlan {
         case .running, .succeeded:
             return nil
         case .interrupted:
-            return "Установка прервалась: приложение закрылось до конца, состояние серверов неизвестно. "
-                + "Нажмите «Установить / обновить»: шаги можно повторить. До повтора проверьте узлы в статусе цепочки."
+            var text = "Установка прервалась: приложение закрылось до конца, состояние серверов неизвестно. "
+                + "Повтор «Установить / обновить» продолжает только идемпотентные шаги. До повтора проверьте узлы в статусе цепочки."
+            if let note = operation.reconcileNote, !note.isEmpty { text += " " + note }
+            return text
+        case .unknown:
+            var text = "Журнал установки не записался после шага на сервере, поэтому успех не подтверждён. "
+                + "Не считайте установку завершённой. Сверьте узлы и повторите «Установить / обновить»."
+            if let note = operation.reconcileNote, !note.isEmpty { text += " " + note }
+            return text
         case .failed:
             return failedText(operation)
         }
@@ -100,8 +115,12 @@ struct OperationStore {
     func save(_ operation: DeployOperation) throws {
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         let url = fileURL(for: operation.id)
-        try Self.encoder.encode(operation).write(to: url, options: [.atomic])
-        try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path(percentEncoded: false))
+        let data = try Self.encoder.encode(operation)
+        try data.write(to: url, options: [.atomic])
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path(percentEncoded: false))
+        let handle = try FileHandle(forWritingTo: url)
+        defer { try? handle.close() }
+        try handle.synchronize()
     }
 
     /// Newest first. Files that cannot be read are skipped: one damaged journal must not hide the others.
@@ -117,9 +136,13 @@ struct OperationStore {
     }
 
     /// A deploy still marked `running` belongs to a previous app session that ended before it finished.
+    /// A step that was still `running` has an unknown outcome.
     func recoverInterrupted() {
         for var operation in loadAll() where operation.status == .running {
             operation.status = .interrupted
+            for index in operation.steps.indices where operation.steps[index].state == .running {
+                operation.steps[index].state = .unknown
+            }
             try? save(operation)
         }
     }

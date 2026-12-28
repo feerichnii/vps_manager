@@ -170,6 +170,8 @@ final class AppServices {
         let context = container.mainContext
         guard let chain = currentChain() else { return }
         chainStatus.watch(chain)
+        let deployer = self.deployer
+        Task { await deployer.reconcile(chain) }
         let autoStart = (try? context.fetch(FetchDescriptor<Chain>()))?.first { $0.id == chain.id }?.tunnelAutoStart ?? false
         if autoStart {
             startTunnel(chain)

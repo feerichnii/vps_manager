@@ -8,6 +8,7 @@ struct DeployLogLine: Identifiable, Sendable, Equatable {
         case done
         case skipped
         case failed
+        case unknown
     }
 
     let id = UUID()
@@ -15,6 +16,7 @@ struct DeployLogLine: Identifiable, Sendable, Equatable {
     let step: String
     var status: Status
     var detail: String?
+    var remoteOperationID: String?
 }
 
 /// Installs or updates the server side of a chain and wires the nodes together.
@@ -78,7 +80,14 @@ final class ChainDeployer {
             plannedServers: ((chain.ingress.map { [$0] } ?? []) + chain.egress).map(\.server.name),
             steps: []
         )
-        persist()
+        // The plan is on disk before any server is touched. A journal that cannot be written blocks the deploy.
+        do {
+            try persist()
+        } catch {
+            lastError = "Журнал установки не записан, серверы не менялись: \(describe(error))"
+            current = nil
+            return nil
+        }
 
         let client = RulesdClient(pool: pool)
         var outcome = Outcome()
@@ -136,11 +145,11 @@ final class ChainDeployer {
             // Egress nodes removed from the chain: drop their links on the ingress (the old egress may be gone,
             // so its authorized key is left for the user to revoke from that server if it still exists).
             let wanted = Set(outcome.linkNames.values)
-            if let status = try? await client.status(on: ingress.server) {
-                for link in status.links where !wanted.contains(link.name) {
-                    _ = try await step(ingress.server.name, "Убрать связь \(link.name)", summary: { _ in "удалена" }) {
-                        try await client.linkRemove(name: link.name, on: ingress.server)
-                    }
+            // Links this deploy did not plan stay until the ingress status is known. A failed status read is not "no links".
+            let status = try await client.status(on: ingress.server)
+            for link in status.links where !wanted.contains(link.name) {
+                _ = try await step(ingress.server.name, "Убрать связь \(link.name)", summary: { _ in "удалена" }) {
+                    try await client.linkRemove(name: link.name, on: ingress.server)
                 }
             }
 
@@ -167,17 +176,76 @@ final class ChainDeployer {
             for node in chain.egress + [ingress] {
                 _ = try await step(node.server.name, RecoveryPlan.applyStep, summary: { $0 }) {
                     let result = try await client.apply(on: node.server)
+                    if let id = result.operationID, !log.isEmpty {
+                        log[log.count - 1].remoteOperationID = id
+                    }
                     let warnings = result.warnings.isEmpty ? "" : " · " + result.warnings.joined(separator: "; ")
                     return result.outcome + warnings
                 }
             }
-            persist(.succeeded)
+            do {
+                try persist(.succeeded)
+            } catch {
+                markUnknown("установка на серверах прошла, но журнал не записан: \(describe(error))")
+                return nil
+            }
             return outcome
         } catch {
             lastError = describe(error)
-            persist(.failed)
+            do {
+                try persist(.failed)
+            } catch {
+                markUnknown(describe(error) + ". Журнал после сбоя не записан.")
+            }
             return nil
         }
+    }
+
+    /// Called on launch: an interrupted deploy is compared with the servers. It is not resumed automatically.
+    func reconcile(_ chain: ChainConfig) async {
+        guard var record = operation, record.chainID == chain.id,
+              record.status == .interrupted || record.status == .unknown else { return }
+        let client = RulesdClient(pool: pool)
+        var parts: [String] = []
+        let nodes = (chain.ingress.map { [$0] } ?? []) + chain.egress
+        for name in record.plannedServers {
+            guard let node = nodes.first(where: { $0.server.name == name }) else {
+                parts.append("\(name): узла больше нет в цепочке")
+                continue
+            }
+            if let status = try? await client.status(on: node.server) {
+                let runtime = status.runtimeState.rawValue
+                parts.append("\(name): \(runtime)")
+            } else {
+                parts.append("\(name): сервер не ответил")
+            }
+        }
+        record.reconcileNote = "Сверка: " + parts.joined(separator: "; ") + "."
+        do {
+            try store.save(record)
+            operation = record
+        } catch {
+            lastError = "Сверка прерванной установки не записана: \(describe(error))"
+        }
+    }
+
+    private func markUnknown(_ message: String) {
+        lastError = message
+        guard var record = current else { return }
+        record.status = .unknown
+        record.finishedAt = .now
+        if !log.isEmpty, log[log.count - 1].status == .running || log[log.count - 1].status == .done {
+            log[log.count - 1].status = .unknown
+        }
+        record.steps = log.map { line in
+            DeployOperation.Step(
+                server: line.serverName, title: line.step, state: line.status.journalState,
+                detail: line.detail, remoteOperationID: line.remoteOperationID
+            )
+        }
+        current = record
+        operation = record
+        try? store.save(record)
     }
 
     // MARK: - Steps
@@ -203,6 +271,7 @@ final class ChainDeployer {
            let installed = try? await client.version(on: server),
            InstallIdentity.isCurrent(installed, role: node.role.rawValue, rulesdSHA256: rulesdSHA, mihomoSHA256: expected) {
             append(server.name, "Установка", status: .skipped, detail: "уже актуально: \(installed.rulesd) / \(installed.mihomo)")
+            try persist()
             return "\(installed.rulesd)_\(installed.mihomo)"
         }
 
@@ -213,6 +282,7 @@ final class ChainDeployer {
             try await uploader.makeStagingDirectory(on: server)
         }
         append(server.name, "Загрузка", status: .running, detail: nil)
+        try persist()
         do {
             try await uploader.upload(rulesd.data, to: staging + "/rulesd", mode: "0755", on: server) { [weak self] fraction in
                 Task { @MainActor in self?.updateLast(detail: "rulesd \(Int(fraction * 100))%") }
@@ -231,6 +301,7 @@ final class ChainDeployer {
                 try await Self.requireRemoteDigest(uploader, staging + "/mihomo", mihomoBinarySHA, name: "mihomo", on: server)
             }
             finishLast(.done, detail: "rulesd \(rulesd.version), mihomo \(mihomo.version)")
+            try persist()
 
             let installed = try await step(
                 server.name, "Установка (\(node.role.title))",
@@ -245,6 +316,7 @@ final class ChainDeployer {
             return installed.release
         } catch {
             if log.last?.status == .running { finishLast(.failed, detail: describe(error)) }
+            try? persist()
             await uploader.cleanup(staging, on: server)
             throw error
         }
@@ -266,42 +338,54 @@ final class ChainDeployer {
         _ work: () async throws -> T
     ) async throws -> T {
         append(server, title, status: .running, detail: nil)
+        // The running step is on disk before the remote call. If this write fails, the call is not made.
+        try persist()
         do {
             let value = try await work()
             let text = summary(value)
             finishLast(.done, detail: (text?.isEmpty ?? true) ? nil : text)
+            do {
+                try persist()
+            } catch {
+                markUnknown("шаг «\(title)» выполнен, но журнал не записан: \(describe(error))")
+                throw error
+            }
             return value
         } catch {
-            finishLast(.failed, detail: describe(error))
+            if log.last?.status != .unknown {
+                finishLast(.failed, detail: describe(error))
+                try? persist()
+            }
             throw error
         }
     }
 
     private func append(_ server: String, _ step: String, status: DeployLogLine.Status, detail: String?) {
         log.append(DeployLogLine(serverName: server, step: step, status: status, detail: detail))
-        persist()
     }
 
     private func finishLast(_ status: DeployLogLine.Status, detail: String?) {
         guard !log.isEmpty else { return }
         log[log.count - 1].status = status
         if let detail { log[log.count - 1].detail = detail }
-        persist()
     }
 
-    /// Mirrors the in-memory log into the operation and writes it to disk. Progress updates skip this on purpose.
-    private func persist(_ status: DeployOperation.Status? = nil) {
+    /// Mirrors the in-memory log into the operation and writes it to disk. Throws: a lost journal is not ignored.
+    private func persist(_ status: DeployOperation.Status? = nil) throws {
         guard var record = current else { return }
         if let status {
             record.status = status
             record.finishedAt = .now
         }
         record.steps = log.map { line in
-            DeployOperation.Step(server: line.serverName, title: line.step, state: line.status.journalState, detail: line.detail)
+            DeployOperation.Step(
+                server: line.serverName, title: line.step, state: line.status.journalState,
+                detail: line.detail, remoteOperationID: line.remoteOperationID
+            )
         }
         current = record
         operation = record
-        try? store.save(record)
+        try store.save(record)
     }
 
     private func updateLast(detail: String) {
@@ -317,6 +401,7 @@ private extension DeployLogLine.Status {
         case .done: .done
         case .skipped: .skipped
         case .failed: .failed
+        case .unknown: .unknown
         }
     }
 }
