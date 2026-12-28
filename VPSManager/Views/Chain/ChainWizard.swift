@@ -44,16 +44,24 @@ struct ChainWizard: View {
                     Text("Сюда подключается Mac. Правила ingress решают, что идёт напрямую, а что дальше на egress.")
                 }
                 Section {
-                    ForEach(eligible.filter { $0.id != ingressID }) { server in
-                        Toggle(isOn: egressBinding(server.id)) {
-                            HStack {
-                                Text(server.name)
-                                Text(server.host).foregroundStyle(.secondary).font(.caption.monospaced())
-                                Spacer()
-                                if let index = egressIDs.firstIndex(of: server.id) {
-                                    Text(index == 0 ? "основной" : "резерв \(index)")
-                                        .font(.caption)
-                                        .foregroundStyle(.secondary)
+                    if eligible.filter({ $0.id != ingressID }).isEmpty {
+                        Text(eligible.count < 2
+                            ? "Нужно минимум два сервера с подтверждённым ключом хоста (ingress и хотя бы один egress). Добавьте серверы в боковом меню и подключитесь к ним один раз."
+                            : "Выберите сначала другой ingress или добавьте ещё сервер.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    } else {
+                        ForEach(eligible.filter { $0.id != ingressID }) { server in
+                            Toggle(isOn: egressBinding(server.id)) {
+                                HStack {
+                                    Text(server.name)
+                                    Text(server.host).foregroundStyle(.secondary).font(.caption.monospaced())
+                                    Spacer()
+                                    if let index = egressIDs.firstIndex(of: server.id) {
+                                        Text(index == 0 ? "основной" : "резерв \(index)")
+                                            .font(.caption)
+                                            .foregroundStyle(.secondary)
+                                    }
                                 }
                             }
                         }

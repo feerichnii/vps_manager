@@ -75,6 +75,8 @@ struct ChainView: View {
                         .padding(.top, 6)
                 }
                 .padding(40)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .navigationTitle("Цепочка")
                 .sheet(isPresented: $showWizard) {
                     ChainWizard(chain: nil) { _ in deploy() }
                 }
