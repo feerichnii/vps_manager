@@ -32,6 +32,7 @@ enum DemoData {
         state.latest = history.last
         state.history = history
         state.lastUpdate = now
+        state.lastSuccess = now
         state.dockerAvailability = .available
         state.containers = [
             DockerContainer(id: "a1", name: "nginx", image: "nginx:1.27", state: "running", status: "Up 3 days"),

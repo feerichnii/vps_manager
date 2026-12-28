@@ -213,6 +213,46 @@ final class MonitoringServiceTests: XCTestCase {
         service.stopAll()
         await pool.disconnectAll()
     }
+
+    func testWakeRefreshesStaleStateWithoutASecondPollerOrMarkingDown() async throws {
+        let pool = SSHConnectionPool(keyProvider: { _ in KeyMaterial(pem: TestKeys.ed25519PEM) })
+        let service = MonitoringService(pool: pool)
+        let server = try config(port: sshd.port, interval: 30)
+
+        service.sync(with: [server])
+        let online = await wait { service.states[server.id]?.status == .online }
+        XCTAssertTrue(online)
+        XCTAssertTrue(service.isMonitoring(server.id))
+
+        let later = Date().addingTimeInterval(120)
+        service.refreshAfterWake(now: later)
+        XCTAssertEqual(service.state(for: server.id, now: later).status, .unknown)
+        XCTAssertFalse(service.state(for: server.id, now: later).status.isOffline)
+        XCTAssertTrue(service.isMonitoring(server.id))
+
+        // Same identity must keep a single loop after the wake refresh.
+        service.sync(with: [server])
+        XCTAssertTrue(service.isMonitoring(server.id))
+
+        service.sync(with: [])
+        XCTAssertFalse(service.isMonitoring(server.id))
+        XCTAssertNil(service.states[server.id])
+        await pool.disconnectAll()
+    }
+
+    func testStaleOnlineSampleIsUnknownForDisplay() {
+        let pool = SSHConnectionPool(keyProvider: { _ in KeyMaterial(pem: TestKeys.ed25519PEM) })
+        let service = MonitoringService(pool: pool, demo: true)
+        let id = UUID()
+        var state = ServerMonitorState()
+        state.status = .online
+        state.lastSuccess = Date(timeIntervalSince1970: 1_000)
+        service.injectDemoState(state, for: id)
+
+        let shown = service.state(for: id, now: Date(timeIntervalSince1970: 1_120))
+        XCTAssertEqual(shown.status, .unknown)
+        XCTAssertFalse(shown.status.isOffline)
+    }
 }
 
 final class ServiceCommandsTests: XCTestCase {

@@ -64,6 +64,24 @@ final class AlertEvaluatorTests: XCTestCase {
         XCTAssertEqual(recovered.map(\.phase), [.recovered])
     }
 
+    func testUnknownStateDoesNotFireOrRecover() {
+        var evaluator = AlertEvaluator()
+        let high = online(cpu: 95)
+        _ = evaluator.evaluate(server: server, state: high, rules: rules(cpuDuration: 0), cooldown: cooldown, now: t0)
+        var stale = high
+        stale.status = .unknown
+        XCTAssertTrue(evaluator.evaluate(server: server, state: stale, rules: rules(cpuDuration: 0), cooldown: cooldown, now: t0 + 10).isEmpty)
+        // Fresh data still high: the earlier firing stays quiet, stale was not treated as recovery.
+        XCTAssertTrue(evaluator.evaluate(server: server, state: high, rules: rules(cpuDuration: 0), cooldown: cooldown, now: t0 + 20).isEmpty)
+    }
+
+    func testStaleSampleIsUnknownNotDown() {
+        let now = Date(timeIntervalSince1970: 1_000)
+        XCTAssertTrue(MonitorFreshness.isStale(lastSuccess: now.addingTimeInterval(-61), interval: 10, now: now))
+        XCTAssertFalse(MonitorFreshness.isStale(lastSuccess: now.addingTimeInterval(-15), interval: 10, now: now))
+        XCTAssertTrue(MonitorFreshness.isStale(lastSuccess: nil, interval: 10, now: now))
+    }
+
     func testShortSpikeDoesNotFire() {
         var evaluator = AlertEvaluator()
         _ = evaluator.evaluate(server: server, state: online(cpu: 99), rules: rules(), cooldown: cooldown, now: t0)

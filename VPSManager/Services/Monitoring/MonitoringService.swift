@@ -1,3 +1,4 @@
+import AppKit
 import Foundation
 import Observation
 
@@ -26,6 +27,16 @@ struct ServerMonitorState: Sendable {
     var offlineSince: Date?
     var isRefreshing = false
     var hostKeyIssue: HostKeyIssue?
+    /// Last tick that produced a complete sample. A stale online reading is shown as unknown, not as down.
+    var lastSuccess: Date?
+}
+
+enum MonitorFreshness {
+    /// Older than two intervals (and at least 30 s) is stale.
+    static func isStale(lastSuccess: Date?, interval: TimeInterval, now: Date) -> Bool {
+        guard let lastSuccess else { return true }
+        return now.timeIntervalSince(lastSuccess) > max(30, interval * 2)
+    }
 }
 
 /// Polls enabled servers over SSH while the app is running.
@@ -50,6 +61,8 @@ final class MonitoringService {
     @ObservationIgnored private var configs: [UUID: ServerConfig] = [:]
     @ObservationIgnored private var identities: [UUID: Identity] = [:]
     @ObservationIgnored private var tasks: [UUID: Task<Void, Never>] = [:]
+    @ObservationIgnored private var generations: [UUID: Int] = [:]
+    @ObservationIgnored private var wakeObserver: NSObjectProtocol?
 
     /// The part of the config whose change requires restarting a polling loop.
     private struct Identity: Equatable {
@@ -70,6 +83,13 @@ final class MonitoringService {
         self.pool = pool
         self.probe = probe
         self.isDemo = demo
+        if !demo {
+            wakeObserver = NSWorkspace.shared.notificationCenter.addObserver(
+                forName: NSWorkspace.didWakeNotification, object: nil, queue: .main
+            ) { [weak self] _ in
+                MainActor.assumeIsolated { self?.refreshAfterWake() }
+            }
+        }
     }
 
     /// Demo mode only: sets the state shown for a server without touching the network.
@@ -78,8 +98,19 @@ final class MonitoringService {
         states[id] = state
     }
 
-    func state(for id: UUID) -> ServerMonitorState {
-        states[id] ?? ServerMonitorState()
+    func state(for id: UUID, now: Date = Date()) -> ServerMonitorState {
+        displayed(states[id] ?? ServerMonitorState(), id: id, now: now)
+    }
+
+    /// Online samples older than two intervals are unknown. They are not treated as down.
+    private func displayed(_ state: ServerMonitorState, id: UUID, now: Date) -> ServerMonitorState {
+        var copy = state
+        let interval = identities[id]?.interval ?? 10
+        if copy.status == .online,
+           MonitorFreshness.isStale(lastSuccess: copy.lastSuccess ?? copy.lastUpdate, interval: interval, now: now) {
+            copy.status = .unknown
+        }
+        return copy
     }
 
     func isMonitoring(_ id: UUID) -> Bool { tasks[id] != nil }
@@ -114,6 +145,7 @@ final class MonitoringService {
 
     func stop(_ id: UUID) {
         tasks.removeValue(forKey: id)?.cancel()
+        generations[id, default: 0] += 1
         identities[id] = nil
         if var state = states[id] {
             state.isRefreshing = false
@@ -135,24 +167,42 @@ final class MonitoringService {
         start(id, identity: identity)
     }
 
+    /// After sleep the last sample may be old. Mark it unknown and poll once; existing loops are replaced, not duplicated.
+    func refreshAfterWake(now: Date = Date()) {
+        for id in Array(tasks.keys) {
+            let interval = identities[id]?.interval ?? 10
+            mutate(id) { state in
+                if state.status == .online, MonitorFreshness.isStale(lastSuccess: state.lastSuccess, interval: interval, now: now) {
+                    state.status = .unknown
+                }
+            }
+            if let config = configs[id], let state = states[id] {
+                onTick?(config, displayed(state, id: id, now: now))
+            }
+            refreshNow(id)
+        }
+    }
+
     private func start(_ id: UUID, identity: Identity) {
         tasks[id]?.cancel()
         identities[id] = identity
+        generations[id, default: 0] += 1
+        let generation = generations[id]!
         tasks[id] = Task { [weak self] in
-            await self?.loop(id: id, interval: identity.interval)
+            await self?.loop(id: id, interval: identity.interval, generation: generation)
         }
     }
 
     // MARK: Polling loop
 
-    private func loop(id: UUID, interval: TimeInterval) async {
+    private func loop(id: UUID, interval: TimeInterval, generation: Int) async {
         var counters: RawCounters?
         var tick = 0
         var failures = 0
         let extendedEvery = max(1, Int((Self.extendedPeriod / interval).rounded()))
 
         while !Task.isCancelled {
-            guard let config = configs[id] else { return }
+            guard generations[id] == generation, let config = configs[id] else { return }
             let started = Date()
             let extended = tick % extendedEvery == 0
             mutate(id) { $0.isRefreshing = true }
@@ -161,7 +211,7 @@ final class MonitoringService {
                 let command = MetricsScript.command(extended: extended)
                 // Background work never raises a host key prompt: an unconfirmed key becomes a status instead.
                 let result = try await pool.run(command, on: config, timeout: min(30, interval + 15), interactive: false)
-                if Task.isCancelled { return }
+                if Task.isCancelled || generations[id] != generation { return }
                 guard result.succeeded else {
                     throw MonitorFailure.scriptFailed(result.combinedOutput)
                 }
@@ -173,11 +223,11 @@ final class MonitoringService {
                 failures = 0
                 apply(parsed, sample: made.sample, to: id)
             } catch {
-                if Task.isCancelled { return }
+                if Task.isCancelled || generations[id] != generation { return }
                 failures += 1
                 counters = nil // counters may have reset while we were offline
                 let reachable = await probe(config.host, config.port)
-                if Task.isCancelled { return }
+                if Task.isCancelled || generations[id] != generation { return }
                 recordFailure(
                     describe(error), hostReachable: reachable, failures: failures, for: id,
                     hostKeyIssue: Self.hostKeyIssue(for: error)
@@ -185,7 +235,9 @@ final class MonitoringService {
             }
 
             tick += 1
-            if let config = configs[id], let state = states[id] { onTick?(config, state) }
+            if let config = configs[id], let state = states[id] {
+                onTick?(config, displayed(state, id: id, now: Date()))
+            }
 
             let delay = failures == 0
                 ? interval
@@ -203,6 +255,7 @@ final class MonitoringService {
             state.hostKeyIssue = nil
             state.latest = sample
             state.lastUpdate = sample.date
+            state.lastSuccess = sample.date
             state.consecutiveFailures = 0
             state.offlineSince = nil
             state.isRefreshing = false
