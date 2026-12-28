@@ -19,7 +19,7 @@ import (
 
 func dispatchLink(ctx *Context, args []string) (any, error) {
 	if len(args) == 0 {
-		return nil, usageError{"link: нужна подкоманда (keygen, authorize, revoke, add, remove)"}
+		return nil, usageError{"link: нужна подкоманда (keygen, authorize, revoke, add, order, remove)"}
 	}
 	switch args[0] {
 	case "keygen":
@@ -30,6 +30,8 @@ func dispatchLink(ctx *Context, args []string) (any, error) {
 		return cmdLinkRevoke(ctx, args[1:])
 	case "add":
 		return cmdLinkAdd(ctx, args[1:])
+	case "order":
+		return cmdLinkOrder(ctx, args[1:])
 	case "remove":
 		return cmdLinkRemove(ctx, args[1:])
 	}

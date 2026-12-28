@@ -22,6 +22,7 @@ struct DeployLogLine: Identifiable, Sendable, Equatable {
 /// Per node: detect architecture → verified `rulesd` (bundled) and `mihomo` (downloaded) → SFTP into a private
 /// staging directory → `rulesd install` → remove staging. Then on the chain: `PROXY_URL` on egress nodes,
 /// link key on the ingress, `link authorize` on each egress, `link add` on the ingress (fallback group `egress`),
+/// `link order` to match the order chosen in the wizard,
 /// default route of a fresh ingress → `egress`, and `apply` everywhere.
 ///
 /// Every server-side step is idempotent, so re-running the deploy is also how a broken chain is repaired.
@@ -140,6 +141,16 @@ final class ChainDeployer {
                     _ = try await step(ingress.server.name, "Убрать связь \(link.name)", summary: { _ in "удалена" }) {
                         try await client.linkRemove(name: link.name, on: ingress.server)
                     }
+                }
+            }
+
+            // The first live member of the group carries the traffic, so the group must follow the order in the wizard.
+            let order = chain.egress.compactMap { outcome.linkNames[$0.id] }
+            if order.count > 1 {
+                _ = try await step(ingress.server.name, "Порядок egress", summary: { (ordered: LinkOrdered) in
+                    (ordered.changed ? "изменён: " : "без изменений: ") + ordered.members.joined(separator: " → ")
+                }) {
+                    try await client.linkOrder(group: Self.egressGroup, members: order, on: ingress.server)
                 }
             }
 

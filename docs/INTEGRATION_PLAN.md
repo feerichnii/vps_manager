@@ -169,6 +169,7 @@ WantedBy=multi-user.target
 | `link keygen` (ingress) | Создаёт `link_ed25519`, если его нет; печатает публичный ключ. | `{"public_key":"ssh-ed25519 AAAA… link:ingress"}` |
 | `link authorize --pubkey-file F --name N` (egress) | Создаёт `selfvpn-link` и добавляет ключ с ограничениями; повтор не дублирует строку. | `{"changed":true}` |
 | `link add --name N --host H --port P --user U --local-port L --host-key-file F` (ingress) | Пишет `links/N.env`, добавляет host key в `known_hosts`, включает `selfvpn-link@N`, ждёт порт `L`, добавляет выход `N` в `node.yaml`. | `{"active":true,"local_port":16154}` |
+| `link order --group G --members A,B` (ingress) | Задаёт порядок группы fallback: первый участник — основной, неуказанные остаются в конце. Действует после `apply`. | `{"changed":true}` |
 | `link remove --name N` | Обратное действие на ingress; `link revoke --name N` на egress. | `{"changed":true}` |
 
 Совместимость: приложение вызывает `version` первым делом. Если `api` больше, чем знает приложение, режим только чтения и предложение обновить приложение. Если меньше — предложение обновить сервер.

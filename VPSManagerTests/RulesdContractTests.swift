@@ -69,6 +69,9 @@ final class RulesdContractTests: XCTestCase {
         let added = try decode(LinkAdded.self, "link_add")
         XCTAssertEqual(added.group, "egress")
         XCTAssertTrue(added.listening)
+        let ordered = try decode(LinkOrdered.self, "link_order")
+        XCTAssertEqual(ordered.members, ["egress-2", "egress-1"])
+        XCTAssertTrue(ordered.changed)
         XCTAssertEqual(try decode(LinkRemoved.self, "link_remove").removedGroups, ["egress"])
     }
 

@@ -197,6 +197,7 @@ const usageText = `rulesd <команда> [--json]
   uninstall [--purge]
   link keygen | link authorize --name N --public-key KEY | link revoke --name N
   link add --name N --host H --host-key-file F [...] | link remove --name N
+  link order --group G --members A,B
   secret status | secret set --name PROXY_URL --file F | secret unset --name PROXY_URL
   status`
 

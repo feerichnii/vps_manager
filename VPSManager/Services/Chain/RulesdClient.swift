@@ -146,6 +146,11 @@ struct RulesdClient: Sendable {
         }
     }
 
+    /// Puts `members` first in the fallback group, in this order. `linkAdd` only appends, so it cannot reorder.
+    func linkOrder(group: String, members: [String], on ingress: ServerConfig) async throws -> LinkOrdered {
+        try await call(["link", "order", "--group", group, "--members", members.joined(separator: ",")], on: ingress)
+    }
+
     func linkRemove(name: String, on ingress: ServerConfig) async throws -> LinkRemoved {
         try await call(["link", "remove", "--name", name], on: ingress)
     }

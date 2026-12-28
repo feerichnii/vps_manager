@@ -1,0 +1,9 @@
+{
+  "group": "egress",
+  "members": [
+    "egress-2",
+    "egress-1"
+  ],
+  "changed": true,
+  "node_revision": "sha256:<hex>"
+}

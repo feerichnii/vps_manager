@@ -236,6 +236,19 @@ struct LinkAdded: Decodable, Sendable, Equatable {
     }
 }
 
+/// Answer of `link order`: members of the fallback group, the primary one first.
+struct LinkOrdered: Decodable, Sendable, Equatable {
+    let group: String
+    let members: [String]
+    let changed: Bool
+    let nodeRevision: String
+
+    enum CodingKeys: String, CodingKey {
+        case group, members, changed
+        case nodeRevision = "node_revision"
+    }
+}
+
 struct LinkRemoved: Decodable, Sendable, Equatable {
     let name: String
     let changed: Bool
