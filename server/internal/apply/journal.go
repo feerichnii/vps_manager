@@ -55,16 +55,21 @@ type Journal struct {
 	HadPrevious bool            `json:"had_previous"` // прежний конфиг был; иначе откат — его отсутствие
 	WasRunning  bool            `json:"was_running"`  // служба работала до операции; иначе откат — остановка
 	// SecretsGeneration — поколение секретов env, которое применяет операция (счётчик, не хеш).
-	SecretsGeneration string    `json:"secrets_generation,omitempty"`
-	Problem           string    `json:"problem,omitempty"`
-	StartedAt         time.Time `json:"started_at"`
-	UpdatedAt         time.Time `json:"updated_at"`
+	SecretsGeneration string `json:"secrets_generation,omitempty"`
+	// RulesPath — операция меняет и этот файл правил (rollback): снимок previous-rules.yaml лежит
+	// рядом с previous.yaml, откат возвращает оба. HadPreviousRules — файл был до операции.
+	RulesPath        string    `json:"rules_path,omitempty"`
+	HadPreviousRules bool      `json:"had_previous_rules,omitempty"`
+	Problem          string    `json:"problem,omitempty"`
+	StartedAt        time.Time `json:"started_at"`
+	UpdatedAt        time.Time `json:"updated_at"`
 }
 
 const (
-	journalName  = "journal.json"
-	snapshotName = "previous.yaml"
-	keepFinished = 20
+	journalName       = "journal.json"
+	snapshotName      = "previous.yaml"
+	rulesSnapshotName = "previous-rules.yaml"
+	keepFinished      = 20
 )
 
 var operationIDRe = regexp.MustCompile(`^op-\d{8}T\d{6}\.\d{3}Z-[0-9a-f]{12}$`)
@@ -82,7 +87,7 @@ type opLog struct {
 }
 
 // begin записывает снимок и журнал в фазе prepared. Ошибка — ничего не изменено.
-func begin(opsDir string, now func() time.Time, prev []byte, hadPrev, wasRunning bool, gen string) (*opLog, error) {
+func begin(opsDir string, now func() time.Time, prev []byte, hadPrev, wasRunning bool, gen string, rs *rulesSnapshot) (*opLog, error) {
 	if err := os.MkdirAll(opsDir, 0o700); err != nil {
 		return nil, err
 	}
@@ -96,35 +101,69 @@ func begin(opsDir string, now func() time.Time, prev []byte, hadPrev, wasRunning
 		return nil, err
 	}
 	// Снимок раньше журнала: каталог без журнала (обрыв здесь) — ничего не изменено, его просто убирают.
-	if err := o.prepare(prev, hadPrev, wasRunning, gen); err != nil {
+	if err := o.prepare(prev, hadPrev, wasRunning, gen, rs); err != nil {
 		_ = os.RemoveAll(o.dir)
 		return nil, err
 	}
 	return o, nil
 }
 
-// prepare записывает снимок, затем журнал в фазе prepared. Ошибка — фаза прежняя, ничего не изменено.
-func (o *opLog) prepare(prev []byte, hadPrev, wasRunning bool, gen string) error {
+// rulesSnapshot — второй файл транзакции (rules.yaml при rollback): прежние байты или их отсутствие.
+type rulesSnapshot struct {
+	Path    string
+	Prev    []byte
+	HadPrev bool
+}
+
+// prepare записывает снимки, затем журнал в фазе prepared. Ошибка — фаза прежняя, ничего не изменено.
+func (o *opLog) prepare(prev []byte, hadPrev, wasRunning bool, gen string, rs *rulesSnapshot) error {
 	if hadPrev {
 		if err := durable(fsutil.WriteFileAtomic(filepath.Join(o.dir, snapshotName), prev, 0o600, "")); err != nil {
 			return err
 		}
 	}
-	j := o.j
-	o.j.Phase, o.j.HadPrevious, o.j.WasRunning, o.j.SecretsGeneration = PhasePrepared, hadPrev, wasRunning, gen
-	o.j.UpdatedAt = o.now().UTC()
-	err := o.save()
+	if rs != nil && rs.HadPrev {
+		if err := durable(fsutil.WriteFileAtomic(filepath.Join(o.dir, rulesSnapshotName), rs.Prev, 0o600, "")); err != nil {
+			return err
+		}
+	}
+	next := o.j
+	next.Phase, next.HadPrevious, next.WasRunning, next.SecretsGeneration = PhasePrepared, hadPrev, wasRunning, gen
+	if rs != nil {
+		next.RulesPath, next.HadPreviousRules = rs.Path, rs.HadPrev
+	}
+	next.UpdatedAt = o.now().UTC()
+	err := o.write(next)
 	if err == nil {
 		err = fsutil.SyncDir(filepath.Dir(o.dir))
 	}
 	if err != nil {
-		o.j = j
 		_ = os.Remove(filepath.Join(o.dir, snapshotName))
-		if j.Phase == PhaseAccepted {
-			_ = o.save()
-		}
+		_ = os.Remove(filepath.Join(o.dir, rulesSnapshotName))
 	}
 	return err
+}
+
+// restoreRules возвращает файл правил, если операция его меняла. Идемпотентно: вызывается и тогда,
+// когда до записи нового файла дело не дошло.
+func (o *opLog) restoreRules(mode os.FileMode, group string) error {
+	if o == nil || o.j.RulesPath == "" {
+		return nil
+	}
+	if !o.j.HadPreviousRules {
+		if err := os.Remove(o.j.RulesPath); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("новый файл правил не удалён: %w", err)
+		}
+		return nil
+	}
+	prev, err := os.ReadFile(filepath.Join(o.dir, rulesSnapshotName))
+	if err != nil {
+		return fmt.Errorf("снимок прежних правил не читается: %w", err)
+	}
+	if err := durable(fsutil.WriteFileAtomic(o.j.RulesPath, prev, mode, group)); err != nil {
+		return fmt.Errorf("прежние правила не возвращены: %w", err)
+	}
+	return nil
 }
 
 // durable: для журнала и снимка fsync каталога обязателен. Ошибка означает, что итог на диске
@@ -133,12 +172,20 @@ func durable(err error) error {
 	return err
 }
 
-func (o *opLog) save() error {
-	data, err := json.MarshalIndent(o.j, "", "  ")
+func (o *opLog) save() error { return o.write(o.j) }
+
+// write публикует состояние в памяти только после того, как оно записано на диск: иначе после
+// ошибки записи процесс считал бы операцию закрытой, а журнал — нет.
+func (o *opLog) write(next Journal) error {
+	data, err := json.MarshalIndent(next, "", "  ")
 	if err != nil {
 		return err
 	}
-	return durable(fsutil.WriteFileAtomic(filepath.Join(o.dir, journalName), append(data, '\n'), 0o600, ""))
+	if err := durable(fsutil.WriteFileAtomic(filepath.Join(o.dir, journalName), append(data, '\n'), 0o600, "")); err != nil {
+		return err
+	}
+	o.j = next
+	return nil
 }
 
 // fail переводит операцию в фазу с ошибкой: её отдадут повтор ID и запрос статуса.
@@ -146,8 +193,9 @@ func (o *opLog) fail(p Phase, e *apperr.Error, problem string) error {
 	if o == nil {
 		return nil
 	}
-	o.j.Result, o.j.Error = nil, safeError(e, o.j.ID)
-	return o.set(p, problem)
+	next := o.j
+	next.Result, next.Error = nil, safeError(e, o.j.ID)
+	return o.setJournal(next, p, problem)
 }
 
 // safeError — код и сообщение без detail: в detail бывает вывод mihomo -t и systemctl.
@@ -160,12 +208,38 @@ func (o *opLog) set(p Phase, problem string) error {
 	if o == nil {
 		return nil
 	}
-	o.j.Phase, o.j.Problem, o.j.UpdatedAt = p, problem, o.now().UTC()
-	if err := o.save(); err != nil {
+	return o.setJournal(o.j, p, problem)
+}
+
+// setResult записывает ответ операции вместе с фазой одной записью.
+func (o *opLog) setResult(res any, p Phase, problem string) error {
+	if o == nil {
+		return nil
+	}
+	next := o.j
+	data, err := json.Marshal(res)
+	if err != nil {
+		return err
+	}
+	next.Result, next.Error = data, nil
+	return o.setJournal(next, p, problem)
+}
+
+func (o *opLog) setJournal(next Journal, p Phase, problem string) error {
+	// Инварианты журнала: у committed нет ошибки, у ошибки нет ответа.
+	if p == PhaseCommitted && next.Error != nil {
+		p, problem = PhaseRecoveryRequired, "итог противоречив: committed с ошибкой ("+problem+")"
+	}
+	if next.Error != nil {
+		next.Result = nil
+	}
+	next.Phase, next.Problem, next.UpdatedAt = p, problem, o.now().UTC()
+	if err := o.write(next); err != nil {
 		return fmt.Errorf("журнал операции %s (%s) не записан: %w", o.j.ID, p, err)
 	}
 	if p.Finished() {
 		_ = os.Remove(filepath.Join(o.dir, snapshotName))
+		_ = os.Remove(filepath.Join(o.dir, rulesSnapshotName))
 	}
 	return nil
 }
@@ -317,6 +391,9 @@ func (cfg Config) reconcile(o *opLog) error {
 	switch o.j.Phase {
 	case PhasePrepared:
 		if curExists == o.j.HadPrevious && string(cur) == string(prev) {
+			if err := o.restoreRules(cfg.mode(), cfg.Group); err != nil {
+				return fail("откат файла правил после обрыва не удался", err)
+			}
 			return o.fail(PhaseRolledBack, interrupted("прервана до замены конфига, ничего не изменено"), "")
 		}
 	case PhaseRestarted:
@@ -329,6 +406,9 @@ func (cfg Config) reconcile(o *opLog) error {
 	}
 	if err := cfg.restore(prev, o.j.HadPrevious, o.j.WasRunning); err != nil {
 		return fail("откат после обрыва не удался", err)
+	}
+	if err := o.restoreRules(cfg.mode(), cfg.Group); err != nil {
+		return fail("откат файла правил после обрыва не удался", err)
 	}
 	return o.fail(PhaseRolledBack, interrupted("прервана; прежнее состояние возвращено"), "")
 }

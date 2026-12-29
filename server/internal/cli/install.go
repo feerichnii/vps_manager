@@ -27,7 +27,6 @@ import (
 	"github.com/feerichnii/vps_manager/server/internal/fsutil"
 	"github.com/feerichnii/vps_manager/server/internal/node"
 	"github.com/feerichnii/vps_manager/server/internal/paths"
-	"github.com/feerichnii/vps_manager/server/internal/readiness"
 	"github.com/feerichnii/vps_manager/server/internal/render"
 	"github.com/feerichnii/vps_manager/server/internal/rules"
 	"github.com/feerichnii/vps_manager/server/internal/system"
@@ -56,17 +55,27 @@ type snapshotFile struct {
 	mode   os.FileMode
 	exists bool
 	isDir  bool
+	// uid/gid владельца: восстановленный файл должен остаться читаемым для selfvpn (root:selfvpn 0640).
+	uid, gid int
+	hasOwner bool
+}
+
+// installSnapshot — состояние до мутаций install: файлы, ссылки и служба. Живёт в памяти процесса:
+// обрыв самого install (kill, reboot) этим снимком не покрыт, его покрывает журнал apply.
+type installSnapshot struct {
+	files []snapshotFile
+	links []snapshotLink
+	// служба mihomo до install
+	unitEnabled bool
+	unitActive  bool
+	unitKnown   bool // состояние удалось прочитать; иначе runtime не восстанавливаем, а сообщаем
+	unitAbsent  bool // файла юнита до install не было (первая установка)
 }
 
 type snapshotLink struct {
 	path   string
 	target string
 	exists bool
-}
-
-type installSnapshot struct {
-	files []snapshotFile
-	links []snapshotLink
 }
 
 type steps struct{ list []step }
@@ -239,20 +248,30 @@ func captureFile(path string) (snapshotFile, error) {
 	if err != nil {
 		return snapshotFile{}, err
 	}
-	return snapshotFile{path: path, data: data, mode: fi.Mode().Perm(), exists: true}, nil
+	sf := snapshotFile{path: path, data: data, mode: fi.Mode().Perm(), exists: true}
+	if st, ok := fi.Sys().(*syscall.Stat_t); ok {
+		sf.uid, sf.gid, sf.hasOwner = int(st.Uid), int(st.Gid), true
+	}
+	return sf, nil
 }
 
-func captureLink(path string) snapshotLink {
+// captureLink: нет ссылки — так и запоминаем; любая другая ошибка (EACCES, не ссылка) — снимок невозможен.
+func captureLink(path string) (snapshotLink, error) {
 	target, err := os.Readlink(path)
-	if err != nil {
-		return snapshotLink{path: path}
+	if errors.Is(err, os.ErrNotExist) {
+		return snapshotLink{path: path}, nil
 	}
-	return snapshotLink{path: path, target: target, exists: true}
+	if err != nil {
+		return snapshotLink{}, err
+	}
+	return snapshotLink{path: path, target: target, exists: true}, nil
 }
 
 func captureInstallSnapshot(fl *installFlags, p paths.Paths) (*installSnapshot, error) {
 	s := &installSnapshot{}
-	files := []string{p.Env(), p.Node(), p.Rules(), filepath.Join(p.Systemd(), units.MihomoName)}
+	unitPath := filepath.Join(p.Systemd(), units.MihomoName)
+	// mihomo.yaml нужен в снимке: после успешного apply и отказа enable его больше некому вернуть.
+	files := []string{p.Env(), p.Node(), p.Rules(), p.Mihomo(), unitPath}
 	if fl.role == rules.RoleIngress {
 		files = append(files, filepath.Join(p.Systemd(), units.LinkName))
 	}
@@ -261,21 +280,67 @@ func captureInstallSnapshot(fl *installFlags, p paths.Paths) (*installSnapshot, 
 		if err != nil {
 			return nil, err
 		}
+		if path == unitPath && !sf.exists {
+			s.unitAbsent = true
+		}
 		s.files = append(s.files, sf)
 	}
-	s.links = append(s.links, captureLink(p.Current()), captureLink(p.BinLink()))
+	for _, path := range []string{p.Current(), p.BinLink()} {
+		sl, err := captureLink(path)
+		if err != nil {
+			return nil, err
+		}
+		s.links = append(s.links, sl)
+	}
+	out, err := system.Systemctl("is-enabled", paths.MihomoUnit)
+	state := strings.TrimSpace(string(out))
+	// systemd 253+ отвечает на отсутствующий юнит "not-found", более старые — ошибкой "No such file or directory".
+	missing := state == "not-found" || (s.unitAbsent && strings.Contains(state, "No such file or directory"))
+	if err == nil || state == "disabled" || missing {
+		s.unitEnabled = state == "enabled"
+		s.unitActive = system.IsActive(paths.MihomoUnit)
+		s.unitKnown = true
+	}
 	return s, nil
 }
 
-func restoreInstallSnapshot(s *installSnapshot, role rules.Role) error {
+// restoreInstallSnapshot возвращает файлы с прежними правами и владельцем, ссылки, юниты (с daemon-reload)
+// и службу: прежний бинарь перезапускается с прежним конфигом, если служба работала, иначе останавливается.
+func (c *Context) restoreInstallSnapshot(s *installSnapshot, role rules.Role) error {
 	var errs []error
+	unitsTouched := false
+	c.envFile = nil
+	if s.unitAbsent && s.unitKnown && !s.unitActive {
+		// Остановить и выключить службу нужно, пока её юнит ещё на месте: потом systemd его не найдёт.
+		if _, err := os.Lstat(filepath.Join(c.Paths.Systemd(), units.MihomoName)); err == nil {
+			if system.IsActive(paths.MihomoUnit) {
+				if out, err := system.SystemctlTimeout(DefaultReloadTimeout, "stop", paths.MihomoUnit); err != nil {
+					return fmt.Errorf("служба не остановлена: %s", system.Tail(out))
+				}
+			}
+			if out, _ := system.Systemctl("is-enabled", paths.MihomoUnit); strings.TrimSpace(string(out)) == "enabled" {
+				if out, err := system.Systemctl("disable", paths.MihomoUnit); err != nil {
+					return fmt.Errorf("systemctl disable: %s", system.Tail(out))
+				}
+			}
+		}
+	}
 	for _, sf := range s.files {
 		if sf.isDir {
 			continue
 		}
+		if filepath.Dir(sf.path) == c.Paths.Systemd() {
+			unitsTouched = true
+		}
 		if sf.exists {
 			if err := fsutil.WriteFileAtomic(sf.path, sf.data, sf.mode, ""); err != nil {
 				errs = append(errs, fmt.Errorf("restore %s: %w", sf.path, err))
+				continue
+			}
+			if sf.hasOwner && c.chownEnabled() {
+				if err := os.Lchown(sf.path, sf.uid, sf.gid); err != nil {
+					errs = append(errs, fmt.Errorf("chown %s: %w", sf.path, err))
+				}
 			}
 			continue
 		}
@@ -294,10 +359,17 @@ func restoreInstallSnapshot(s *installSnapshot, role rules.Role) error {
 			errs = append(errs, fmt.Errorf("remove link %s: %w", sl.path, err))
 		}
 	}
-	if role == rules.RoleIngress {
-		// Keep link template aligned with snapshot file restoration.
-		_ = role
+	if unitsTouched {
+		if out, err := system.Systemctl("daemon-reload"); err != nil {
+			errs = append(errs, fmt.Errorf("daemon-reload: %s", system.Tail(out)))
+		}
 	}
+	if len(errs) == 0 {
+		if err := c.restoreUnitState(s); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	_ = role
 	return errors.Join(errs...)
 }
 
@@ -478,7 +550,7 @@ func cmdInstall(ctx *Context, args []string) (any, error) {
 		return nil, apperr.Wrap(apperr.Permission, "не удалось снять snapshot install-состояния", err)
 	}
 	restoreOnErr := func(cause error, msg string) error {
-		if rerr := restoreInstallSnapshot(snap, fl.role); rerr != nil {
+		if rerr := ctx.restoreInstallSnapshot(snap, fl.role); rerr != nil {
 			return apperr.New(apperr.RecoveryRequired, msg+", и rollback install-состояния не завершился").
 				WithDetail(cause.Error() + "; rollback: " + rerr.Error())
 		}
@@ -493,6 +565,9 @@ func cmdInstall(ctx *Context, args []string) (any, error) {
 		port = n.SocksPort
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return nil, apperr.Wrap(apperr.Validation, "node.yaml не проходит проверку", err)
+	}
+	if existing != nil && fl.socksPort != 0 && fl.socksPort != existing.SocksPort {
+		st.add("port", false, fmt.Sprintf("узел уже слушает %d; --socks-port %d не применён, порт меняется через node.yaml", existing.SocksPort, fl.socksPort))
 	}
 	if !ctx.Env.SkipPortCheck && !system.IsActive(paths.MihomoUnit) && ctx.portBusy(port) {
 		return nil, apperr.Newf(apperr.Validation, "порт 127.0.0.1:%d уже занят другой программой", port)
@@ -553,8 +628,15 @@ func cmdInstall(ctx *Context, args []string) (any, error) {
 	}
 	st.add("units", unitsChanged, "")
 
-	// 7. бинари релиза и переключение current
+	// 7. бинари релиза и переключение current. Каталог релиза неизменяем: та же версия с другими
+	// байтами получает свой каталог, прежний остаётся пригодным для отката.
 	relDir := filepath.Join(p.Releases(), release)
+	if alt, err := immutableReleaseDir(relDir, fl.releaseDir); err != nil {
+		return nil, restoreOnErr(apperr.Wrap(apperr.Permission, "не удалось сравнить релиз с установленным", err), "install не завершился")
+	} else if alt != relDir {
+		relDir = alt
+		release = filepath.Base(alt)
+	}
 	relChanged := false
 	if err := os.MkdirAll(relDir, 0o755); err != nil {
 		return nil, restoreOnErr(apperr.Wrap(apperr.Permission, "не удалось создать каталог релиза", err), "install не завершился")
@@ -566,7 +648,6 @@ func cmdInstall(ctx *Context, args []string) (any, error) {
 		}
 		relChanged = relChanged || ch
 	}
-	prev, _ := os.Readlink(p.Current())
 	switched, err := replaceSymlink(p.Current(), relDir)
 	if err != nil {
 		return nil, restoreOnErr(apperr.Wrap(apperr.Permission, "не удалось переключить current", err), "install не завершился")
@@ -587,7 +668,7 @@ func cmdInstall(ctx *Context, args []string) (any, error) {
 	if needApply {
 		if _, err := applyLocked(ctx, restart); err != nil {
 			e := apperr.From(err)
-			if rerr := restoreInstallSnapshot(snap, fl.role); rerr != nil {
+			if rerr := ctx.restoreInstallSnapshot(snap, fl.role); rerr != nil {
 				return nil, apperr.New(apperr.RecoveryRequired, "обновление не удалось, и install-состояние не восстановлено").
 					WithDetail(e.Code + ": " + e.Error() + "; rollback: " + rerr.Error())
 			}
@@ -602,7 +683,7 @@ func cmdInstall(ctx *Context, args []string) (any, error) {
 	}
 	if out, err := system.Systemctl("enable", "--now", paths.MihomoUnit); err != nil {
 		e := apperr.New(apperr.Internal, "systemctl enable --now не удался").WithDetail(system.Tail(out))
-		if rerr := restoreInstallSnapshot(snap, fl.role); rerr != nil {
+		if rerr := ctx.restoreInstallSnapshot(snap, fl.role); rerr != nil {
 			return nil, apperr.New(apperr.RecoveryRequired, "служба не включилась, и install-состояние не восстановлено").
 				WithDetail(e.Error() + "; восстановление: " + rerr.Error())
 		}
@@ -613,56 +694,85 @@ func cmdInstall(ctx *Context, args []string) (any, error) {
 	if switched {
 		ctx.pruneReleases(relDir)
 	}
-	_ = prev
 	return installResult{Role: fl.role, Release: release, Changed: st.changed(), Steps: st.list}, nil
 }
 
-// restoreRelease возвращает current на прежний релиз и проверяет, что mihomo с ним готов.
-// Прежнего релиза не было — current снимается, служба останавливается. Нечего восстанавливать — nil.
-func (c *Context) restoreRelease(prev string, switched bool) error {
-	if !switched {
-		return nil
+// immutableReleaseDir: если каталог релиза уже есть и его бинари отличаются от устанавливаемых,
+// новый релиз получает каталог с суффиксом digest, а прежний не перезаписывается.
+func immutableReleaseDir(relDir, srcDir string) (string, error) {
+	if _, err := os.Stat(relDir); errors.Is(err, os.ErrNotExist) {
+		return relDir, nil
+	} else if err != nil {
+		return "", err
 	}
-	p := c.Paths
-	if prev == "" {
-		if err := os.Remove(p.Current()); err != nil && !errors.Is(err, os.ErrNotExist) {
-			return err
+	same := true
+	digest := ""
+	for _, b := range []string{"rulesd", "mihomo"} {
+		want, err := fileSHA(filepath.Join(srcDir, b))
+		if err != nil {
+			return "", err
 		}
-		// apply уже остановил службу, если она не работала до установки.
+		digest += want
+		have, err := fileSHA(filepath.Join(relDir, b))
+		if err != nil || have != want {
+			same = false
+		}
+	}
+	if same {
+		return relDir, nil
+	}
+	sum := sha256.Sum256([]byte(digest))
+	return relDir + "-" + hex.EncodeToString(sum[:4]), nil
+}
+
+// restoreUnitState возвращает службу mihomo в состояние до install: прежний current уже на месте,
+// поэтому перезапуск поднимает прежний бинарь с прежним конфигом и проверяет его готовность.
+func (c *Context) restoreUnitState(s *installSnapshot) error {
+	if !s.unitKnown {
+		return errors.New("состояние службы до install неизвестно, runtime не восстановлен: проверьте systemctl status " + paths.MihomoUnit)
+	}
+	if s.unitAbsent && !s.unitActive {
+		return nil // служба остановлена и выключена до удаления юнита
+	}
+	if !s.unitActive {
 		if system.IsActive(paths.MihomoUnit) {
 			if out, err := system.SystemctlTimeout(DefaultReloadTimeout, "stop", paths.MihomoUnit); err != nil {
 				return fmt.Errorf("служба не остановлена: %s", system.Tail(out))
 			}
 		}
-		return nil
+	} else {
+		cfg, err := applyConfig(c)
+		if err != nil {
+			return err
+		}
+		conf, err := os.ReadFile(c.Paths.Mihomo())
+		if err != nil {
+			return err
+		}
+		rt, err := render.RuntimeOf(conf)
+		if err != nil {
+			return err
+		}
+		if out, err := cfg.Reload(); err != nil {
+			return fmt.Errorf("прежний mihomo не перезапустился: %s", system.Tail(out))
+		}
+		timeout := cfg.ReadyTimeout
+		if timeout <= 0 {
+			timeout = apply.DefaultReadyWait
+		}
+		rctx, cancel := context.WithTimeout(context.Background(), timeout)
+		defer cancel()
+		r := cfg.Ready(rctx, rt.Spec())
+		if !r.IsConfigVerified() {
+			return fmt.Errorf("прежний mihomo не готов (%s): %s", r.State, r.Problem)
+		}
 	}
-	if _, err := replaceSymlink(p.Current(), prev); err != nil {
-		return err
+	verb := "disable"
+	if s.unitEnabled {
+		verb = "enable"
 	}
-	cfg, err := applyConfig(c)
-	if err != nil {
-		return err
-	}
-	conf, err := os.ReadFile(p.Mihomo())
-	if err != nil {
-		return err
-	}
-	if out, err := cfg.Reload(); err != nil {
-		return fmt.Errorf("прежний mihomo не перезапустился: %s", system.Tail(out))
-	}
-	rt, err := render.RuntimeOf(conf)
-	if err != nil {
-		return err
-	}
-	timeout := cfg.ReadyTimeout
-	if timeout <= 0 {
-		timeout = apply.DefaultReadyWait
-	}
-	rctx, cancel := context.WithTimeout(context.Background(), timeout)
-	defer cancel()
-	r := cfg.Ready(rctx, readiness.Spec{SocksPort: rt.SocksPort, ControllerPort: rt.ControllerPort, ControllerSecret: rt.Secret})
-	if !r.IsConfigVerified() {
-		return fmt.Errorf("прежний mihomo не готов (%s): %s", r.State, r.Problem)
+	if out, err := system.Systemctl(verb, paths.MihomoUnit); err != nil {
+		return fmt.Errorf("systemctl %s: %s", verb, system.Tail(out))
 	}
 	return nil
 }

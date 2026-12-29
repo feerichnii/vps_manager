@@ -16,6 +16,10 @@ struct StorageBootstrap {
         var directory: URL { store.deletingLastPathComponent() }
         var marker: URL { directory.appendingPathComponent("migration.json") }
         var temporary: URL { directory.appendingPathComponent(store.lastPathComponent + ".migrating") }
+        /// Write-ahead record of an import: which files were moved where. Exists only while a swap is in flight.
+        var swapManifest: URL { directory.appendingPathComponent("import-swap.json") }
+        /// Taken for the duration of prepare/import: a second instance must not race the swap.
+        var lock: URL { directory.appendingPathComponent("bootstrap.lock") }
 
         static var standard: Locations {
             let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
@@ -68,9 +72,16 @@ struct StorageBootstrap {
     func prepare() -> Outcome {
         do {
             try fileManager.createDirectory(at: locations.directory, withIntermediateDirectories: true)
+            try fileManager.setAttributes([.posixPermissions: 0o700], ofItemAtPath: locations.directory.path)
         } catch {
             return .failed("Не удалось создать каталог данных \(locations.directory.path): \(error.localizedDescription)")
         }
+        guard let lock = BootstrapLock.take(at: locations.lock, fileManager: fileManager) else {
+            return .failed("Данные уже открывает другой экземпляр VPS Manager. Закройте его и нажмите «Повторить».")
+        }
+        defer { lock.release() }
+        // An import interrupted mid-swap is finished or undone from its manifest before anything is cleaned up.
+        if let outcome = reconcileSwap() { return outcome }
         // An interrupted migration leaves only the temporary file: the rename is the commit point.
         removeTemporary()
         if fileManager.fileExists(atPath: locations.store.path) { return .existing }
@@ -78,19 +89,87 @@ struct StorageBootstrap {
         return migrate(from: locations.legacy)
     }
 
+    /// The files of one import swap, recorded before the first move so that a crash between the moves can be
+    /// finished (candidate complete) or undone (candidate gone) on the next launch. Never silently fresh.
+    struct SwapManifest: Codable, Equatable {
+        var version = 1
+        var tag: String
+        var source: String
+        var counts: Counts
+        var startedAt: Date
+    }
+
+    /// Returns an outcome only when a swap had to be resolved and that resolution is the answer for this launch.
+    private func reconcileSwap() -> Outcome? {
+        guard fileManager.fileExists(atPath: locations.swapManifest.path) else { return nil }
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        guard let data = try? Data(contentsOf: locations.swapManifest),
+              let manifest = try? decoder.decode(SwapManifest.self, from: data) else {
+            return .failed("Запись о прерванном импорте \(locations.swapManifest.path) не читается. Разберите каталог данных вручную: файлы .broken-* — прежняя база, .migrating — проверенная копия.")
+        }
+        let storeExists = fileManager.fileExists(atPath: locations.store.path)
+        let candidateExists = fileManager.fileExists(atPath: locations.temporary.path)
+        let backups = ["", "-wal", "-shm"].map { URL(fileURLWithPath: locations.store.path + ".broken-\(manifest.tag)" + $0) }
+        let backupExists = fileManager.fileExists(atPath: backups[0].path)
+        switch (storeExists, candidateExists, backupExists) {
+        case (true, false, _):
+            // The rename happened; only the manifest was left behind.
+            try? fileManager.removeItem(at: locations.swapManifest)
+            return nil
+        case (false, true, _):
+            // Moved aside, not yet renamed: the candidate was validated before the manifest was written. Finish.
+            // A crash between the moves leaves the old -wal/-shm in place; SQLite would replay them into the new store.
+            do {
+                _ = try moveCurrentStoreAside(tag: manifest.tag)
+            } catch {
+                return .failed("Прерванный импорт не завершён: \(error.localizedDescription). Проверенная копия лежит в \(locations.temporary.path).")
+            }
+            guard rename(locations.temporary.path, locations.store.path) == 0 else {
+                return .failed("Прерванный импорт не завершён: \(String(cString: strerror(errno))). Проверенная копия лежит в \(locations.temporary.path).")
+            }
+            try? fileManager.removeItem(at: locations.swapManifest)
+            writeMarker(source: manifest.source, counts: manifest.counts)
+            return .migrated(manifest.counts)
+        case (false, false, true), (true, true, _):
+            // Undo: the old files come back under their names, sidecars first, so a crash midway lands here again.
+            // With both stores present the swap never moved the store; the stale candidate goes afterwards.
+            guard rollbackMoves(swapPairs(tag: manifest.tag)) else {
+                return .failed("Прерванный импорт не отменён. Прежняя база — файлы \(backups[0].path)*.")
+            }
+            try? fileManager.removeItem(at: locations.swapManifest)
+            return nil
+        case (false, false, false):
+            return .failed("После прерванного импорта нет ни базы, ни копии, ни прежних файлов (\(manifest.tag)). Восстановите из резервной копии.")
+        }
+    }
+
+    /// An interrupted swap that left no files at all has nothing to protect: a new import may replace its record.
+    private func swapLeftNothing() -> Bool {
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        guard let data = try? Data(contentsOf: locations.swapManifest),
+              let manifest = try? decoder.decode(SwapManifest.self, from: data) else { return false }
+        let files = [locations.temporary] + swapPairs(tag: manifest.tag).flatMap { [$0.from, $0.to] }
+        return !files.contains { fileManager.fileExists(atPath: $0.path) }
+    }
+
     /// "Открыть резервную копию…": brings a user-chosen store in. An existing (unopenable) store is moved aside first.
     func importBackup(from source: URL) -> Outcome {
-        let sourcePath = source.standardizedFileURL.path
-        let activePath = locations.store.standardizedFileURL.path
-        if sourcePath == activePath || sourcePath == activePath + "-wal" || sourcePath == activePath + "-shm" {
+        if isActiveStoreFile(source) {
             return .failed("Выбран текущий файл базы. Выберите резервную копию .store.")
         }
         do {
             try fileManager.createDirectory(at: locations.directory, withIntermediateDirectories: true)
-            removeTemporary()
         } catch {
             return .failed("Не удалось подготовить каталог данных: \(error.localizedDescription)")
         }
+        guard let lock = BootstrapLock.take(at: locations.lock, fileManager: fileManager) else {
+            return .failed("Данные уже открывает другой экземпляр VPS Manager. Закройте его и повторите.")
+        }
+        defer { lock.release() }
+        if let pending = reconcileSwap(), case .failed = pending, !swapLeftNothing() { return pending }
+        removeTemporary()
         let sourceCounts: Counts
         switch prepareMigratedStore(from: source, to: locations.temporary) {
         case .skippedForeign:
@@ -103,20 +182,50 @@ struct StorageBootstrap {
             sourceCounts = counts
         }
 
-        var moved: [(from: URL, to: URL)] = []
+        let tag = UUID().uuidString.lowercased()
+        let manifest = SwapManifest(tag: tag, source: source.path, counts: sourceCounts, startedAt: .now)
         do {
-            moved = try moveCurrentStoreAside(tag: UUID().uuidString.lowercased())
+            let encoder = JSONEncoder()
+            encoder.dateEncodingStrategy = .iso8601
+            try encoder.encode(manifest).write(to: locations.swapManifest, options: .atomic)
+        } catch {
+            removeTemporary()
+            return .failed("Запись о замене базы не создана, ничего не изменено: \(error.localizedDescription)")
+        }
+        do {
+            _ = try moveCurrentStoreAside(tag: tag)
             guard rename(locations.temporary.path, locations.store.path) == 0 else {
                 throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
             }
+            try? fileManager.removeItem(at: locations.swapManifest)
             removeTemporary()
             writeMarker(source: source.path, counts: sourceCounts)
             return .migrated(sourceCounts)
         } catch {
-            rollbackMoves(moved)
+            // The tag is unique to this swap, so every file carrying it was moved by it, even by a partial move.
+            let undone = rollbackMoves(swapPairs(tag: tag))
             removeTemporary()
-            return .failed(Self.reason(error))
+            if undone {
+                try? fileManager.removeItem(at: locations.swapManifest)
+                return .failed(Self.reason(error))
+            }
+            return .failed("Импорт не удался (\(error.localizedDescription)), и прежняя база не вернулась на место. Она сохранена как \(locations.store.path).broken-\(tag); следующий запуск попробует вернуть её сам.")
         }
+    }
+
+    /// The chosen file is the active store or one of its sidecars, by path or by file identity (aliases, hard links).
+    private func isActiveStoreFile(_ source: URL) -> Bool {
+        let sourcePath = source.standardizedFileURL.resolvingSymlinksInPath().path
+        for suffix in ["", "-wal", "-shm"] {
+            let active = URL(fileURLWithPath: locations.store.path + suffix)
+            if sourcePath == active.standardizedFileURL.resolvingSymlinksInPath().path { return true }
+            if let a = try? active.resourceValues(forKeys: [.fileResourceIdentifierKey]).fileResourceIdentifier,
+               let b = try? source.resourceValues(forKeys: [.fileResourceIdentifierKey]).fileResourceIdentifier,
+               a.isEqual(b) {
+                return true
+            }
+        }
+        return false
     }
 
     // MARK: - Steps
@@ -189,29 +298,35 @@ struct StorageBootstrap {
         try? encoder.encode(marker).write(to: locations.marker, options: .atomic)
     }
 
+    private func swapPairs(tag: String) -> [(from: URL, to: URL)] {
+        ["", "-wal", "-shm"].map { suffix in
+            (URL(fileURLWithPath: locations.store.path + suffix),
+             URL(fileURLWithPath: locations.store.path + ".broken-\(tag)" + suffix))
+        }
+    }
+
+    /// On failure the caller undoes the partial move through `swapPairs`.
     private func moveCurrentStoreAside(tag: String) throws -> [(from: URL, to: URL)] {
         var moved: [(from: URL, to: URL)] = []
-        for suffix in ["", "-wal", "-shm"] {
-            let from = URL(fileURLWithPath: locations.store.path + suffix)
-            guard fileManager.fileExists(atPath: from.path) else { continue }
-            let to = URL(fileURLWithPath: locations.store.path + ".broken-\(tag)" + suffix)
-            do {
-                try fileManager.moveItem(at: from, to: to)
-                moved.append((from, to))
-            } catch {
-                rollbackMoves(moved)
-                throw error
-            }
+        for pair in swapPairs(tag: tag) where fileManager.fileExists(atPath: pair.from.path) {
+            try fileManager.moveItem(at: pair.from, to: pair.to)
+            moved.append(pair)
         }
         return moved
     }
 
-    private func rollbackMoves(_ moved: [(from: URL, to: URL)]) {
-        for pair in moved.reversed() {
-            if fileManager.fileExists(atPath: pair.to.path) {
-                try? fileManager.moveItem(at: pair.to, to: pair.from)
+    /// Moves the files back; false when at least one of them could not be returned.
+    @discardableResult
+    private func rollbackMoves(_ moved: [(from: URL, to: URL)]) -> Bool {
+        var ok = true
+        for pair in moved.reversed() where fileManager.fileExists(atPath: pair.to.path) {
+            do {
+                try fileManager.moveItem(at: pair.to, to: pair.from)
+            } catch {
+                ok = false
             }
         }
+        return ok
     }
 
     private static func countWithCurrentSchema(at url: URL) throws -> Counts {
@@ -243,6 +358,42 @@ struct StorageBootstrap {
         if let sqlite = error as? SQLiteFile.Failure, sqlite.code == SQLITE_FULL { return true }
         let ns = error as NSError
         return ns.domain == NSPOSIXErrorDomain && ns.code == Int(ENOSPC)
+    }
+}
+
+/// Exclusive lock for the data directory: `O_EXCL` file with the owner's pid. A lock of a dead process is taken over.
+final class BootstrapLock {
+    private let url: URL
+    private let fileManager: FileManager
+
+    private init(url: URL, fileManager: FileManager) {
+        self.url = url
+        self.fileManager = fileManager
+    }
+
+    static func take(at url: URL, fileManager: FileManager) -> BootstrapLock? {
+        for _ in 0..<2 {
+            let fd = open(url.path, O_WRONLY | O_CREAT | O_EXCL, 0o600)
+            if fd >= 0 {
+                let pid = "\(getpid())\n"
+                _ = pid.withCString { write(fd, $0, strlen($0)) }
+                close(fd)
+                return BootstrapLock(url: url, fileManager: fileManager)
+            }
+            guard errno == EEXIST else { return nil }
+            // Held by a live process? Then it is theirs. Otherwise it was left by a crash and may be removed.
+            if let text = try? String(contentsOf: url, encoding: .utf8),
+               let pid = pid_t(text.trimmingCharacters(in: .whitespacesAndNewlines)),
+               pid != getpid(), kill(pid, 0) == 0 || errno == EPERM {
+                return nil
+            }
+            try? fileManager.removeItem(at: url)
+        }
+        return nil
+    }
+
+    func release() {
+        try? fileManager.removeItem(at: url)
     }
 }
 

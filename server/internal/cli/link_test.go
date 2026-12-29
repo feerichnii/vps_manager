@@ -570,3 +570,44 @@ func TestStatusReportsLinksAndGroups(t *testing.T) {
 		t.Errorf("без контроллера: %d %s", code, out)
 	}
 }
+
+// F10: отказ systemd в preflight не меняет ни node.yaml, ни файл ссылки, ни known_hosts.
+func TestLinkRemovePreflightFailureChangesNothing(t *testing.T) {
+	e := installRole(t, "ingress")
+	p := paths.Paths{Root: e.root}
+	hk := hostKeyFile(t, 5)
+	if code, out := run(t, e.root, "link", "add", "--name", "egress-1", "--host", "198.51.100.7",
+		"--local-port", fmt.Sprint(listenPort(t)), "--host-key-file", hk, "--group", "egress"); code != 0 {
+		t.Fatal(out)
+	}
+	rev := revisionOf(t, e.root)
+	if code, out := run(t, e.root, "rules", "replace", "--file", ruleFile(t, `{"default":"direct","rules":[]}`), "--if-revision", rev); code != 0 {
+		t.Fatal(out)
+	}
+	nodeBefore, _ := os.ReadFile(p.Node())
+	khBefore, _ := os.ReadFile(p.KnownHosts())
+	writeFile(t, filepath.Join(e.state, "fail.is-enabled"), "1\n", 0o644)
+
+	code, out := run(t, e.root, "link", "remove", "--name", "egress-1")
+	if code == 0 || decodeError(t, out)["code"] != "internal" {
+		t.Fatalf("%d %s", code, out)
+	}
+	if nodeAfter, _ := os.ReadFile(p.Node()); string(nodeAfter) != string(nodeBefore) {
+		t.Error("node.yaml изменён до проверки состояния юнита")
+	}
+	if _, err := os.Stat(p.LinkEnv("egress-1")); err != nil {
+		t.Error("файл ссылки удалён")
+	}
+	if khAfter, _ := os.ReadFile(p.KnownHosts()); string(khAfter) != string(khBefore) {
+		t.Error("known_hosts изменён")
+	}
+
+	// после устранения причины удаление доводится до конца
+	_ = os.Remove(filepath.Join(e.state, "fail.is-enabled"))
+	if code, out := run(t, e.root, "link", "remove", "--name", "egress-1"); code != 0 {
+		t.Fatal(out)
+	}
+	if kh, _ := os.ReadFile(p.KnownHosts()); strings.Contains(string(kh), "198.51.100.7") {
+		t.Error("ключ сервера остался")
+	}
+}

@@ -233,7 +233,11 @@ type revokeResult struct {
 	Name            string `json:"name"`
 	Changed         bool   `json:"changed"`
 	SessionsDropped bool   `json:"sessions_dropped"`
-	DropReason      string `json:"sessions_drop_reason,omitempty"`
+	// KeyRemoved — ключ убран из authorized_keys (новых входов не будет). SessionsRemaining —
+	// что известно про уже открытые сеансы этой ссылки: none | unknown. Пусто — ключа не было.
+	KeyRemoved        bool   `json:"key_removed"`
+	SessionsRemaining string `json:"sessions_remaining,omitempty"`
+	DropReason        string `json:"sessions_drop_reason,omitempty"`
 }
 
 // cmdLinkRevoke убирает доступ ключа и обрывает уже открытые проброшенные сеансы.
@@ -274,17 +278,21 @@ func cmdLinkRevoke(ctx *Context, args []string) (any, error) {
 		return nil, err
 	}
 	res.Changed = true
-	// Если на узле остались другие ключи links, не обрываем все сессии пользователя:
-	// это затронет живые связи других ingress/цепочек.
+	res.KeyRemoved = true
+	// Ключ не пустит новые сеансы; открытый сеанс его удаление переживает. Все ссылки работают под
+	// одним пользователем, поэтому обрывать сеансы можно только когда других ключей не осталось:
+	// иначе пострадают живые связи других ingress. Клиент обязан показывать это различие.
 	if len(sshkeys.AuthorizedNames(out)) > 0 {
 		res.DropReason = "other_links_authorized"
+		res.SessionsRemaining = "unknown"
 		return res, nil
 	}
-	// Открытый сеанс переживает удаление ключа, поэтому для одиночной связи обрываем сеансы пользователя ссылок.
 	if _, err := system.Run("pkill", "-u", paths.LinkUser); err == nil {
 		res.SessionsDropped = true
+		res.SessionsRemaining = "none"
 	} else {
 		res.DropReason = "pkill_failed"
+		res.SessionsRemaining = "unknown"
 	}
 	return res, nil
 }

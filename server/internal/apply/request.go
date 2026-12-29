@@ -89,20 +89,20 @@ func (t *Ticket) Finish(res any, err error) error {
 	p := o.j.Phase
 	if err != nil {
 		e := apperr.From(err)
-		if p == PhaseAccepted {
+		switch p {
+		case PhaseAccepted:
 			p = PhaseRejected
+		case PhaseCommitted:
+			// Apply подтвердил конфиг, а обёртка упала: runtime новый, итог клиенту — ошибка.
+			// Такая операция не закрыта: её разберёт следующая мутация или ручное восстановление.
+			p = PhaseRecoveryRequired
 		}
 		return o.fail(p, e, o.j.Problem)
 	}
-	data, merr := json.Marshal(res)
-	if merr != nil {
-		return merr
-	}
-	o.j.Result, o.j.Error = data, nil
 	if p == PhaseAccepted {
 		p = PhaseCommitted
 	}
-	if serr := o.set(p, o.j.Problem); serr != nil {
+	if serr := o.setResult(res, p, o.j.Problem); serr != nil {
 		return serr
 	}
 	if ops, oerr := openOps(filepath.Dir(o.dir), o.now); oerr == nil {

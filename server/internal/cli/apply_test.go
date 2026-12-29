@@ -69,6 +69,7 @@ func newApplyEnv(t *testing.T) *applyEnv {
 	}
 	t.Cleanup(func() { ln.Close() })
 	rt := readinesstest.Start(t, p.Proc(), ln, "test-controller-secret")
+	rt.ConfigPath = p.Mihomo()
 
 	n, err := node.Read(p.Node())
 	if err != nil {

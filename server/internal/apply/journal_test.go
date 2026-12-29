@@ -148,7 +148,7 @@ func TestApplyJournalsBeforeMutationAndClosesOnCommit(t *testing.T) {
 // crashAt — состояние после kill: журнал в фазе phase, на диске уже новый конфиг.
 func crashAt(t *testing.T, cfg Config, phase Phase, prev, next []byte, wasRunning bool) string {
 	t.Helper()
-	o, err := begin(cfg.OpsDir, cfg.now, prev, prev != nil, wasRunning, "")
+	o, err := begin(cfg.OpsDir, cfg.now, prev, prev != nil, wasRunning, "", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -345,6 +345,9 @@ func TestApplyUnknownServiceStateChangesNothing(t *testing.T) {
 }
 
 func TestApplyCommitMarkerWriteFailureReturnsRecoveryRequired(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root обходит права на каталог")
+	}
 	cfg, rt := journalConfig(t)
 	rt.readyPort = 7891
 	origReady := cfg.Ready
@@ -379,7 +382,7 @@ func TestPruneKeepsUnfinishedAndRecentFinished(t *testing.T) {
 		t.Fatal(err)
 	}
 	for i := 0; i < keepFinished+3; i++ {
-		o, err := begin(cfg.OpsDir, cfg.now, good, true, true, "")
+		o, err := begin(cfg.OpsDir, cfg.now, good, true, true, "", nil)
 		if err != nil {
 			t.Fatal(err)
 		}

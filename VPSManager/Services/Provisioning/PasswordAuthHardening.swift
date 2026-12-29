@@ -136,6 +136,9 @@ enum PasswordAuthHardening {
         let op = paths.stateDirectory + "/" + operationID
         let seconds = max(1, options.watchdogSeconds)
         let staleMinutes = max(10, seconds / 60 * 2 + 5)
+        // How long the watchdog waits for the main script before its own timer starts (the script has a 60 s
+        // SSH timeout on the app side; sshd -t/-T and reload normally take well under that).
+        let mutatorBudget = max(60, seconds)
         return #"""
         set -e
         \#(privileges)
@@ -196,7 +199,13 @@ enum PasswordAuthHardening {
         OP=\#(shellQuote(op))
         touch "$OP/watchdog.started" 2>/dev/null || exit 1
         PID="$(cat "$OP/pid" 2>/dev/null || true)"
-        while [ -n "$PID" ] && kill -0 "$PID" 2>/dev/null; do sleep 1; done
+        # The mutator normally exits within seconds; a hung one (sshd -T, reload) must not hold the rollback
+        # forever, so the wait for it is bounded too.
+        waited=0
+        while [ -n "$PID" ] && kill -0 "$PID" 2>/dev/null && [ "$waited" -lt \#(mutatorBudget) ]; do
+          sleep 1
+          waited=$((waited + 1))
+        done
         sleep \#(seconds)
         mkdir "$OP/decided" 2>/dev/null || exit 0
         if restore_files "$OP" && "$SSHD" -t >/dev/null 2>&1 && reload_sshd; then
@@ -242,22 +251,39 @@ enum PasswordAuthHardening {
           if [ -n "$OLD" ]; then
             printf '%s\n' "$OLD" | grep -Eq '^[0-9a-f-]{36}$' || return 1
           fi
-          # One winner; the lock may have changed hands since it was read.
-          $SUDO mkdir "$LOCK/takeover" 2>/dev/null || return 1
-          if [ "$($SUDO cat "$LOCK/op" 2>/dev/null || true)" != "$OLD" ]; then
-            $SUDO rmdir "$LOCK/takeover" 2>/dev/null || true
+          # An operation that still needs a human keeps its lock; a decided one (committed/restored) may go.
+          if [ -n "$OLD" ] && $SUDO test -d "$STATE/$OLD/decided" &&
+             ! $SUDO test -f "$STATE/$OLD/committed" && ! $SUDO test -f "$STATE/$OLD/restored"; then
+            return 1
+          fi
+          # One taker at a time: "claim" is created atomically next to the lock, because creating anything inside
+          # it would reset the lock's age. The lock directory itself is never removed or renamed, so a fresh owner
+          # can never lose it to a late taker. A claim left by a killed taker expires.
+          CLAIM="$STATE/.claim"
+          if ! $SUDO mkdir "$CLAIM" 2>/dev/null; then
+            [ -n "$($SUDO find "$CLAIM" -maxdepth 0 -mmin +\#(staleMinutes) 2>/dev/null)" ] || return 1
+            $SUDO rmdir "$CLAIM" 2>/dev/null || true
+            $SUDO mkdir "$CLAIM" 2>/dev/null || return 1
+          fi
+          # Still the same abandoned lock? A fresh owner has another op (or none yet) and a young directory.
+          if ! $SUDO test -d "$LOCK" || [ "$($SUDO cat "$LOCK/op" 2>/dev/null || true)" != "$OLD" ] ||
+             { { [ -z "$BOOT" ] || [ -z "$OLDBOOT" ] || [ "$BOOT" = "$OLDBOOT" ]; } &&
+               [ -z "$($SUDO find "$LOCK" -maxdepth 0 -mmin +\#(staleMinutes) 2>/dev/null)" ]; }; then
+            $SUDO rmdir "$CLAIM" 2>/dev/null || true
             return 1
           fi
           if [ -n "$OLD" ] && $SUDO test -d "$STATE/$OLD"; then
             if $SUDO mkdir "$STATE/$OLD/decided" 2>/dev/null; then
               $SUDO touch "$STATE/$OLD/abandoned"
             elif ! $SUDO test -f "$STATE/$OLD/committed" && ! $SUDO test -f "$STATE/$OLD/restored"; then
-              $SUDO rmdir "$LOCK/takeover" 2>/dev/null || true
+              $SUDO rmdir "$CLAIM" 2>/dev/null || true
               return 1
             fi
           fi
-          $SUDO rm -rf "$LOCK"
-          $SUDO mkdir "$LOCK" 2>/dev/null
+          printf '%s\n' "$BOOT" | $SUDO tee "$LOCK/boot" >/dev/null
+          printf '%s\n' "$ID" | $SUDO tee "$LOCK/op" >/dev/null
+          $SUDO touch "$LOCK"
+          $SUDO rmdir "$CLAIM" 2>/dev/null || true
         }
         if ! $SUDO mkdir "$LOCK" 2>/dev/null && ! take_over_lock; then
           fail 24 "BUSY op=$($SUDO cat "$LOCK/op" 2>/dev/null || echo unknown)"

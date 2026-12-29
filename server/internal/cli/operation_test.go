@@ -251,6 +251,9 @@ func TestVersionAdvertisesOperationID(t *testing.T) {
 }
 
 func TestRunRequestReturnsRecoveryRequiredWhenFinishWriteFails(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root обходит права на каталог")
+	}
 	root := t.TempDir()
 	ctx := &Context{Paths: paths.Paths{Root: root}}
 	req := apply.Request{ID: clientOp, Kind: "apply", Params: "restart=false"}

@@ -215,3 +215,28 @@ func TestWaitReturnsLastVerdictAtDeadline(t *testing.T) {
 		t.Fatalf("Wait не уложился в срок: %v", took)
 	}
 }
+
+// F09: тот же порт и секрет, но другой набор выходов или правил — это не verified.
+func TestSameTransportDifferentRuleSetIsDown(t *testing.T) {
+	w := newWorld(t)
+	w.spec.ExpectedProxies = []string{"egress", "egress-1"}
+	w.spec.ExpectedRules = 3
+
+	w.rt.SetLoadedSet([]string{"egress", "egress-1"}, 3)
+	if r := w.check(t); r.State != readiness.Healthy || !r.ConfigVerified {
+		t.Fatalf("совпадающий набор: %+v", r)
+	}
+	w.rt.SetLoadedSet([]string{"egress"}, 3)
+	expect(t, w.check(t), readiness.Down, "без выхода")
+	w.rt.SetLoadedSet([]string{"egress", "egress-1"}, 2)
+	expect(t, w.check(t), readiness.Down, "правил")
+}
+
+// Без ожиданий (старый вызывающий код) проверяются только порт и секрет.
+func TestNoExpectedSetKeepsPortAndSecretCheck(t *testing.T) {
+	w := newWorld(t)
+	w.rt.SetLoadedSet([]string{"whatever"}, 99)
+	if r := w.check(t); r.State != readiness.Healthy {
+		t.Fatalf("%+v", r)
+	}
+}

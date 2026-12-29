@@ -44,6 +44,7 @@ final class ChainDeployer {
     @ObservationIgnored private let components: ComponentStore
     @ObservationIgnored private let store: OperationStore
     @ObservationIgnored private let pending: PendingCleanupStore
+    @ObservationIgnored private let intents: OperationIntentStore
     @ObservationIgnored private var current: DeployOperation?
     @ObservationIgnored private var pendingLoadIssue: String?
 
@@ -54,13 +55,14 @@ final class ChainDeployer {
 
     init(
         pool: SSHConnectionPool, components: ComponentStore = ComponentStore(), store: OperationStore = .standard,
-        pending: PendingCleanupStore = .standard
+        pending: PendingCleanupStore = .standard, intents: OperationIntentStore = .standard
     ) {
+        self.intents = intents
         self.pool = pool
         self.components = components
         self.store = store
         self.pending = pending
-        store.recoverInterrupted()
+        let notRecovered = store.recoverInterrupted()
         let journalReport = store.loadReport()
         operation = journalReport.operations.first
         switch pending.loadState() {
@@ -75,12 +77,43 @@ final class ChainDeployer {
             pendingCleanup = []
             pendingLoadIssue = "Файл cleanup недоступен: \(message)"
         }
-        if !journalReport.unreadableFiles.isEmpty {
-            let list = journalReport.unreadableFiles.joined(separator: ", ")
-            lastError = "Часть журналов установки не читается (\(list)); автоматическая очистка отключена до ручной проверки."
-        } else if let issue = pendingLoadIssue {
-            lastError = issue + " Автоматическая очистка отключена до ручной проверки."
+        // One reason blocks every cleanup mutation; it is checked again at the start of each deploy.
+        if let listing = journalReport.listingError {
+            pendingLoadIssue = "Каталог журналов установки не читается: \(listing)"
+        } else if !journalReport.unreadableFiles.isEmpty {
+            pendingLoadIssue = "Часть журналов установки не читается (\(journalReport.unreadableFiles.joined(separator: ", ")))"
+        } else if !notRecovered.isEmpty {
+            pendingLoadIssue = "Прерванные установки не перезаписаны в журнале: \(notRecovered.joined(separator: "; "))"
         }
+        if let issue = pendingLoadIssue {
+            lastError = issue + ". Автоматическая очистка ключей отключена до ручной проверки; установка продолжит работать."
+        }
+    }
+
+    /// Re-reads the local journals: a file fixed by hand lifts the block without restarting the app.
+    private func refreshJournalHealth() {
+        let notRecovered = store.recoverInterrupted()
+        let report = store.loadReport()
+        var issue: String?
+        if !notRecovered.isEmpty {
+            issue = "Прерванные установки не перезаписаны в журнале: \(notRecovered.joined(separator: "; "))"
+        }
+        if let listing = report.listingError {
+            issue = "Каталог журналов установки не читается: \(listing)"
+        } else if !report.unreadableFiles.isEmpty {
+            issue = "Часть журналов установки не читается (\(report.unreadableFiles.joined(separator: ", ")))"
+        }
+        switch pending.loadState() {
+        case .missing:
+            if issue == nil { pendingCleanup = [] }
+        case .loaded(let items):
+            if issue == nil { pendingCleanup = items }
+        case .corrupt(let message):
+            issue = issue ?? "Файл cleanup повреждён: \(message)"
+        case .ioError(let message):
+            issue = issue ?? "Файл cleanup недоступен: \(message)"
+        }
+        pendingLoadIssue = issue
     }
 
     struct Outcome: Sendable {
@@ -96,9 +129,17 @@ final class ChainDeployer {
     func deploy(_ chain: ChainConfig, proxyURL: String?, removeProxy: Bool = false, knownServers: [ServerConfig] = []) async -> Outcome? {
         guard !isRunning else { return nil }
         isRunning = true
-        lastError = nil
+        refreshJournalHealth()
+        lastError = pendingLoadIssue.map { $0 + ". Автоочистка ключей в этой установке пропущена." }
         log = []
         defer { isRunning = false }
+
+        // Steps of the journal are keyed by server name; two servers with one name would mix their operation IDs.
+        let names = ((chain.ingress.map { [$0] } ?? []) + chain.egress).map(\.server.name)
+        if let duplicate = Dictionary(grouping: names, by: { $0 }).first(where: { $0.value.count > 1 })?.key {
+            lastError = DeployError.duplicateServerName(duplicate).localizedDescription
+            return nil
+        }
 
         store.prune()
         current = DeployOperation(
@@ -128,7 +169,7 @@ final class ChainDeployer {
             return nil
         }
 
-        let client = RulesdClient(pool: pool)
+        let client = RulesdClient(pool: pool, intents: intents)
         var outcome = Outcome()
         do {
             guard let ingress = chain.ingress else { throw DeployError.noIngress }
@@ -232,7 +273,12 @@ final class ChainDeployer {
 
             // Egress nodes removed from the chain. mihomo learns about a new link only from the `apply` above, so the
             // check for another live route comes after it. Until the check passes the old link keeps working.
-            if !extras.isEmpty {
+            if !extras.isEmpty, let issue = pendingLoadIssue {
+                // Removing a link needs the cleanup journal (the key on the old node must not be forgotten).
+                // Without a trustworthy journal the old links stay; everything else is applied.
+                append(ingress.server.name, "Убрать старые связи", status: .skipped, detail: "пропущено: \(issue)")
+                try persist()
+            } else if !extras.isEmpty {
                 _ = try await step(ingress.server.name, "Проверить оставшийся маршрут", summary: { "работает " + $0 }) {
                     try await self.waitForLiveLink(wanted, client: client, on: ingress.server)
                 }
@@ -245,9 +291,11 @@ final class ChainDeployer {
                 }
                 try await applyNode(ingress, client: client)
             }
-            try await revokePendingKeys(client: client, servers: knownServers, wanted: chain.egress.compactMap { node in
-                outcome.linkNames[node.id].map { LinkRemoval.Target(linkName: $0, host: node.server.host, port: node.server.port) }
-            })
+            if pendingLoadIssue == nil {
+                try await revokePendingKeys(client: client, servers: knownServers, wanted: chain.egress.compactMap { node in
+                    outcome.linkNames[node.id].map { LinkRemoval.Target(linkName: $0, host: node.server.host, port: node.server.port) }
+                })
+            }
             do {
                 try persist(.succeeded)
             } catch {
@@ -360,40 +408,75 @@ final class ChainDeployer {
 
     /// Called on launch: an interrupted deploy is compared with the servers. It is not resumed automatically.
     func reconcile(_ chain: ChainConfig) async {
+        let client = RulesdClient(pool: pool, intents: intents)
         guard var record = operation, record.chainID == chain.id,
-              record.status == .interrupted || record.status == .unknown else { return }
-        let client = RulesdClient(pool: pool)
+              record.status == .interrupted || record.status == .unknown else {
+            await resolveLeftoverIntents(chain, client: client)
+            return
+        }
         var parts: [String] = []
         let nodes = (chain.ingress.map { [$0] } ?? []) + chain.egress
         let planned = record.plannedNodes.isEmpty ? record.plannedServers.map { name in
             DeployOperation.PlannedNode(nodeID: UUID(), serverID: UUID(), serverName: name, host: "", port: 0)
         } : record.plannedNodes
 
+        var unresolved = 0
         for item in planned {
             let label = item.serverName
             guard let node = resolveNode(item, in: nodes) else {
-                parts.append("\(label): узел не найден (возможна смена плана)")
+                parts.append("\(label): узел не найден (возможна смена плана); его шаги остаются непроверенными")
+                unresolved += record.steps.filter { $0.server == label && $0.state == .unknown }.count
                 continue
             }
 
             if !item.host.isEmpty && item.port > 0 && (item.host != node.server.host || item.port != node.server.port) {
-                parts.append("\(label): конфликт идентичности (ожидался \(item.host):\(item.port), сейчас \(node.server.host):\(node.server.port))")
+                parts.append("\(label): конфликт идентичности (ожидался \(item.host):\(item.port), сейчас \(node.server.host):\(node.server.port)); шаги не проверялись")
+                unresolved += record.steps.filter { $0.server == label }.count
                 continue
             }
 
             var checks: [String] = []
-            let stepOperationIDs = Set(
-                record.steps
-                    .filter { $0.server == label }
-                    .compactMap(\.remoteOperationID)
-            )
-
-            for operationID in stepOperationIDs.sorted() {
-                if let status = try? await client.operation(operationID, on: node.server).operation {
-                    checks.append(operationSummary(status, id: operationID))
-                } else {
-                    checks.append("operation \(operationID): неизвестно")
+            // Each step with a server-side ID gets its own verified state; the journal keeps it.
+            for index in record.steps.indices where record.steps[index].server == label {
+                guard let operationID = record.steps[index].remoteOperationID else { continue }
+                guard let status = try? await client.operation(operationID, on: node.server).operation else {
+                    checks.append("operation \(operationID): сервер не ответил")
+                    unresolved += 1
+                    continue
                 }
+                checks.append(operationSummary(status, id: operationID))
+                switch status.outcome {
+                case .committed where status.finished:
+                    record.steps[index].state = .done
+                    record.steps[index].detail = "подтверждено сверкой"
+                case .rolledBack where status.finished:
+                    record.steps[index].state = .failed
+                    record.steps[index].detail = "откат на сервере (\(status.phase))"
+                case .recoveryRequired:
+                    record.steps[index].state = .failed
+                    record.steps[index].detail = "нужно ручное восстановление (docs/RECOVERY.md)"
+                default:
+                    record.steps[index].state = .unknown
+                    unresolved += 1
+                }
+            }
+            // Steps without a server-side ID (uploads, link add, secrets) cannot be proven from here.
+            unresolved += record.steps.filter { $0.server == label && $0.remoteOperationID == nil && $0.state == .unknown }.count
+
+            // Mutations this app started earlier whose answer never came back.
+            switch client.intents.load() {
+            case .loaded(let intents):
+                for intent in intents where intent.serverID == node.server.id {
+                    if let text = await client.resolvePending(intent, on: node.server) {
+                        checks.append(text)
+                    } else {
+                        checks.append("\(intent.kind) \(intent.id): исход неизвестен")
+                        unresolved += 1
+                    }
+                }
+            case .unreadable(let why):
+                checks.append("список операций с неизвестным исходом не читается: \(why)")
+                unresolved += 1
             }
 
             if let status = try? await client.status(on: node.server) {
@@ -403,7 +486,11 @@ final class ChainDeployer {
             }
             parts.append("\(label): " + checks.joined(separator: ", "))
         }
-        record.reconcileNote = "Сверка: " + parts.joined(separator: "; ") + "."
+        let verdict = unresolved == 0
+            ? "Все шаги с серверным ID сверены; повторная установка безопасна."
+            : "Непроверенных шагов: \(unresolved). Повторная установка допустима (шаги идемпотентны), но результат прежней остаётся неизвестным."
+        record.reconcileNote = "Сверка: " + parts.joined(separator: "; ") + ". " + verdict
+        guard !isRunning, operation?.id == record.id else { return } // a new deploy started meanwhile
         do {
             try store.save(record)
             operation = record
@@ -412,10 +499,33 @@ final class ChainDeployer {
         }
     }
 
+    /// Outcomes lost outside an interrupted deploy: a timed-out apply of a failed deploy, or one from the rules editor.
+    private func resolveLeftoverIntents(_ chain: ChainConfig, client: RulesdClient) async {
+        var parts: [String] = []
+        switch client.intents.load() {
+        case .unreadable(let why):
+            parts.append("список не читается: \(why)")
+        case .loaded(let intents):
+            for intent in intents {
+                guard let node = chain.nodes.first(where: { $0.server.id == intent.serverID }) else { continue }
+                let text = await client.resolvePending(intent, on: node.server)
+                    ?? "\(intent.kind) \(intent.id): исход по-прежнему неизвестен"
+                parts.append("\(node.server.name): \(text)")
+            }
+        }
+        guard !parts.isEmpty, !isRunning else { return }
+        let note = "Операции с потерянным ответом: " + parts.joined(separator: "; ") + "."
+        lastError = [lastError, note].compactMap { $0 }.joined(separator: " ")
+    }
+
+    /// Identity first; the display name only for journals written before identities were recorded, and only
+    /// when it is unambiguous.
     private func resolveNode(_ planned: DeployOperation.PlannedNode, in nodes: [ChainConfig.Node]) -> ChainConfig.Node? {
         if let byNodeID = nodes.first(where: { $0.id == planned.nodeID }) { return byNodeID }
         if let byServerID = nodes.first(where: { $0.server.id == planned.serverID }) { return byServerID }
-        return nodes.first(where: { $0.server.name == planned.serverName })
+        guard planned.host.isEmpty else { return nil } // a modern journal whose node is gone
+        let byName = nodes.filter { $0.server.name == planned.serverName }
+        return byName.count == 1 ? byName[0] : nil
     }
 
     private func operationSummary(_ status: OperationStatus, id: String) -> String {
@@ -631,6 +741,7 @@ enum DeployError: LocalizedError {
     case serverUnknown
     case proxyInUse(String)
     case linkNameConflict(name: String, expected: String, existing: String)
+    case duplicateServerName(String)
     case cleanupJournalUnavailable(String)
 
     var errorDescription: String? {
@@ -645,6 +756,8 @@ enum DeployError: LocalizedError {
         case .linkNameConflict(let name, let expected, let existing):
             "Имя связи \(name) уже занято другим узлом (\(existing), ожидался \(expected)). " +
             "Это конфликт идентичности: откройте мастер цепочки, пересохраните и повторите установку."
+        case .duplicateServerName(let name):
+            "В цепочке два сервера с именем «\(name)». Журнал установки различает серверы по имени: переименуйте один из них."
         case .cleanupJournalUnavailable(let detail):
             "Автоочистка временно отключена: локальный журнал cleanup не читается. " +
             "Проверьте файл pending-cleanup.json вручную и повторите установку. Детали: \(detail)"

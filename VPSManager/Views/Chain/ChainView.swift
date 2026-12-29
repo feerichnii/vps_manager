@@ -59,7 +59,7 @@ struct ChainView: View {
                     }
                 }
                 .sheet(isPresented: $showWizard) {
-                    ChainWizard(chain: chain) { _ in deploy() }
+                    ChainWizard(chain: chain, onProxyFailure: proxyFailed) { _ in deploy() }
                 }
                 .confirmationDialog(
                     "Удалить серверную часть со всех узлов?",
@@ -92,7 +92,7 @@ struct ChainView: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .navigationTitle("Цепочка")
                 .sheet(isPresented: $showWizard) {
-                    ChainWizard(chain: nil) { _ in deploy() }
+                    ChainWizard(chain: nil, onProxyFailure: proxyFailed) { _ in deploy() }
                 }
             }
         }
@@ -362,6 +362,15 @@ struct ChainView: View {
     }
 
     // MARK: Actions
+
+    private func proxyFailed(_ message: String) {
+        showWizard = false
+        // An alert raised while the sheet is closing may be dropped.
+        Task {
+            try? await Task.sleep(for: .milliseconds(500))
+            error = message
+        }
+    }
 
     private func deploy() {
         guard let config = services.currentChain() else { return }

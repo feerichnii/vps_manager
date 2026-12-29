@@ -27,13 +27,14 @@ type installEnv struct {
 }
 
 var installController struct {
-	once  sync.Once
-	start error
-	mu    sync.RWMutex
-	socks int
+	once   sync.Once
+	start  error
+	mu     sync.RWMutex
+	socks  int
+	config string
 }
 
-func ensureInstallController(t *testing.T, socksPort int) {
+func ensureInstallController(t *testing.T, socksPort int, configPath string) {
 	t.Helper()
 	installController.once.Do(func() {
 		ln, err := net.Listen("tcp", "127.0.0.1:9090")
@@ -44,15 +45,15 @@ func ensureInstallController(t *testing.T, socksPort int) {
 		go func() {
 			_ = http.Serve(ln, http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 				installController.mu.RLock()
-				socks := installController.socks
+				socks, config := installController.socks, installController.config
 				installController.mu.RUnlock()
 				switch req.URL.Path {
 				case "/configs":
 					fmt.Fprintf(w, `{"port":0,"socks-port":%d,"mixed-port":0}`, socks)
-				case "/proxies":
-					fmt.Fprint(w, `{"proxies":{}}`)
 				default:
-					http.NotFound(w, req)
+					if !readinesstest.ServeLoadedSet(w, req, config) {
+						http.NotFound(w, req)
+					}
 				}
 			}))
 		}()
@@ -61,7 +62,7 @@ func ensureInstallController(t *testing.T, socksPort int) {
 		t.Fatal(installController.start)
 	}
 	installController.mu.Lock()
-	installController.socks = socksPort
+	installController.socks, installController.config = socksPort, configPath
 	installController.mu.Unlock()
 }
 
@@ -76,8 +77,8 @@ func newInstallEnv(t *testing.T) *installEnv {
 	state := t.TempDir()
 	root := t.TempDir()
 	p := paths.Paths{Root: root}
-	readinesstest.Start(t, p.Proc(), ln, "test-controller-secret")
-	ensureInstallController(t, ln.Addr().(*net.TCPAddr).Port)
+	readinesstest.Start(t, p.Proc(), ln, "test-controller-secret").ConfigPath = p.Mihomo()
+	ensureInstallController(t, ln.Addr().(*net.TCPAddr).Port, p.Mihomo())
 	fakeBin(t, "systemctl", fmt.Sprintf(`S=%s
 for a; do U=$a; done
 if [ "$1" = show ]; then
@@ -86,14 +87,14 @@ if [ "$1" = show ]; then
 fi
 echo "$@" >> $S/log
 case "$1" in
-  is-enabled) if [ -f $S/enabled.$U ]; then echo enabled; exit 0; else echo disabled; exit 1; fi;;
+  is-enabled) if [ -f $S/fail.is-enabled ]; then echo "Failed to connect to bus" >&2; exit 1; fi; if [ -f $S/real-systemd ] && [ ! -f %s ]; then echo not-found; exit 4; fi; if [ -f $S/enabled.$U ]; then echo enabled; exit 0; else echo disabled; exit 1; fi;;
   is-active) if [ -f $S/active.$U ]; then echo active; exit 0; else echo inactive; exit 3; fi;;
-  enable) touch $S/enabled.$U $S/active.$U;;
-  disable) rm -f $S/enabled.$U $S/active.$U;;
+  enable) if [ -f $S/fail.enable ]; then exit 1; fi; touch $S/enabled.$U; case "$*" in *--now*) touch $S/active.$U;; esac;;
+  disable) if [ -f $S/real-systemd ] && [ ! -f %s ]; then echo "Unit file does not exist" >&2; exit 1; fi; rm -f $S/enabled.$U $S/active.$U;;
   stop) rm -f $S/active.$U;;
   restart) if [ -f $S/fail.restart ]; then exit 1; fi; touch $S/active.$U;;
 esac
-exit 0`, state, readinesstest.MainPID))
+exit 0`, state, readinesstest.MainPID, filepath.Join(p.Systemd(), paths.MihomoUnit), filepath.Join(p.Systemd(), paths.MihomoUnit)))
 	fakeBin(t, "id", fmt.Sprintf(`[ -f %s/user.$2 ]`, state))
 	fakeBin(t, "useradd", fmt.Sprintf(`for a; do U=$a; done; echo "$@" >> %s/useradd; touch %s/user.$U`, state, state))
 	fakeBin(t, "usermod", fmt.Sprintf(`echo "$@" >> %s/usermod`, state))
@@ -449,5 +450,63 @@ func TestDoctorAfterInstall(t *testing.T) {
 	_, out = run(t, e.root, "doctor")
 	if !strings.Contains(out, `"ok": false`) {
 		t.Fatalf("служба остановлена, а doctor ok:\n%s", out)
+	}
+}
+
+// F02: та же версия с другими байтами не перезаписывает установленный релиз.
+func TestInstallSameVersionDifferentBytesGetsOwnReleaseDir(t *testing.T) {
+	e := newInstallEnv(t)
+	p := paths.Paths{Root: e.root}
+	first := makeRelease(t, 1, "v1.19.2", true)
+	if code, out := run(t, e.root, "install", "--role", "ingress", "--release-dir", first, "--socks-port", fmt.Sprint(e.port)); code != 0 {
+		t.Fatal(out)
+	}
+	firstDir, _ := os.Readlink(p.Current())
+	firstBytes, _ := os.ReadFile(filepath.Join(firstDir, "mihomo"))
+
+	second := makeRelease(t, 1, "v1.19.2", true)
+	writeFile(t, filepath.Join(second, "mihomo"), "#!/bin/sh\n# other build\necho v1.19.2\n", 0o755)
+	if code, out := run(t, e.root, "install", "--role", "ingress", "--release-dir", second); code != 0 {
+		t.Fatal(out)
+	}
+	secondDir, _ := os.Readlink(p.Current())
+	if secondDir == firstDir {
+		t.Fatalf("current остался на %s: прежний релиз перезаписан", firstDir)
+	}
+	if now, _ := os.ReadFile(filepath.Join(firstDir, "mihomo")); string(now) != string(firstBytes) {
+		t.Fatal("байты прежнего релиза изменены")
+	}
+}
+
+// F02: отказ enable после успешного apply возвращает службу в прежнее состояние (не работала — остановлена).
+func TestInstallEnableFailureRestoresRuntimeState(t *testing.T) {
+	e := newInstallEnv(t)
+	p := paths.Paths{Root: e.root}
+	writeFile(t, filepath.Join(e.state, "fail.enable"), "1\n", 0o644)
+	// Как настоящий systemd: отсутствующий юнит — not-found, выключить его нельзя.
+	writeFile(t, filepath.Join(e.state, "real-systemd"), "1\n", 0o644)
+	code, out := run(t, e.root, "install", "--role", "ingress", "--release-dir", makeRelease(t, 1, "v1.19.2", true), "--socks-port", fmt.Sprint(e.port))
+	if code == 0 {
+		t.Fatal("ожидалась ошибка")
+	}
+	if c := decodeError(t, out)["code"]; c != "internal" {
+		t.Fatalf("код %v: %s", c, out)
+	}
+	if _, err := os.Stat(filepath.Join(e.state, "active."+paths.MihomoUnit)); err == nil {
+		t.Fatal("служба оставлена запущенной, хотя до install не работала")
+	}
+	for _, path := range []string{p.Node(), p.Current(), p.Mihomo()} {
+		if _, err := os.Lstat(path); !os.IsNotExist(err) {
+			t.Fatalf("%s должен быть откатан", path)
+		}
+	}
+}
+
+func TestCaptureFileRecordsOwner(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "f")
+	writeFile(t, path, "x", 0o640)
+	sf, err := captureFile(path)
+	if err != nil || !sf.hasOwner || sf.uid != os.Getuid() {
+		t.Fatalf("%+v %v", sf, err)
 	}
 }

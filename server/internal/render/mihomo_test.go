@@ -216,8 +216,15 @@ func TestRuntimeOfRenderedConfig(t *testing.T) {
 		t.Fatal(err)
 	}
 	rt, err := RuntimeOf(out)
-	if err != nil || rt != (Runtime{SocksPort: 21080, ControllerPort: 29090, Secret: "s3cret"}) {
+	if err != nil || rt.SocksPort != 21080 || rt.ControllerPort != 29090 || rt.Secret != "s3cret" {
 		t.Fatalf("%+v %v", rt, err)
+	}
+	if rt.RuleCount == 0 {
+		t.Fatalf("правила не прочитаны: %+v", rt)
+	}
+	spec := rt.Spec()
+	if spec.ExpectedRules != rt.RuleCount || len(spec.ExpectedProxies) != len(rt.Proxies) {
+		t.Fatalf("spec: %+v", spec)
 	}
 	if rt, err := RuntimeOf([]byte("mixed-port: 7890\n")); err != nil || rt.SocksPort != 7890 || rt.ControllerPort != 0 {
 		t.Fatalf("mixed-port: %+v %v", rt, err)

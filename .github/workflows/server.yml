@@ -54,7 +54,7 @@ jobs:
         if: matrix.goarch == 'amd64'
         run: ./rulesd_linux_amd64 version --json --root "$(mktemp -d)"
 
-  server-e2e:
+  server-smoke-real-mihomo:
     runs-on: ubuntu-latest
     needs: test
     steps:
@@ -64,17 +64,20 @@ jobs:
           go-version-file: server/go.mod
       - name: sshd для интеграционного теста
         run: command -v /usr/sbin/sshd >/dev/null || sudo apt-get install -y openssh-server
-      - name: real mihomo e2e
+      - name: real mihomo smoke (mihomo -t этой версии; systemd и readiness поддельные)
         run: |
           curl -fsSL -o /tmp/mihomo.gz https://github.com/MetaCubeX/mihomo/releases/download/v1.19.34/mihomo-linux-amd64-compatible-v1.19.34.gz
           echo "2763f5b414527f7baf6dc57e3f82f3ab561eedf34bfd7c2f2cde1f7e592efe06  /tmp/mihomo.gz" | sha256sum -c -
           gzip -dc /tmp/mihomo.gz > /tmp/mihomo
           chmod +x /tmp/mihomo
-          REAL_MIHOMO_BIN=/tmp/mihomo go test -count=1 ./internal/cli -run TestInstallApplyWithRealMihomo
+          REAL_MIHOMO_BIN=/tmp/mihomo go test -count=1 -v ./internal/cli -run TestInstallApplySmokeWithRealMihomo
 
   manifest:
     runs-on: ubuntu-latest
     needs: build
+    defaults:
+      run:
+        working-directory: .
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v7

@@ -232,6 +232,103 @@ final class StorageBootstrapTests: XCTestCase {
         let names = try fm.contentsOfDirectory(atPath: locations.directory.path)
         XCTAssertFalse(names.contains { $0.hasPrefix("VPSManager.store.broken-") }, "\(names)")
     }
+
+    private func writeSwapManifest(tag: String) throws {
+        let manifest = StorageBootstrap.SwapManifest(
+            tag: tag, source: "/backup.store", counts: .init(servers: 2, keys: 1, chains: 1, nodes: 2), startedAt: .now
+        )
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        try encoder.encode(manifest).write(to: locations.swapManifest)
+    }
+
+    /// F06: crash after the old store was moved aside and before the candidate was renamed → finished on launch.
+    func testInterruptedSwapWithCandidateIsFinishedOnNextLaunch() throws {
+        let fixture = try makeLegacyStore()
+        defer { withExtendedLifetime(fixture) {} }
+        XCTAssertEqual(bootstrap.prepare(), .migrated(.init(servers: 2, keys: 1, chains: 1, nodes: 2)))
+        // Simulate the crash point: validated candidate in place, old store moved aside, manifest written.
+        try fm.moveItem(at: locations.store, to: locations.temporary)
+        try Data("old".utf8).write(to: URL(fileURLWithPath: locations.store.path + ".broken-tag1"))
+        try writeSwapManifest(tag: "tag1")
+
+        XCTAssertEqual(bootstrap.prepare(), .migrated(.init(servers: 2, keys: 1, chains: 1, nodes: 2)))
+        XCTAssertEqual(try openMigrated().fetchCount(FetchDescriptor<Server>()), 2)
+        XCTAssertFalse(fm.fileExists(atPath: locations.swapManifest.path))
+        XCTAssertTrue(leftovers.isEmpty, "\(leftovers)")
+    }
+
+    /// Crash after the store moved but before its -wal did: the old -wal must not end up next to the new store.
+    func testInterruptedSwapMovesLeftoverSidecarsAside() throws {
+        let fixture = try makeLegacyStore()
+        defer { withExtendedLifetime(fixture) {} }
+        XCTAssertEqual(bootstrap.prepare(), .migrated(.init(servers: 2, keys: 1, chains: 1, nodes: 2)))
+        try fm.moveItem(at: locations.store, to: locations.temporary)
+        try Data("old".utf8).write(to: URL(fileURLWithPath: locations.store.path + ".broken-tag4"))
+        try Data("old-wal".utf8).write(to: URL(fileURLWithPath: locations.store.path + "-wal"))
+        try writeSwapManifest(tag: "tag4")
+
+        XCTAssertEqual(bootstrap.prepare(), .migrated(.init(servers: 2, keys: 1, chains: 1, nodes: 2)))
+        XCTAssertFalse(fm.fileExists(atPath: locations.store.path + "-wal"))
+        XCTAssertEqual(try Data(contentsOf: URL(fileURLWithPath: locations.store.path + ".broken-tag4-wal")), Data("old-wal".utf8))
+        XCTAssertEqual(try openMigrated().fetchCount(FetchDescriptor<Server>()), 2)
+    }
+
+    /// F06: crash with the candidate lost → the old files come back; never a silent empty store.
+    func testInterruptedSwapWithoutCandidateRestoresTheOldStore() throws {
+        let fixture = try makeLegacyStore()
+        defer { withExtendedLifetime(fixture) {} }
+        XCTAssertEqual(bootstrap.prepare(), .migrated(.init(servers: 2, keys: 1, chains: 1, nodes: 2)))
+        let before = try digest(locations.store)
+        try fm.moveItem(at: locations.store, to: URL(fileURLWithPath: locations.store.path + ".broken-tag2"))
+        try writeSwapManifest(tag: "tag2")
+
+        XCTAssertEqual(bootstrap.prepare(), .existing)
+        XCTAssertEqual(try digest(locations.store), before)
+        XCTAssertFalse(fm.fileExists(atPath: locations.swapManifest.path))
+    }
+
+    /// F06: nothing left at all is reported, not papered over with a fresh store.
+    func testInterruptedSwapWithNothingLeftFails() throws {
+        try fm.createDirectory(at: locations.directory, withIntermediateDirectories: true)
+        try writeSwapManifest(tag: "tag3")
+        guard case .failed(let reason) = bootstrap.prepare() else { return XCTFail("must not create a fresh store") }
+        XCTAssertTrue(reason.contains("tag3"), reason)
+        XCTAssertFalse(fm.fileExists(atPath: locations.store.path))
+        // The advice is to restore from a backup, so that must still be possible.
+        let fixture = try makeLegacyStore()
+        defer { withExtendedLifetime(fixture) {} }
+        XCTAssertEqual(bootstrap.importBackup(from: locations.legacy), .migrated(.init(servers: 2, keys: 1, chains: 1, nodes: 2)))
+    }
+
+    /// F06: a second live instance does not get to touch the data directory.
+    func testLockHeldByALiveProcessBlocksBootstrap() throws {
+        try fm.createDirectory(at: locations.directory, withIntermediateDirectories: true)
+        let other = Process()
+        other.executableURL = URL(fileURLWithPath: "/bin/sleep")
+        other.arguments = ["30"]
+        try other.run()
+        defer { other.terminate() }
+        try "\(other.processIdentifier)\n".write(to: locations.lock, atomically: true, encoding: .utf8)
+        guard case .failed(let reason) = bootstrap.prepare() else { return XCTFail("expected a failure") }
+        XCTAssertTrue(reason.contains("другой экземпляр"), reason)
+
+        // A lock of a dead process is taken over.
+        try "999999\n".write(to: locations.lock, atomically: true, encoding: .utf8)
+        XCTAssertEqual(bootstrap.prepare(), .fresh)
+        XCTAssertFalse(fm.fileExists(atPath: locations.lock.path), "the lock is released")
+    }
+
+    /// F06: an alias of the active store is recognised as the active store.
+    func testImportBackupRejectsSymlinkToCurrentStore() throws {
+        let fixture = try makeLegacyStore()
+        defer { withExtendedLifetime(fixture) {} }
+        XCTAssertEqual(bootstrap.prepare(), .migrated(.init(servers: 2, keys: 1, chains: 1, nodes: 2)))
+        let alias = root.appendingPathComponent("alias.store")
+        try fm.createSymbolicLink(at: alias, withDestinationURL: locations.store)
+        guard case .failed(let reason) = bootstrap.importBackup(from: alias) else { return XCTFail("alias must be rejected") }
+        XCTAssertTrue(reason.contains("текущий файл"), reason)
+    }
 }
 
 private extension JSONDecoder {

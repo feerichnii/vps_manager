@@ -11,6 +11,9 @@ struct ChainWizard: View {
 
     /// nil — create a new chain.
     let chain: Chain?
+    /// The chain is saved but its proxy is not. Reported by the parent: the sheet that created the chain goes away
+    /// with the empty state, and a deploy must not start without the proxy the user asked for.
+    var onProxyFailure: (String) -> Void = { _ in }
     let onSaved: (Chain) -> Void
 
     @State private var name = "Основная"
@@ -23,21 +26,6 @@ struct ChainWizard: View {
     @State private var portText = "1080"
     @State private var autoStart = true
     @State private var error: String?
-
-    private struct NodeSnapshot {
-        var serverID: UUID
-        var role: ChainRole
-        var order: Int
-        var linkName: String?
-        var expectedEgressIP: String?
-    }
-
-    private struct ChainSnapshot {
-        var name: String
-        var localSocksPort: Int
-        var tunnelAutoStart: Bool
-        var nodes: [NodeSnapshot]
-    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -246,83 +234,70 @@ struct ChainWizard: View {
         guard let ingressID, let localPort else { return }
         let creating = chain == nil
         let target = chain ?? Chain(name: name)
-        let existing = (try? context.fetch(FetchDescriptor<ChainNode>()))?.filter { $0.chainID == target.id } ?? []
-        let snapshot = ChainSnapshot(
-            name: target.name,
-            localSocksPort: target.localSocksPort,
-            tunnelAutoStart: target.tunnelAutoStart,
-            nodes: existing.map {
-                NodeSnapshot(
-                    serverID: $0.serverID, role: $0.role, order: $0.order, linkName: $0.linkName,
-                    expectedEgressIP: $0.expectedEgressIP
-                )
-            }
-        )
+        let existing: [ChainNode]
+        do {
+            existing = try context.fetch(FetchDescriptor<ChainNode>()).filter { $0.chainID == target.id }
+        } catch {
+            self.error = "Не удалось прочитать узлы цепочки, ничего не сохранено: \(describe(error))"
+            return
+        }
 
         target.name = name.trimmingCharacters(in: .whitespaces)
         target.localSocksPort = localPort
         target.tunnelAutoStart = autoStart
-
         if creating { context.insert(target) }
-        // Keep link names stable for egress nodes that stay in the chain: the ingress already has units for them.
-        var linkNames: [UUID: String] = [:]
-        for node in existing where node.role == .egress { linkNames[node.serverID] = node.linkName }
-        for node in existing { context.delete(node) }
 
-        context.insert(ChainNode(chainID: target.id, serverID: ingressID, role: .ingress))
+        // Nodes that stay keep their records and UUIDs (journals and cleanup refer to them); only the
+        // ones that left are deleted and only new ones are inserted.
+        var byServer: [UUID: ChainNode] = [:]
+        for node in existing { byServer[node.serverID] = node }
+        var kept: [ChainNode] = []
+
+        let ingress = byServer[ingressID].flatMap { $0.role == .ingress ? $0 : nil }
+            ?? ChainNode(chainID: target.id, serverID: ingressID, role: .ingress)
+        if ingress.modelContext == nil { context.insert(ingress) }
+        ingress.order = 0
+        kept.append(ingress)
+
         var used: Set<String> = []
         for (index, serverID) in egressIDs.enumerated() {
-            let preserved = linkNames[serverID].flatMap { name in
-                LinkIdentity.isValid(name) && !used.contains(name) ? name : nil
-            }
+            let node = byServer[serverID].flatMap { $0.role == .egress ? $0 : nil }
+                ?? ChainNode(chainID: target.id, serverID: serverID, role: .egress, order: index)
+            if node.modelContext == nil { context.insert(node) }
+            // Link names stay stable for egress nodes that remain: the ingress already has units for them.
+            let preserved = node.linkName.flatMap { LinkIdentity.isValid($0) && !used.contains($0) ? $0 : nil }
             let link = preserved ?? LinkIdentity.allocate(serverID: serverID, used: &used)
             used.insert(link)
-            let node = ChainNode(chainID: target.id, serverID: serverID, role: .egress, order: index, linkName: link)
+            node.linkName = link
+            node.order = index
             let expected = expectedIPs[serverID]?.trimmingCharacters(in: .whitespaces) ?? ""
             node.expectedEgressIP = expected.isEmpty ? nil : expected
-            context.insert(node)
+            kept.append(node)
+        }
+        for node in existing where !kept.contains(where: { $0 === node }) {
+            context.delete(node)
         }
         do {
             try context.save()
         } catch {
-            self.error = describe(error)
+            context.rollback()
+            self.error = "Цепочка не сохранена: \(describe(error))"
             return
         }
 
+        // The proxy lives only in the Keychain, the chain only in the store: two independent writes. A failed
+        // proxy write keeps the saved chain and the previous proxy, and does not start the deploy.
         do {
             try services.proxySecrets.apply(proxyEdit, for: target.id)
         } catch {
-            restoreSnapshot(snapshot, to: target, creating: creating)
-            self.error = "Не удалось изменить прокси в связке ключей: \(describe(error)). Изменения цепочки отменены."
+            services.chainDidChange()
+            onProxyFailure("Цепочка сохранена, но прокси в связке ключей не изменён: \(describe(error)). Установка не запущена. Откройте «Изменить цепочку» и повторите.")
+            dismiss()
             return
         }
 
         services.chainDidChange()
         onSaved(target)
         dismiss()
-    }
-
-    private func restoreSnapshot(_ snapshot: ChainSnapshot, to target: Chain, creating: Bool) {
-        if creating {
-            let created = (try? context.fetch(FetchDescriptor<ChainNode>()))?.filter { $0.chainID == target.id } ?? []
-            for node in created { context.delete(node) }
-            context.delete(target)
-            try? context.save()
-            return
-        }
-
-        target.name = snapshot.name
-        target.localSocksPort = snapshot.localSocksPort
-        target.tunnelAutoStart = snapshot.tunnelAutoStart
-        let current = (try? context.fetch(FetchDescriptor<ChainNode>()))?.filter { $0.chainID == target.id } ?? []
-        for node in current { context.delete(node) }
-        for item in snapshot.nodes {
-            let node = ChainNode(
-                chainID: target.id, serverID: item.serverID, role: item.role, order: item.order, linkName: item.linkName
-            )
-            node.expectedEgressIP = item.expectedEgressIP
-            context.insert(node)
-        }
-        try? context.save()
     }
 }

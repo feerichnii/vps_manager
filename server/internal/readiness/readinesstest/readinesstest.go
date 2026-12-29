@@ -3,6 +3,7 @@
 package readinesstest
 
 import (
+	"encoding/json"
 	"fmt"
 	"io"
 	"net"
@@ -12,8 +13,11 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"sync"
 	"testing"
+
+	"gopkg.in/yaml.v3"
 )
 
 // MainPID — pid «mihomo», который сообщает поддельный systemctl.
@@ -31,6 +35,87 @@ type Runtime struct {
 	silent     bool // порт принимает соединения, но SOCKS не отвечает
 	loadedPort int  // socks-port, который сообщает controller
 	secret     string
+	// ConfigPath — конфиг, который «загружен»: /proxies и /rules отвечают по нему. Пусто — по
+	// loadedProxies/loadedRules; если и их нет, /proxies пуст и /rules отсутствует (старый mihomo).
+	ConfigPath    string
+	loadedProxies []string
+	loadedRules   int
+	loadedSet     bool
+}
+
+// SetLoadedSet: controller сообщает другой набор выходов и правил (загружен не тот конфиг).
+func (r *Runtime) SetLoadedSet(proxies []string, rules int) {
+	r.mu.Lock()
+	r.loadedProxies, r.loadedRules, r.loadedSet = proxies, rules, true
+	r.mu.Unlock()
+}
+
+func (r *Runtime) loaded() (proxies []string, rules int, ok bool) {
+	r.mu.Lock()
+	path, set, lp, lr := r.ConfigPath, r.loadedSet, r.loadedProxies, r.loadedRules
+	r.mu.Unlock()
+	if set {
+		return lp, lr, true
+	}
+	return LoadedSet(path)
+}
+
+// ServeLoadedSet отвечает на /proxies и /rules по конфигу path, как настоящий controller.
+// Нет конфига — /proxies пуст, /rules — 404 (так отвечал бы mihomo без правил API).
+func ServeLoadedSet(w http.ResponseWriter, req *http.Request, path string) bool {
+	proxies, rules, ok := LoadedSet(path)
+	switch req.URL.Path {
+	case "/proxies":
+		items := make([]string, 0, len(proxies))
+		for _, name := range proxies {
+			b, _ := json.Marshal(name)
+			items = append(items, string(b)+`:{"type":"Direct","history":[]}`)
+		}
+		fmt.Fprintf(w, `{"proxies":{%s}}`, strings.Join(items, ","))
+	case "/rules":
+		if !ok {
+			http.NotFound(w, req)
+			return true
+		}
+		items := make([]string, rules)
+		for i := range items {
+			items[i] = `{"type":"Match","payload":"","proxy":"x"}`
+		}
+		fmt.Fprintf(w, `{"rules":[%s]}`, strings.Join(items, ","))
+	default:
+		return false
+	}
+	return true
+}
+
+// LoadedSet читает имена выходов/групп и число правил из конфига mihomo.
+func LoadedSet(path string) (proxies []string, rules int, ok bool) {
+	if path == "" {
+		return nil, 0, false
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, 0, false
+	}
+	var c struct {
+		Proxies []struct {
+			Name string `yaml:"name"`
+		} `yaml:"proxies"`
+		Groups []struct {
+			Name string `yaml:"name"`
+		} `yaml:"proxy-groups"`
+		Rules []string `yaml:"rules"`
+	}
+	if err := yaml.Unmarshal(data, &c); err != nil {
+		return nil, 0, false
+	}
+	for _, p := range c.Proxies {
+		proxies = append(proxies, p.Name)
+	}
+	for _, g := range c.Groups {
+		proxies = append(proxies, g.Name)
+	}
+	return proxies, len(c.Rules), true
 }
 
 // Start: ln — SOCKS-порт (закрыть его = mihomo упал), procRoot — корень поддельного /proc.
@@ -132,8 +217,28 @@ func (r *Runtime) controller(w http.ResponseWriter, req *http.Request) {
 	switch req.URL.Path {
 	case "/configs":
 		fmt.Fprintf(w, `{"port":0,"socks-port":%d,"mixed-port":0}`, loaded)
-	case "/proxies":
-		fmt.Fprint(w, `{"proxies":{}}`)
+	case "/proxies", "/rules":
+		r.mu.Lock()
+		set, lp, lr := r.loadedSet, r.loadedProxies, r.loadedRules
+		r.mu.Unlock()
+		if !set {
+			ServeLoadedSet(w, req, r.ConfigPath)
+			return
+		}
+		if req.URL.Path == "/rules" {
+			items := make([]string, lr)
+			for i := range items {
+				items[i] = `{"type":"Match","payload":"","proxy":"x"}`
+			}
+			fmt.Fprintf(w, `{"rules":[%s]}`, strings.Join(items, ","))
+			return
+		}
+		items := make([]string, 0, len(lp))
+		for _, name := range lp {
+			b, _ := json.Marshal(name)
+			items = append(items, string(b)+`:{"type":"Direct","history":[]}`)
+		}
+		fmt.Fprintf(w, `{"proxies":{%s}}`, strings.Join(items, ","))
 	default:
 		http.NotFound(w, req)
 	}

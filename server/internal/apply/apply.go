@@ -4,7 +4,6 @@ package apply
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -63,6 +62,9 @@ type Config struct {
 	OpsDir string
 	// Ticket — запись операции клиента (Accept): журнал ведётся в ней, а не в новой.
 	Ticket *Ticket
+	// Rules — файл правил, который операция записывает вместе с конфигом mihomo (rollback набора):
+	// снимок прежнего файла попадает в журнал, откат возвращает оба файла. nil — rules.yaml не трогаем.
+	Rules *FileWrite
 
 	Now func() time.Time
 }
@@ -79,6 +81,12 @@ func (cfg Config) mode() os.FileMode {
 		return 0o640
 	}
 	return cfg.FileMode
+}
+
+// FileWrite — файл, который меняется в той же транзакции, что и конфиг mihomo.
+type FileWrite struct {
+	Path string
+	Data []byte
 }
 
 type Result struct {
@@ -126,12 +134,26 @@ func Apply(cfg Config, n *node.Node, f *rules.File) (*Result, error) {
 		return nil, apperr.Wrap(apperr.Permission, "не удалось прочитать текущий конфиг mihomo, ничего не изменено", err)
 	}
 	res.Changed = !hadPrev || string(prev) != string(cfgYAML)
+	var rs *rulesSnapshot
+	if cfg.Rules != nil {
+		prevRules, err := readFile(cfg.Rules.Path)
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			return nil, apperr.Wrap(apperr.Permission, "не удалось прочитать текущий файл правил, ничего не изменено", err)
+		}
+		rs = &rulesSnapshot{Path: cfg.Rules.Path, Prev: prevRules, HadPrev: err == nil}
+	}
 	repair := false
 	if !res.Changed && cfg.Ready != nil && cfg.Reload != nil && !cfg.Force && !cfg.stuck() {
 		// Тот же конфиг (с тем же поколением секретов): перезапуск оборвал бы соединения зря.
 		r := cfg.probe(cfgYAML)
 		switch {
 		case r.IsConfigVerified():
+			if cfg.Rules != nil {
+				// Runtime не меняется, меняется только желаемое состояние; без журнала: нечего откатывать.
+				if err := durable(fsutil.WriteFileAtomic(cfg.Rules.Path, cfg.Rules.Data, mode, cfg.Group)); err != nil {
+					return nil, apperr.Wrap(apperr.Permission, "файл правил не записан, runtime не менялся", err).WithOperation(res.OperationID)
+				}
+			}
 			return cfg.unchanged(res, f, r), nil
 		case r.State == readiness.Unknown:
 			return nil, apperr.New(apperr.Internal, "конфиг не изменился, но работу mihomo доказать нельзя; ничего не перезапущено").WithDetail(r.Problem)
@@ -179,17 +201,21 @@ func Apply(cfg Config, n *node.Node, f *rules.File) (*Result, error) {
 	switch {
 	case cfg.Ticket != nil:
 		op = cfg.Ticket.op
-		err = op.prepare(prev, hadPrev, wasRunning, gen)
+		err = op.prepare(prev, hadPrev, wasRunning, gen, rs)
 	case cfg.OpsDir != "":
-		op, err = begin(cfg.OpsDir, cfg.now, prev, hadPrev, wasRunning, gen)
+		op, err = begin(cfg.OpsDir, cfg.now, prev, hadPrev, wasRunning, gen, rs)
+	case cfg.Rules != nil:
+		return nil, apperr.New(apperr.Internal, "запись правил вместе с конфигом требует журнала операций (OpsDir)")
 	}
 	if err != nil {
 		return nil, apperr.Wrap(apperr.Permission, "не удалось записать журнал операции, ничего не изменено", err).WithOperation(res.OperationID)
 	}
 	if op != nil {
 		res.OperationID = op.j.ID
-		// Ответ, задуманный до мутации: его отдаст статус, если операцию закроет reconcile после обрыва.
-		op.j.Result, _ = json.Marshal(res)
+		// Ответ, задуманный до мутации, на диске: его отдаст статус, если операцию закроет reconcile после обрыва.
+		if err := op.setResult(res, PhasePrepared, ""); err != nil {
+			return nil, apperr.Wrap(apperr.Permission, "не удалось записать журнал операции, ничего не изменено", err).WithOperation(res.OperationID)
+		}
 	}
 	phase := func(p Phase, problem string) error {
 		if op == nil {
@@ -211,6 +237,13 @@ func Apply(cfg Config, n *node.Node, f *rules.File) (*Result, error) {
 	}
 	if err := phase(PhaseReplaced, ""); err != nil {
 		return nil, cfg.rollback(op, prev, hadPrev, wasRunning, err)
+	}
+	// Второй файл транзакции — до restart: при обрыве в любой точке дальше снимок в журнале вернёт оба.
+	if cfg.Rules != nil {
+		if err := durable(fsutil.WriteFileAtomic(cfg.Rules.Path, cfg.Rules.Data, mode, cfg.Group)); err != nil {
+			return nil, cfg.rollback(op, prev, hadPrev, wasRunning,
+				apperr.Wrap(apperr.Permission, "файл правил не записан", err).WithOperation(res.OperationID))
+		}
 	}
 
 	var restartPhaseErr error
@@ -234,11 +267,10 @@ func Apply(cfg Config, n *node.Node, f *rules.File) (*Result, error) {
 		}
 	}
 	if op != nil {
-		op.j.Result, _ = json.Marshal(res)
-	}
-	if err := phase(PhaseCommitted, ""); err != nil {
-		e := apperr.New(apperr.RecoveryRequired, "новый конфиг применён, но итог операции не подтверждён на диске")
-		return nil, e.WithDetail(err.Error()).WithOperation(res.OperationID)
+		if err := op.setResult(res, PhaseCommitted, ""); err != nil {
+			e := apperr.New(apperr.RecoveryRequired, "новый конфиг применён, но итог операции не подтверждён на диске")
+			return nil, e.WithDetail(err.Error()).WithOperation(res.OperationID)
+		}
 	}
 	if op != nil {
 		ops, _ := openOps(cfg.OpsDir, cfg.now)
@@ -271,7 +303,7 @@ func (cfg Config) probe(conf []byte) readiness.Report {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), cfg.readyTimeout())
 	defer cancel()
-	r := cfg.Check(ctx, readiness.Spec{SocksPort: rt.SocksPort, ControllerPort: rt.ControllerPort, ControllerSecret: rt.Secret})
+	r := cfg.Check(ctx, rt.Spec())
 	if r.State == readiness.Starting {
 		return cfg.readyFor(conf)
 	}
@@ -350,7 +382,7 @@ func (cfg Config) readyFor(conf []byte) readiness.Report {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), cfg.readyTimeout())
 	defer cancel()
-	return cfg.Ready(ctx, readiness.Spec{SocksPort: rt.SocksPort, ControllerPort: rt.ControllerPort, ControllerSecret: rt.Secret})
+	return cfg.Ready(ctx, rt.Spec())
 }
 
 // restore возвращает состояние до операции: прежний конфиг (или его отсутствие) и прежний runtime.
@@ -402,7 +434,11 @@ func (cfg Config) rollback(op *opLog, prev []byte, hadPrev, wasRunning bool, cau
 	if op != nil {
 		id = op.j.ID
 	}
-	if err := cfg.restore(prev, hadPrev, wasRunning); err != nil {
+	err := cfg.restore(prev, hadPrev, wasRunning)
+	if err == nil {
+		err = op.restoreRules(cfg.mode(), cfg.Group)
+	}
+	if err != nil {
 		e := apperr.New(apperr.ReloadFailedDown, "reload упал, и вернуть прежнее состояние не удалось — mihomo может быть остановлен")
 		_ = op.fail(PhaseRecoveryRequired, e, cause.Error()+"; откат: "+err.Error())
 		return e.WithDetail(cause.Error() + "; откат: " + err.Error()).WithOperation(id)

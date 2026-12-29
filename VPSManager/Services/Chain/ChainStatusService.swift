@@ -87,6 +87,8 @@ final class ChainStatusService {
 
     /// State of the servers only. What the user sees is `overall`, which also needs the tunnel and the traffic check.
     var health: Health { Self.health(config: config, nodes: nodes) }
+    /// When the verdict last became unknown; nil while it is known.
+    private var unknownSince: Date?
 
     /// `.ok` needs positive evidence: the ingress controller answered and at least one link is alive.
     /// A status that merely lacks complaints (no checks yet, an older rulesd without `runtime_state`) is `.unknown`.
@@ -129,11 +131,12 @@ final class ChainStatusService {
     nonisolated static func combine(
         nodes: Health, tunnel: TunnelService.State, traffic: TunnelService.TrafficState, expectedIP: String?, networkAvailable: Bool = true
     ) -> Health {
+        // Priority order, fixed: stopped is "off" whatever the network or the servers say; then the local network;
+        // then the tunnel; then the servers; then the external probe.
+        if case .stopped = tunnel { return .off }
         if !networkAvailable { return .unknown }
         switch tunnel {
-        case .stopped:
-            // A stopped tunnel carries no traffic regardless of server readings.
-            return .off
+        case .stopped: return .off
         case .connecting: return .unknown
         case .reconnecting(let why): return .down("туннель переподключается: \(why)")
         case .failed(let why): return .down("туннель не запущен: \(why)")
@@ -161,10 +164,20 @@ final class ChainStatusService {
         return (title, unknownReason(tunnel: tunnel, networkAvailable: networkAvailable))
     }
 
+    /// Since when the verdict has been unknown. Counted from the moment of the transition into unknown (or from
+    /// the first poll when no answer has come at all), not from the age of some old reading.
     private func unknownDuration(now: Date) -> TimeInterval {
-        let times = nodes.values.compactMap(\.checkedAt)
-        guard let earliest = times.min() else { return 0 }
-        return now.timeIntervalSince(earliest)
+        guard let since = unknownSince else { return 0 }
+        return now.timeIntervalSince(since)
+    }
+
+    /// Keeps `unknownSince` in step with the verdict: set on entering unknown, cleared on leaving it.
+    private func trackUnknownTransition() {
+        if case .unknown = health {
+            if unknownSince == nil { unknownSince = .now }
+        } else {
+            unknownSince = nil
+        }
     }
 
     private func unknownReason(tunnel: TunnelService.State, networkAvailable: Bool) -> String {
@@ -225,6 +238,7 @@ final class ChainStatusService {
 
     private func refresh(_ chain: ChainConfig) async {
         let client = RulesdClient(pool: pool)
+        if unknownSince == nil, nodes.isEmpty { unknownSince = .now } // first poll: the wait starts now
         for node in chain.nodes {
             var state = NodeState(checkedAt: .now)
             do {
@@ -236,13 +250,16 @@ final class ChainStatusService {
             guard config?.id == chain.id else { return }
             nodes[node.id] = state
         }
+        trackUnknownTransition()
         notifyChanges(chain)
     }
 
     private func notifyChanges(_ chain: ChainConfig) {
         guard let ingress = chain.ingress, let status = nodes[ingress.id]?.status else { return }
         for link in status.links {
-            let alive = link.alive ?? (link.unit == "active" && link.listening)
+            // `alive == nil` on a running unit is "mihomo has not checked yet", not a reading; it must not count
+            // towards a debounce. A unit that is not running is a negative reading by itself.
+            let alive: Bool? = link.unit == "active" ? link.alive : false
             if let alert = tracker.link(name: link.name, alive: alive) { send(alert, chain: chain) }
         }
         if let alert = tracker.egress(member: activeEgress?.member, primary: chain.egress.first?.linkName) {

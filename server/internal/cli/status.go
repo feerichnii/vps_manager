@@ -160,7 +160,9 @@ func (c *Context) runtimeSpec(n *node.Node) (readiness.Spec, bool) {
 		if err != nil || rt.Secret == "" {
 			return readiness.Spec{}, false
 		}
-		return readiness.Spec{Unit: paths.MihomoUnit, SocksPort: rt.SocksPort, ControllerPort: rt.ControllerPort, ControllerSecret: rt.Secret}, true
+		spec := rt.Spec()
+		spec.Unit = paths.MihomoUnit
+		return spec, true
 	}
 	if !errors.Is(err, os.ErrNotExist) {
 		return readiness.Spec{}, false

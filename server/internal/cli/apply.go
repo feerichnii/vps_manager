@@ -104,6 +104,8 @@ func applyTicket(ctx *Context, restart bool, t *apply.Ticket) (*apply.Result, er
 	return applyTicketWithRules(ctx, restart, t, nil)
 }
 
+// applyTicketWithRules применяет набор правил. forced — набор не из rules.yaml (rollback): тогда
+// rules.yaml записывается внутри той же транзакции, что и конфиг mihomo, и откатывается вместе с ним.
 func applyTicketWithRules(ctx *Context, restart bool, t *apply.Ticket, forced *rules.File) (*apply.Result, error) {
 	n, err := loadNode(ctx)
 	if err != nil {
@@ -121,6 +123,13 @@ func applyTicketWithRules(ctx *Context, restart bool, t *apply.Ticket, forced *r
 		return nil, err
 	}
 	cfg.Force, cfg.Ticket = restart, t
+	if forced != nil {
+		data, err := rules.Marshal(forced, n.Names())
+		if err != nil {
+			return nil, apperr.Wrap(apperr.Validation, "набор правил не сериализован", err)
+		}
+		cfg.Rules = &apply.FileWrite{Path: ctx.Paths.Rules(), Data: data}
+	}
 	return apply.Apply(cfg, n, f)
 }
 
@@ -165,7 +174,7 @@ type rollbackResult struct {
 
 // cmdRollback возвращает в работу набор правил из истории и применяет его. Это откат набора
 // правил (rules.yaml), а не узла: node.yaml и секреты остаются текущими. Runtime меняется только
-// внутри apply-транзакции; rules.yaml обновляется после успешного commit runtime.
+// внутри apply-транзакции; rules.yaml записывается в той же транзакции и откатывается вместе с runtime.
 func cmdRollback(ctx *Context, args []string) (any, error) {
 	fs := newFlags("rollback")
 	opID := fs.String("operation-id", "", "ID операции от клиента")
@@ -205,10 +214,6 @@ func rollbackTicket(ctx *Context, id string, t *apply.Ticket) (any, error) {
 	res, err := applyTicketWithRules(ctx, false, t, f)
 	if err != nil {
 		return nil, err
-	}
-	if err := rules.Save(ctx.Paths.Rules(), f, n.Names()); err != nil {
-		return nil, apperr.New(apperr.RecoveryRequired, "runtime обновлён, но rules.yaml не записан").
-			WithDetail(err.Error()).WithOperation(res.OperationID)
 	}
 	return rollbackResult{Result: res, RestoredID: id}, nil
 }

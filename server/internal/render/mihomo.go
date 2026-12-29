@@ -19,6 +19,7 @@ import (
 	"gopkg.in/yaml.v3"
 
 	"github.com/feerichnii/vps_manager/server/internal/node"
+	"github.com/feerichnii/vps_manager/server/internal/readiness"
 	"github.com/feerichnii/vps_manager/server/internal/rules"
 )
 
@@ -266,6 +267,18 @@ type Runtime struct {
 	SocksPort      int
 	ControllerPort int
 	Secret         string
+	// Proxies — имена выходов и групп конфига; RuleCount — число правил. По ним готовность
+	// отличает загруженный набор от прежнего с теми же портом и секретом.
+	Proxies   []string
+	RuleCount int
+}
+
+// Spec — что должно быть загружено в mihomo по этому конфигу.
+func (rt Runtime) Spec() readiness.Spec {
+	return readiness.Spec{
+		SocksPort: rt.SocksPort, ControllerPort: rt.ControllerPort, ControllerSecret: rt.Secret,
+		ExpectedProxies: rt.Proxies, ExpectedRules: rt.RuleCount,
+	}
 }
 
 // RuntimeOf читает порты и секрет controller из готового конфига.
@@ -275,11 +288,24 @@ func RuntimeOf(cfg []byte) (Runtime, error) {
 		MixedPort  int    `yaml:"mixed-port"`
 		Controller string `yaml:"external-controller"`
 		Secret     string `yaml:"secret"`
+		Proxies    []struct {
+			Name string `yaml:"name"`
+		} `yaml:"proxies"`
+		Groups []struct {
+			Name string `yaml:"name"`
+		} `yaml:"proxy-groups"`
+		Rules []string `yaml:"rules"`
 	}
 	if err := yaml.Unmarshal(cfg, &c); err != nil {
 		return Runtime{}, fmt.Errorf("конфиг mihomo не читается: %w", err)
 	}
-	rt := Runtime{SocksPort: c.SocksPort, Secret: c.Secret}
+	rt := Runtime{SocksPort: c.SocksPort, Secret: c.Secret, RuleCount: len(c.Rules)}
+	for _, p := range c.Proxies {
+		rt.Proxies = append(rt.Proxies, p.Name)
+	}
+	for _, g := range c.Groups {
+		rt.Proxies = append(rt.Proxies, g.Name)
+	}
 	if rt.SocksPort == 0 {
 		rt.SocksPort = c.MixedPort
 	}

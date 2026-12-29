@@ -91,6 +91,8 @@ struct RulesdClient: Sendable {
     static let operationFeature = "operation_id"
 
     let pool: SSHConnectionPool
+    /// Where the ID of every tracked mutation is written before it is sent.
+    var intents: OperationIntentStore = .standard
     var uploader: RemoteUploader { RemoteUploader(pool: pool) }
 
     // MARK: - Calls
@@ -160,8 +162,8 @@ struct RulesdClient: Sendable {
     }
 
     /// Status of an operation started with an ID. Read-only: safe to ask while the operation is still running.
-    func operation(_ id: String, on server: ServerConfig) async throws -> OperationStatusResponse {
-        try await call(["operation", id], on: server, timeout: 30)
+    func operation(_ id: String, on server: ServerConfig, timeout: TimeInterval = 30) async throws -> OperationStatusResponse {
+        try await call(["operation", id], on: server, timeout: timeout)
     }
 
     /// apply/rollback with a client ID when the server supports it. A lost answer is resolved by asking the status
@@ -171,42 +173,114 @@ struct RulesdClient: Sendable {
         on server: ServerConfig,
         prepareOperation: (@Sendable (_ operationID: String) async throws -> Void)? = nil
     ) async throws -> ApplyResult {
-        guard let version = try? await version(on: server), version.supports(Self.operationFeature) else {
+        // Capability discovery must answer. "Unknown" (transport error, no JSON) is not "old server": an untracked
+        // mutation on a server that would have given us an ID is exactly the case the ID exists for.
+        guard let version = try await version(on: server) else { throw RulesdError.notInstalled }
+        guard version.supports(Self.operationFeature) else {
             return try await call(arguments, on: server, timeout: Self.applyTimeout, mutating: true)
         }
         let id = Self.newOperationID()
-        try await prepareOperation?(id)
+        // Durable intent first, in the client's own store and in the caller's journal if it keeps one.
+        try intents.record(OperationIntent(
+            id: id, serverID: server.id, serverName: server.name, host: server.host, port: server.port,
+            kind: arguments[0], params: arguments.count > 1 ? "history=" + arguments[1] : "", startedAt: .now
+        ))
         do {
-            return try await call(arguments + ["--operation-id", id], on: server, timeout: Self.applyTimeout, mutating: true)
-        } catch let error as RulesdError where error.kind == .timeout {
-            return try await resolve(id, on: server, cause: error)
+            try await prepareOperation?(id)
+        } catch {
+            intents.finish(id) // nothing was sent
+            throw error
+        }
+        do {
+            let result: ApplyResult = try await call(arguments + ["--operation-id", id], on: server, timeout: Self.applyTimeout, mutating: true)
+            intents.finish(id)
+            return result
+        } catch let error as RulesdError {
+            switch error {
+            case .server(let code, _, _) where code != RulesdError.Kind.timeout.rawValue:
+                // A real answer from rulesd: the outcome is known.
+                intents.finish(id)
+                throw error
+            default:
+                // Deadline, broken session, no JSON: the mutation may have run. Ask, never resend.
+                return try await resolve(id, on: server, cause: error)
+            }
+        } catch is CancellationError {
+            // The intent stays on disk for the next launch.
+            throw CancellationError()
+        } catch {
+            return try await resolve(id, on: server, cause: RulesdError.transport(describe(error)))
+        }
+    }
+
+    /// Asks the server about an intent left from an earlier session. nil — still unknown (keep asking later).
+    func resolvePending(_ intent: OperationIntent, on server: ServerConfig) async -> String? {
+        // The same UUID may point at another machine by now.
+        guard intent.host == server.host, intent.port == server.port else { return nil }
+        let status: OperationStatusResponse
+        do {
+            status = try await operation(intent.id, on: server, timeout: 30)
+        } catch let error as RulesdError where error.kind == .operationNotFound
+            && Date().timeIntervalSince(intent.startedAt) > Self.applyTimeout + Self.operationPollBudget {
+            intents.finish(intent.id)
+            return "\(intent.kind) \(intent.id): сервер её не знает (не начиналась или уже удалена из журнала)"
+        } catch {
+            return nil
+        }
+        switch status.operation.outcome {
+        case .committed where status.operation.finished:
+            intents.finish(intent.id)
+            return "\(intent.kind) \(intent.id): выполнена"
+        case .rolledBack where status.operation.finished:
+            intents.finish(intent.id)
+            return "\(intent.kind) \(intent.id): откатилась (\(status.operation.error?.message ?? "без подробностей"))"
+        case .recoveryRequired:
+            intents.finish(intent.id)
+            return "\(intent.kind) \(intent.id): нужно ручное восстановление (docs/RECOVERY.md)"
+        default:
+            if status.operation.finished {
+                intents.finish(intent.id)
+                return "\(intent.kind) \(intent.id): закрыта на сервере (\(status.operation.phase))"
+            }
+            return nil
         }
     }
 
     /// Polls the status until the operation finishes or the budget runs out. Anything short of a definite
     /// committed / rolled back / recovery required stays the original "unknown" error.
     private func resolve(_ id: String, on server: ServerConfig, cause: RulesdError) async throws -> ApplyResult {
-        let deadline = Date().addingTimeInterval(Self.operationPollBudget)
-        var pause: UInt64 = 1
+        // Monotonic budget: wall-clock jumps (sleep, NTP) must not stretch or cut the wait. Each status call gets
+        // at most what is left of the budget.
+        let clock = ContinuousClock()
+        let deadline = clock.now.advanced(by: .seconds(Self.operationPollBudget))
+        var pause: Int64 = 1
         var seen: OperationStatus?
-        while Date() < deadline {
-            try await Task.sleep(nanoseconds: pause * 1_000_000_000)
+        while clock.now < deadline {
+            let remainingBeforeSleep = deadline - clock.now
+            try await Task.sleep(for: min(.seconds(pause), remainingBeforeSleep))
             pause = min(pause * 2, 8)
-            guard let status = try? await operation(id, on: server) else { continue }
+            let remaining = (deadline - clock.now) / .seconds(1)
+            guard remaining > 1 else { break }
+            guard let status = try? await operation(id, on: server, timeout: min(30, remaining)) else { continue }
             seen = status.operation
             switch status.operation.outcome {
             case .committed:
                 guard status.operation.finished else { continue }
-                if let result = status.operation.result { return result }
+                if let result = status.operation.result {
+                    intents.finish(id)
+                    return result
+                }
             case .rolledBack:
                 guard status.operation.finished else { continue }
                 let failure = status.operation.error
+                intents.finish(id)
                 throw RulesdError.server(
                     code: failure?.code ?? RulesdError.Kind.interrupted.rawValue,
                     message: failure?.message ?? "Операция откатилась",
                     detail: "операция \(id)"
                 )
             case .recoveryRequired:
+                intents.finish(id)
                 throw RulesdError.server(
                     code: RulesdError.Kind.recoveryRequired.rawValue,
                     message: status.operation.error?.message ?? "Автоматический откат не удался",

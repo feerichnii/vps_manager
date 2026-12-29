@@ -92,6 +92,17 @@ func (c *Client) Proxies(ctx context.Context) (map[string]Proxy, error) {
 	return v.Proxies, nil
 }
 
+// RuleCount — GET /rules: сколько правил загружено.
+func (c *Client) RuleCount(ctx context.Context) (int, error) {
+	var v struct {
+		Rules []json.RawMessage `json:"rules"`
+	}
+	if err := c.get(ctx, "/rules", &v); err != nil {
+		return 0, err
+	}
+	return len(v.Rules), nil
+}
+
 // Configs — GET /configs: порты загруженного конфига.
 func (c *Client) Configs(ctx context.Context) (Configs, error) {
 	var v Configs

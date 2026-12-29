@@ -77,6 +77,11 @@ final class ChainLogicTests: XCTestCase {
             ChainStatusService.combine(nodes: .ok, tunnel: up, traffic: .unknown, expectedIP: nil, networkAvailable: false),
             .unknown
         )
+        // F16: a stopped tunnel is "off" even without network and whatever the servers said.
+        XCTAssertEqual(
+            ChainStatusService.combine(nodes: .down("x"), tunnel: .stopped, traffic: .unknown, expectedIP: nil, networkAvailable: false),
+            .off
+        )
     }
 
     func testSurgeSnippetExcludesTheAppAndIngress() {
@@ -215,6 +220,17 @@ final class ChainLogicTests: XCTestCase {
         XCTAssertNil(egress.egress(member: "primary", primary: "primary"))
         XCTAssertEqual(egress.egress(member: "primary", primary: "primary"), .fallbackRestored(member: "primary"))
         XCTAssertNil(egress.egress(member: nil, primary: "primary"))
+        // F16: a missing reading between two opposite readings resets the debounce.
+        XCTAssertNil(egress.egress(member: "backup", primary: "primary"))
+        XCTAssertNil(egress.egress(member: nil, primary: "primary"))
+        XCTAssertNil(egress.egress(member: "backup", primary: "primary"), "not consecutive: no alert yet")
+        XCTAssertEqual(egress.egress(member: "backup", primary: "primary"), .fallbackActive(member: "backup"))
+        var gaps = ChainAlertTracker()
+        XCTAssertNil(gaps.link(name: "a", alive: true))
+        XCTAssertNil(gaps.link(name: "a", alive: false))
+        XCTAssertNil(gaps.link(name: "a", alive: nil), "mihomo has not checked: no reading")
+        XCTAssertNil(gaps.link(name: "a", alive: false), "the earlier negative reading no longer counts")
+        XCTAssertEqual(gaps.link(name: "a", alive: false), .linkDown(name: "a"))
         XCTAssertTrue(ChainAlert.tunnelRestored.isRecovery)
         XCTAssertFalse(ChainAlert.fallbackActive(member: "backup").isRecovery)
     }
@@ -319,6 +335,11 @@ final class ChainLogicTests: XCTestCase {
             ))
         }
         store.recoverInterrupted()
+        store.prune()
+        XCTAssertEqual(store.loadAll().count, 3, "an interrupted deploy is kept until it is reconciled")
+        var reconciled = try XCTUnwrap(store.loadAll().first)
+        reconciled.reconcileNote = "Сверка: готово."
+        try store.save(reconciled)
         store.prune()
         let kept = store.loadAll()
         XCTAssertEqual(kept.count, 2)

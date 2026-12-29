@@ -40,6 +40,10 @@ type Spec struct {
 	SocksPort        int
 	ControllerPort   int
 	ControllerSecret string
+	// ExpectedProxies и ExpectedRules — имена выходов/групп и число правил ожидаемого конфига.
+	// Пусто/0 — проверяются только порт и секрет (старый вызывающий код).
+	ExpectedProxies []string
+	ExpectedRules   int
 }
 
 // Report — вердикт и первая причина, если не Healthy. Секретов в Problem нет.
@@ -140,6 +144,13 @@ func (p Prober) Check(ctx context.Context, s Spec) Report {
 		degraded = "controller не отвечает, загруженный конфиг не подтверждён: " + err.Error()
 	case cfg.SocksPort != s.SocksPort && cfg.MixedPort != s.SocksPort:
 		return Report{State: Down, Problem: fmt.Sprintf("mihomo загрузил конфиг с socks-port %d, ожидался %d", cfg.SocksPort, s.SocksPort)}
+	default:
+		// Порт и секрет совпадают и у прежнего набора правил: сверяем сами выходы и число правил.
+		if problem, err := p.loadedSetMatches(ctx, client, s); err != nil {
+			degraded = "controller не подтвердил загруженный набор: " + err.Error()
+		} else if problem != "" {
+			return Report{State: Down, Problem: problem, TransportReady: transportReady}
+		}
 	}
 
 	switch {
@@ -149,6 +160,36 @@ func (p Prober) Check(ctx context.Context, s Spec) Report {
 		return Report{State: Degraded, Problem: degraded, TransportReady: transportReady}
 	}
 	return Report{State: Healthy, Problem: "", TransportReady: transportReady, ConfigVerified: true}
+}
+
+// loadedSetMatches сверяет выходы и число правил, загруженные в mihomo, с ожидаемыми.
+// Пустое ожидание — проверка пропущена. problem — несовпадение; err — ответа нет.
+func (p Prober) loadedSetMatches(ctx context.Context, client *mihomoapi.Client, s Spec) (string, error) {
+	if len(s.ExpectedProxies) > 0 {
+		cctx, cancel := context.WithTimeout(ctx, p.step())
+		proxies, err := client.Proxies(cctx)
+		cancel()
+		if err != nil {
+			return "", err
+		}
+		for _, name := range s.ExpectedProxies {
+			if _, ok := proxies[name]; !ok {
+				return fmt.Sprintf("mihomo работает без выхода %q: загружен другой конфиг", name), nil
+			}
+		}
+	}
+	if s.ExpectedRules > 0 {
+		cctx, cancel := context.WithTimeout(ctx, p.step())
+		n, err := client.RuleCount(cctx)
+		cancel()
+		if err != nil {
+			return "", err
+		}
+		if n != s.ExpectedRules {
+			return fmt.Sprintf("mihomo загрузил %d правил, в конфиге %d: загружен другой набор", n, s.ExpectedRules), nil
+		}
+	}
+	return "", nil
 }
 
 // Running — служба запущена или запускается (ActiveState active/activating/reloading).

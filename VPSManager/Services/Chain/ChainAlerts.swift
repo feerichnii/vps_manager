@@ -79,7 +79,13 @@ struct ChainAlertTracker: Equatable {
         }
     }
 
-    mutating func link(name: String, alive: Bool) -> ChainAlert? {
+    /// `alive == nil` — no reading this round (mihomo has not checked the link): the pending sample is dropped,
+    /// so two non-consecutive readings never add up to a debounced alert.
+    mutating func link(name: String, alive: Bool?) -> ChainAlert? {
+        guard let alive else {
+            pendingLink[name] = nil
+            return nil
+        }
         let previous = linkAlive[name]
         guard let previous else {
             linkAlive[name] = alive
@@ -106,7 +112,10 @@ struct ChainAlertTracker: Equatable {
 
     /// `primary` is the first egress in the fallback group; anything else that carries traffic is a fallback.
     mutating func egress(member: String?, primary: String?) -> ChainAlert? {
-        guard let member else { return nil }
+        guard let member else {
+            pendingEgress = nil // no reading: consecutive means consecutive
+            return nil
+        }
         let previous = egressMember
         guard let previous else {
             egressMember = member

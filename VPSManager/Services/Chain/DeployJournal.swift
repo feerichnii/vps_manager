@@ -198,11 +198,39 @@ struct PendingCleanupStore {
         }
     }
 
+    /// Durable: 0600 temporary file next to the target, fsync, rename, directory fsync. A failure after the
+    /// rename is reported, because the old list is then already gone from disk.
     func save(_ items: [PendingCleanup]) throws {
-        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        let fm = FileManager.default
+        let directory = url.deletingLastPathComponent()
+        try fm.createDirectory(at: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         let data = try JSONEncoder().encode(items)
-        try data.write(to: url, options: [.atomic])
-        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path(percentEncoded: false))
+        let temporary = url.path(percentEncoded: false) + ".tmp"
+        let fd = open(temporary, O_WRONLY | O_CREAT | O_TRUNC, 0o600)
+        guard fd >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+        var closed = false
+        defer { if !closed { close(fd) } }
+        try data.withUnsafeBytes { bytes in
+            var written = 0
+            while written < bytes.count {
+                let n = write(fd, bytes.baseAddress! + written, bytes.count - written)
+                guard n > 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+                written += n
+            }
+        }
+        guard fsync(fd) == 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+        close(fd)
+        closed = true
+        guard rename(temporary, url.path(percentEncoded: false)) == 0 else {
+            let error = POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+            unlink(temporary)
+            throw error
+        }
+        let dir = open(directory.path(percentEncoded: false), O_RDONLY)
+        if dir >= 0 {
+            _ = fsync(dir)
+            close(dir)
+        }
     }
 }
 
@@ -235,6 +263,10 @@ struct OperationStore {
     struct LoadReport: Sendable {
         var operations: [DeployOperation]
         var unreadableFiles: [String]
+        /// The directory itself could not be listed: the list of operations is incomplete, not empty.
+        var listingError: String? = nil
+
+        var isComplete: Bool { unreadableFiles.isEmpty && listingError == nil }
     }
 
     let directory: URL
@@ -268,7 +300,16 @@ struct OperationStore {
     }
 
     func loadReport() -> LoadReport {
-        let files = (try? FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)) ?? []
+        let fm = FileManager.default
+        guard fm.fileExists(atPath: directory.path(percentEncoded: false)) else {
+            return LoadReport(operations: [], unreadableFiles: [])
+        }
+        let files: [URL]
+        do {
+            files = try fm.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)
+        } catch {
+            return LoadReport(operations: [], unreadableFiles: [], listingError: describe(error))
+        }
         var operations: [DeployOperation] = []
         var unreadable: [String] = []
         for url in files where url.pathExtension == "json" {
@@ -290,23 +331,39 @@ struct OperationStore {
 
     /// A deploy still marked `running` belongs to a previous app session that ended before it finished.
     /// A step that was still `running` has an unknown outcome.
-    func recoverInterrupted() {
+    /// Returns the journals that could not be rewritten; they stay `running` on disk and are reported.
+    @discardableResult
+    func recoverInterrupted() -> [String] {
         let report = loadReport()
-        guard report.unreadableFiles.isEmpty else { return }
+        guard report.isComplete else { return [] }
+        var failed: [String] = []
         for var operation in report.operations where operation.status == .running {
             operation.status = .interrupted
             for index in operation.steps.indices where operation.steps[index].state == .running {
                 operation.steps[index].state = .unknown
             }
-            try? save(operation)
+            do {
+                try save(operation)
+            } catch {
+                failed.append("\(operation.id.uuidString): \(describe(error))")
+            }
         }
+        return failed
     }
 
     func prune() {
         let report = loadReport()
-        guard report.unreadableFiles.isEmpty else { return }
-        let terminal: Set<DeployOperation.Status> = [.succeeded, .failed, .interrupted]
-        for operation in report.operations.filter({ terminal.contains($0.status) }).dropFirst(keep) {
+        guard report.isComplete else { return }
+        // An interrupted or unknown deploy is kept until it has been reconciled: its remote operations may still
+        // need a human. Succeeded and failed ones, and reconciled interrupted ones, rotate.
+        let rotating = report.operations.filter { op in
+            switch op.status {
+            case .succeeded, .failed: true
+            case .interrupted, .unknown: op.reconcileNote != nil
+            case .running: false
+            }
+        }
+        for operation in rotating.dropFirst(keep) {
             try? FileManager.default.removeItem(at: fileURL(for: operation.id))
         }
     }

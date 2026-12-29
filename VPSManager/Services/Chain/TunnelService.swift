@@ -35,6 +35,10 @@ final class TunnelEngine: @unchecked Sendable {
     private var connection: SSHConnection?
     private var connectionGeneration = 0
     private var serverChannel: Channel?
+    private var listenerGeneration = 0
+    private var listenerPort = 0
+    /// The generation allowed to own the listener and the connection. Only `activate` (from `start`) raises it;
+    /// `retire` of the current owner lowers it to none, so a late task of an old generation changes nothing.
     private var activeGeneration = 0
     private var remotePort = 1080
     private var openConnections = 0
@@ -51,6 +55,14 @@ final class TunnelEngine: @unchecked Sendable {
     func activate(generation: Int) {
         lock.withLock {
             activeGeneration = generation
+        }
+    }
+
+    /// Ends the ownership of `generation` if it is still the owner. Compare-and-clear: a newer generation that
+    /// `activate` already installed is left alone.
+    func retire(generation: Int) {
+        lock.withLock {
+            if activeGeneration == generation { activeGeneration = 0 }
         }
     }
 
@@ -72,8 +84,24 @@ final class TunnelEngine: @unchecked Sendable {
     }
 
     /// Binds 127.0.0.1:`port`. Only loopback: any process of this user may use the tunnel, nobody else.
+    /// A listener that belongs to an older generation is closed first; a bind that completes after the
+    /// generation was retired is closed again and reported as cancelled, never as success.
     func listen(port: Int, generation: Int) async throws {
-        if isListening { return }
+        // Ownership is checked in the same critical section that takes the old listener away: a late call of a
+        // retired generation must not close the listener of the current one.
+        let (owner, existing, ownedByUs) = lock.withLock { () -> (Bool, Channel?, Bool) in
+            guard generation == activeGeneration else { return (false, nil, false) }
+            let channel = serverChannel
+            if channel != nil && listenerGeneration == generation && listenerPort == port { return (true, nil, true) }
+            serverChannel = nil
+            return (true, channel, false)
+        }
+        guard owner else { throw CancellationError() }
+        if ownedByUs { return }
+        if let existing {
+            try? await existing.close().get()
+        }
+        guard lock.withLock({ generation == activeGeneration }) else { throw CancellationError() }
         let bootstrap = ServerBootstrap(group: group)
             .serverChannelOption(ChannelOptions.backlog, value: 128)
             .serverChannelOption(ChannelOptions.socketOption(.so_reuseaddr), value: 1)
@@ -88,11 +116,16 @@ final class TunnelEngine: @unchecked Sendable {
             let stale = lock.withLock { () -> Bool in
                 guard generation == activeGeneration else { return true }
                 serverChannel = channel
+                listenerGeneration = generation
+                listenerPort = port
                 return false
             }
             if stale {
                 try? await channel.close().get()
+                throw CancellationError()
             }
+        } catch is CancellationError {
+            throw CancellationError()
         } catch let error as IOError where error.errnoCode == EADDRINUSE {
             throw TunnelError.portBusy(port)
         } catch {
@@ -100,12 +133,16 @@ final class TunnelEngine: @unchecked Sendable {
         }
     }
 
-    /// Closes the listening socket. Synchronous on purpose: a following `listen` must not race with it.
+    /// Closes the listener and forgets the connection of `generation` only. It never changes the active
+    /// generation: that is `activate`/`retire`'s job, so a teardown finishing late cannot undo a newer start.
     func stopListening(generation: Int) async {
         let channel = lock.withLock { () -> Channel? in
-            let current = serverChannel
+            if connectionGeneration == generation {
+                connection = nil
+                remotePort = 0
+            }
+            guard let current = serverChannel, listenerGeneration == generation else { return nil }
             serverChannel = nil
-            activeGeneration = generation
             return current
         }
         guard let channel else { return }
@@ -229,6 +266,9 @@ final class TunnelService {
     @ObservationIgnored private var trafficTask: Task<Void, Never>?
     @ObservationIgnored private var stopTask: Task<Void, Never>?
     @ObservationIgnored private var probeID: UInt64 = 0
+    /// Grows every time the tunnel stops being up (reconnect, stop, network loss): a probe started before
+    /// the interruption measured another session and is dropped even inside one generation.
+    @ObservationIgnored private var probeEpoch: UInt64 = 0
 
     static let healthInterval: TimeInterval = 15
     static let trafficInterval: TimeInterval = 60
@@ -398,9 +438,13 @@ final class TunnelService {
         } else {
             effective = new
         }
+        let wasUp = state.isUp
         state = effective
         // A result measured before the interruption says nothing about the restored tunnel.
-        if !effective.isUp { traffic = .unknown }
+        if !effective.isUp {
+            traffic = .unknown
+            if wasUp { probeEpoch &+= 1 }
+        }
         onStateChange?(effective)
     }
 
@@ -416,6 +460,7 @@ final class TunnelService {
         guard let expected = fingerprint else { return }
         probeID += 1
         let currentProbe = probeID
+        let epoch = probeEpoch
         let port = localPort
         let outcome: TrafficState
         do {
@@ -424,7 +469,8 @@ final class TunnelService {
         } catch {
             outcome = .failed(TrafficProbe.failure(for: error))
         }
-        guard state.isUp, generation == gen, fingerprint == expected, probeID == currentProbe else { return }
+        guard state.isUp, generation == gen, fingerprint == expected, probeID == currentProbe, probeEpoch == epoch,
+              TrafficProbe.isEnabled else { return }
         traffic = outcome
     }
 
@@ -450,7 +496,6 @@ final class TunnelService {
     /// Everything this process holds; an installed service keeps running.
     private func teardown(previousGeneration: Int? = nil) {
         let owned = previousGeneration ?? generation
-        let next = generation
         supervisor?.cancel()
         supervisor = nil
         trafficTask?.cancel()
@@ -464,10 +509,15 @@ final class TunnelService {
         wakeObserver = nil
         statsTimer?.invalidate()
         statsTimer = nil
+        // Ownership ends now, synchronously: a late bind or setConnection of this generation is refused from here
+        // on. The sockets themselves close in the background, and the next start waits for that.
+        engine.retire(generation: owned)
+        let previousStop = stopTask
         stopTask = Task { [engine] in
-            engine.clearConnection(generation: owned)
-            await engine.stopListening(generation: next)
+            await previousStop?.value
+            await engine.stopListening(generation: owned)
         }
+        probeEpoch &+= 1
         setState(.stopped)
         activeConnections = 0
     }
@@ -485,9 +535,10 @@ final class TunnelService {
             MainActor.assumeIsolated { self?.checkNow() }
         }
         let monitor = NWPathMonitor()
+        let monitorGeneration = generation
         monitor.pathUpdateHandler = { [weak self] path in
             Task { @MainActor in
-                guard let self else { return }
+                guard let self, self.generation == monitorGeneration else { return }
                 self.networkAvailable = (path.status == .satisfied)
                 if path.status == .satisfied {
                     self.checkNow()
