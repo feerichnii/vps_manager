@@ -120,15 +120,16 @@ final class ChainStatusService {
     }
 
     /// Verdict for the whole path: servers, tunnel and the end-to-end traffic check.
-    func overall(tunnel: TunnelService.State, traffic: TunnelService.TrafficState) -> Health {
+    func overall(tunnel: TunnelService.State, traffic: TunnelService.TrafficState, networkAvailable: Bool = true) -> Health {
         let active = activeEgress?.member
         let expected = config?.egress.first { $0.linkName == active }?.expectedEgressIP
-        return Self.combine(nodes: health, tunnel: tunnel, traffic: traffic, expectedIP: expected)
+        return Self.combine(nodes: health, tunnel: tunnel, traffic: traffic, expectedIP: expected, networkAvailable: networkAvailable)
     }
 
     nonisolated static func combine(
-        nodes: Health, tunnel: TunnelService.State, traffic: TunnelService.TrafficState, expectedIP: String?
+        nodes: Health, tunnel: TunnelService.State, traffic: TunnelService.TrafficState, expectedIP: String?, networkAvailable: Bool = true
     ) -> Health {
+        if !networkAvailable { return .unknown }
         switch tunnel {
         case .stopped:
             // A stopped tunnel carries no traffic regardless of server readings.
@@ -154,10 +155,10 @@ final class ChainStatusService {
         return nodes
     }
 
-    func unknownBanner(tunnel: TunnelService.State, now: Date = .now) -> (title: String, message: String) {
+    func unknownBanner(tunnel: TunnelService.State, networkAvailable: Bool, now: Date = .now) -> (title: String, message: String) {
         let stale = unknownDuration(now: now) >= Self.interval * 2
         let title = stale ? "Состояние не подтверждено" : "Проверяю цепочку…"
-        return (title, unknownReason(tunnel: tunnel))
+        return (title, unknownReason(tunnel: tunnel, networkAvailable: networkAvailable))
     }
 
     private func unknownDuration(now: Date) -> TimeInterval {
@@ -166,7 +167,10 @@ final class ChainStatusService {
         return now.timeIntervalSince(earliest)
     }
 
-    private func unknownReason(tunnel: TunnelService.State) -> String {
+    private func unknownReason(tunnel: TunnelService.State, networkAvailable: Bool) -> String {
+        if !networkAvailable {
+            return "на Mac нет сети: состояние узлов не подтверждается"
+        }
         guard let config else { return "цепочка не выбрана" }
         guard let ingress = config.ingress else { return "в цепочке нет ingress" }
         guard let ingressState = nodes[ingress.id] else { return "ждём первый опрос узла ingress (до 30 секунд)" }

@@ -233,6 +233,7 @@ type revokeResult struct {
 	Name            string `json:"name"`
 	Changed         bool   `json:"changed"`
 	SessionsDropped bool   `json:"sessions_dropped"`
+	DropReason      string `json:"sessions_drop_reason,omitempty"`
 }
 
 // cmdLinkRevoke убирает доступ ключа и обрывает уже открытые проброшенные сеансы.
@@ -273,10 +274,17 @@ func cmdLinkRevoke(ctx *Context, args []string) (any, error) {
 		return nil, err
 	}
 	res.Changed = true
-	// Открытый сеанс переживает удаление ключа, поэтому обрываем сеансы пользователя ссылок.
-	// Остальные ссылки переподключатся сами за несколько секунд.
+	// Если на узле остались другие ключи links, не обрываем все сессии пользователя:
+	// это затронет живые связи других ingress/цепочек.
+	if len(sshkeys.AuthorizedNames(out)) > 0 {
+		res.DropReason = "other_links_authorized"
+		return res, nil
+	}
+	// Открытый сеанс переживает удаление ключа, поэтому для одиночной связи обрываем сеансы пользователя ссылок.
 	if _, err := system.Run("pkill", "-u", paths.LinkUser); err == nil {
 		res.SessionsDropped = true
+	} else {
+		res.DropReason = "pkill_failed"
 	}
 	return res, nil
 }

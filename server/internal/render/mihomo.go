@@ -149,7 +149,7 @@ func Render(n *node.Node, f *rules.File, opt Options) ([]byte, error) {
 
 	cfg := config{
 		Mode:        "rule",
-		LogLevel:    "info",
+		LogLevel:    "warning",
 		AllowLAN:    false,
 		BindAddress: "127.0.0.1",
 		SocksPort:   n.SocksPort,

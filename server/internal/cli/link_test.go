@@ -149,15 +149,16 @@ func TestLinkAuthorizeRevoke(t *testing.T) {
 	}
 
 	code, out = run(t, e.root, "link", "revoke", "--name", "egress-1")
-	if code != 0 || !strings.Contains(out, `"changed": true`) || !strings.Contains(out, `"sessions_dropped": true`) {
+	if code != 0 || !strings.Contains(out, `"changed": true`) || !strings.Contains(out, `"sessions_dropped": false`) ||
+		!strings.Contains(out, `"sessions_drop_reason": "other_links_authorized"`) {
 		t.Fatalf("revoke: %d %s", code, out)
 	}
 	ak, _ = os.ReadFile(p.AuthorizedKeys())
 	if strings.Contains(string(ak), "egress-1") || !strings.Contains(string(ak), "link:egress-2") {
 		t.Fatalf("после revoke: %q", ak)
 	}
-	if pk, _ := os.ReadFile(filepath.Join(e.state, "pkill")); strings.TrimSpace(string(pk)) != "-u selfvpn-link" {
-		t.Errorf("pkill: %q", pk)
+	if _, err := os.Stat(filepath.Join(e.state, "pkill")); err == nil {
+		t.Errorf("pkill не должен вызываться, пока остались другие link-ключи")
 	}
 	_, out = run(t, e.root, "link", "revoke", "--name", "egress-1")
 	if !strings.Contains(out, `"changed": false`) || !strings.Contains(out, `"sessions_dropped": false`) {
@@ -170,6 +171,9 @@ func TestLinkAuthorizeRevoke(t *testing.T) {
 	writeFile(t, p.AuthorizedKeys(), string(ak)+foreign, 0o600)
 	if code, out := run(t, e.root, "link", "revoke", "--name", "egress-2"); code != 0 {
 		t.Fatal(out)
+	}
+	if pk, _ := os.ReadFile(filepath.Join(e.state, "pkill")); strings.TrimSpace(string(pk)) != "-u selfvpn-link" {
+		t.Errorf("pkill: %q", pk)
 	}
 	ak, _ = os.ReadFile(p.AuthorizedKeys())
 	if strings.Contains(string(ak), "link:egress-2") || !strings.Contains(string(ak), "someone@else") {

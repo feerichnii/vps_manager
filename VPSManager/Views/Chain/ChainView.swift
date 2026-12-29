@@ -125,7 +125,7 @@ struct ChainView: View {
             .accessibilityElement(children: .combine)
             .accessibilityLabel("Туннель выключен")
         case .unknown:
-            let unknown = services.chainStatus.unknownBanner(tunnel: tunnel)
+            let unknown = services.chainStatus.unknownBanner(tunnel: tunnel, networkAvailable: services.tunnel.networkAvailable)
             NoticeBanner(health: .neutral, title: unknown.title, message: ChainPresentation.withPending(unknown.message, pending: services.chainStatus.pendingChanges)) { tunnelToggle(config) }
                 .accessibilityElement(children: .combine)
                 .accessibilityLabel("Состояние цепочки неизвестно")

@@ -47,9 +47,23 @@ enum ChainAlert: Equatable, Sendable {
 /// Turns successive readings into alerts. Only transitions produce alerts: the first reading of each kind is a
 /// baseline, so starting the app while a link is already down does not notify.
 struct ChainAlertTracker: Equatable {
+    private static let debounceSamples = 2
+
+    private struct PendingLink: Equatable {
+        var alive: Bool
+        var count: Int
+    }
+
+    private struct PendingEgress: Equatable {
+        var member: String
+        var count: Int
+    }
+
     private var tunnelUp: Bool?
     private var linkAlive: [String: Bool] = [:]
     private var egressMember: String?
+    private var pendingLink: [String: PendingLink] = [:]
+    private var pendingEgress: PendingEgress?
 
     mutating func tunnel(_ reading: TunnelReading) -> [ChainAlert] {
         switch reading {
@@ -67,17 +81,53 @@ struct ChainAlertTracker: Equatable {
 
     mutating func link(name: String, alive: Bool) -> ChainAlert? {
         let previous = linkAlive[name]
-        linkAlive[name] = alive
-        guard let previous, previous != alive else { return nil }
-        return alive ? .linkRestored(name: name) : .linkDown(name: name)
+        guard let previous else {
+            linkAlive[name] = alive
+            pendingLink[name] = nil
+            return nil
+        }
+        guard previous != alive else {
+            pendingLink[name] = nil
+            return nil
+        }
+        if let pending = pendingLink[name], pending.alive == alive {
+            let next = pending.count + 1
+            if next >= Self.debounceSamples {
+                linkAlive[name] = alive
+                pendingLink[name] = nil
+                return alive ? .linkRestored(name: name) : .linkDown(name: name)
+            }
+            pendingLink[name] = PendingLink(alive: alive, count: next)
+            return nil
+        }
+        pendingLink[name] = PendingLink(alive: alive, count: 1)
+        return nil
     }
 
     /// `primary` is the first egress in the fallback group; anything else that carries traffic is a fallback.
     mutating func egress(member: String?, primary: String?) -> ChainAlert? {
         guard let member else { return nil }
         let previous = egressMember
-        egressMember = member
-        guard let previous, previous != member else { return nil }
-        return member == primary ? .fallbackRestored(member: member) : .fallbackActive(member: member)
+        guard let previous else {
+            egressMember = member
+            pendingEgress = nil
+            return nil
+        }
+        guard previous != member else {
+            pendingEgress = nil
+            return nil
+        }
+        if let pendingEgress, pendingEgress.member == member {
+            let next = pendingEgress.count + 1
+            if next >= Self.debounceSamples {
+                self.egressMember = member
+                self.pendingEgress = nil
+                return member == primary ? .fallbackRestored(member: member) : .fallbackActive(member: member)
+            }
+            self.pendingEgress = PendingEgress(member: member, count: next)
+            return nil
+        }
+        pendingEgress = PendingEgress(member: member, count: 1)
+        return nil
     }
 }

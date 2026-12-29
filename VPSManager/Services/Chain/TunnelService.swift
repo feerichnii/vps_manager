@@ -206,6 +206,7 @@ final class TunnelService {
 
     private(set) var state: State = .stopped
     private(set) var traffic: TrafficState = .unknown
+    private(set) var networkAvailable = true
     private(set) var activeConnections = 0
     private(set) var localPort = 1080
     private(set) var chainID: UUID?
@@ -386,10 +387,21 @@ final class TunnelService {
 
     private func setState(_ new: State, generation gen: Int? = nil) {
         if let gen, gen != generation { return }
-        state = new
+        let effective: State
+        if !networkAvailable {
+            switch new {
+            case .reconnecting, .failed:
+                effective = .connecting
+            default:
+                effective = new
+            }
+        } else {
+            effective = new
+        }
+        state = effective
         // A result measured before the interruption says nothing about the restored tunnel.
-        if !new.isUp { traffic = .unknown }
-        onStateChange?(new)
+        if !effective.isUp { traffic = .unknown }
+        onStateChange?(effective)
     }
 
     /// Sends one probe through the chain now. Ignored while the tunnel is not up; a result that arrives after the
@@ -474,8 +486,15 @@ final class TunnelService {
         }
         let monitor = NWPathMonitor()
         monitor.pathUpdateHandler = { [weak self] path in
-            guard path.status == .satisfied else { return }
-            Task { @MainActor in self?.checkNow() }
+            Task { @MainActor in
+                guard let self else { return }
+                self.networkAvailable = (path.status == .satisfied)
+                if path.status == .satisfied {
+                    self.checkNow()
+                } else if self.state.isRunning {
+                    self.setState(.connecting)
+                }
+            }
         }
         monitor.start(queue: DispatchQueue(label: "com.feerichnii.VPSManager.tunnel.path"))
         pathMonitor = monitor

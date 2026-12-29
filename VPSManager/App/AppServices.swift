@@ -149,7 +149,7 @@ final class AppServices {
 
     /// What the user should be told about the chain as a whole.
     var chainHealth: ChainStatusService.Health {
-        chainStatus.overall(tunnel: tunnel.state, traffic: tunnel.traffic)
+        chainStatus.overall(tunnel: tunnel.state, traffic: tunnel.traffic, networkAvailable: tunnel.networkAvailable)
     }
 
     func startTunnel(_ chain: ChainConfig, adoptInstalled: Bool = false) {

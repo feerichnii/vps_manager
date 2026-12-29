@@ -73,6 +73,10 @@ final class ChainLogicTests: XCTestCase {
         let seen = TunnelService.TrafficState.ok(ip: "198.51.100.7", latencyMS: 1, at: .now)
         XCTAssertEqual(verdict(.ok, up, seen, expected: "198.51.100.7"), .ok)
         guard case .degraded = verdict(.ok, up, seen, expected: "203.0.113.10") else { return XCTFail("wrong exit address") }
+        XCTAssertEqual(
+            ChainStatusService.combine(nodes: .ok, tunnel: up, traffic: .unknown, expectedIP: nil, networkAvailable: false),
+            .unknown
+        )
     }
 
     func testSurgeSnippetExcludesTheAppAndIngress() {
@@ -199,12 +203,16 @@ final class ChainLogicTests: XCTestCase {
 
         var links = ChainAlertTracker()
         XCTAssertNil(links.link(name: "egress-1", alive: false), "first reading is a baseline")
+        XCTAssertNil(links.link(name: "egress-1", alive: true), "first opposite reading starts debounce")
         XCTAssertEqual(links.link(name: "egress-1", alive: true), .linkRestored(name: "egress-1"))
+        XCTAssertNil(links.link(name: "egress-1", alive: false), "first negative reading starts debounce")
         XCTAssertEqual(links.link(name: "egress-1", alive: false), .linkDown(name: "egress-1"))
 
         var egress = ChainAlertTracker()
         XCTAssertNil(egress.egress(member: "primary", primary: "primary"))
+        XCTAssertNil(egress.egress(member: "backup", primary: "primary"))
         XCTAssertEqual(egress.egress(member: "backup", primary: "primary"), .fallbackActive(member: "backup"))
+        XCTAssertNil(egress.egress(member: "primary", primary: "primary"))
         XCTAssertEqual(egress.egress(member: "primary", primary: "primary"), .fallbackRestored(member: "primary"))
         XCTAssertNil(egress.egress(member: nil, primary: "primary"))
         XCTAssertTrue(ChainAlert.tunnelRestored.isRecovery)
