@@ -7,7 +7,6 @@ import (
 
 	"github.com/feerichnii/vps_manager/server/internal/apperr"
 	"github.com/feerichnii/vps_manager/server/internal/apply"
-	"github.com/feerichnii/vps_manager/server/internal/fsutil"
 	"github.com/feerichnii/vps_manager/server/internal/node"
 	"github.com/feerichnii/vps_manager/server/internal/paths"
 	"github.com/feerichnii/vps_manager/server/internal/readiness"
@@ -102,13 +101,20 @@ func applyLocked(ctx *Context, restart bool) (*apply.Result, error) {
 }
 
 func applyTicket(ctx *Context, restart bool, t *apply.Ticket) (*apply.Result, error) {
+	return applyTicketWithRules(ctx, restart, t, nil)
+}
+
+func applyTicketWithRules(ctx *Context, restart bool, t *apply.Ticket, forced *rules.File) (*apply.Result, error) {
 	n, err := loadNode(ctx)
 	if err != nil {
 		return nil, err
 	}
-	f, err := readRules(ctx, n)
-	if err != nil {
-		return nil, err
+	f := forced
+	if f == nil {
+		f, err = readRules(ctx, n)
+		if err != nil {
+			return nil, err
+		}
 	}
 	cfg, err := applyConfig(ctx)
 	if err != nil {
@@ -158,8 +164,8 @@ type rollbackResult struct {
 }
 
 // cmdRollback возвращает в работу набор правил из истории и применяет его. Это откат набора
-// правил (rules.yaml), а не узла: node.yaml и секреты остаются текущими. Если применение не
-// удалось, rules.yaml остаётся таким, каким был, а runtime откатывает транзакция apply.
+// правил (rules.yaml), а не узла: node.yaml и секреты остаются текущими. Runtime меняется только
+// внутри apply-транзакции; rules.yaml обновляется после успешного commit runtime.
 func cmdRollback(ctx *Context, args []string) (any, error) {
 	fs := newFlags("rollback")
 	opID := fs.String("operation-id", "", "ID операции от клиента")
@@ -186,10 +192,6 @@ func rollbackTicket(ctx *Context, id string, t *apply.Ticket) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	old, err := os.ReadFile(ctx.Paths.Rules())
-	if err != nil {
-		return nil, apperr.Newf(apperr.NotInstalled, "нет %s: узел не установлен", ctx.show(ctx.Paths.Rules()))
-	}
 	f, _, err := apply.ReadHistory(ctx.Paths.History(), id)
 	if err != nil {
 		return nil, apperr.Wrap(apperr.Validation, "запись истории "+id+" недоступна", err)
@@ -200,27 +202,13 @@ func rollbackTicket(ctx *Context, id string, t *apply.Ticket) (any, error) {
 	if err := rules.Validate(f, n.Names()); err != nil {
 		return nil, apperr.Wrap(apperr.Validation, "запись истории не подходит к текущему node.yaml", err)
 	}
-	if err := rules.Save(ctx.Paths.Rules(), f, n.Names()); err != nil {
-		return nil, apperr.Wrap(apperr.Internal, "не удалось записать rules.yaml", err)
-	}
-	res, err := applyTicket(ctx, false, t)
+	res, err := applyTicketWithRules(ctx, false, t, f)
 	if err != nil {
-		if rerr := restoreRules(ctx, old); rerr != nil {
-			return nil, rulesNotRestored(err, rerr)
-		}
 		return nil, err
 	}
+	if err := rules.Save(ctx.Paths.Rules(), f, n.Names()); err != nil {
+		return nil, apperr.New(apperr.RecoveryRequired, "runtime обновлён, но rules.yaml не записан").
+			WithDetail(err.Error()).WithOperation(res.OperationID)
+	}
 	return rollbackResult{Result: res, RestoredID: id}, nil
-}
-
-// rulesNotRestored: применение записи истории не удалось, а вернуть прежний rules.yaml не вышло —
-// на диске набор, который не работает в mihomo. Нужна ручная проверка, а не повтор.
-func rulesNotRestored(applyErr, restoreErr error) error {
-	e := apperr.From(applyErr)
-	return apperr.New(apperr.RecoveryRequired, "rollback не применился, и прежний rules.yaml не восстановлен").
-		WithDetail(e.Code + ": " + e.Error() + "; восстановление: " + restoreErr.Error())
-}
-
-func restoreRules(ctx *Context, data []byte) error {
-	return fsutil.WriteFileAtomic(ctx.Paths.Rules(), data, 0o640, paths.ServiceUser)
 }

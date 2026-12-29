@@ -334,9 +334,10 @@ func TestRollbackRestoreFailureIsRecoveryRequired(t *testing.T) {
 		t.Fatal(out)
 	}
 
-	// mihomo -t падает и заодно закрывает каталог на запись: вернуть rules.yaml нельзя
+	// mihomo -t падает: rollback завершается до изменения runtime и rules.yaml.
 	writeFile(t, p.MihomoBin(), "#!/bin/sh\nchmod 500 "+p.Etc()+"\nexit 1\n", 0o755)
 	t.Cleanup(func() { os.Chmod(p.Etc(), 0o750) })
+	beforeRules, _ := os.ReadFile(p.Rules())
 
 	code, out := run(t, e.root, "rollback", h.Entries[0].ID, "--json")
 
@@ -344,12 +345,12 @@ func TestRollbackRestoreFailureIsRecoveryRequired(t *testing.T) {
 		t.Fatal("ожидалась ошибка")
 	}
 	errObj := decodeError(t, out)
-	if errObj["code"] != "recovery_required" {
+	if errObj["code"] != "mihomo_check_failed" {
 		t.Fatalf("%v", errObj)
 	}
-	detail, _ := errObj["detail"].(string)
-	if !strings.Contains(detail, "mihomo_check_failed") || !strings.Contains(detail, "восстановление") {
-		t.Fatalf("detail без исходной и rollback-ошибки: %q", detail)
+	afterRules, _ := os.ReadFile(p.Rules())
+	if string(afterRules) != string(beforeRules) {
+		t.Fatal("rules.yaml изменился при провале mihomo -t")
 	}
 }
 
