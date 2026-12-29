@@ -454,6 +454,51 @@ func TestLinkAddAutoPort(t *testing.T) {
 	}
 }
 
+func TestLinkRemoveFailsClosedOnInvalidRules(t *testing.T) {
+	e := installRole(t, "ingress")
+	p := paths.Paths{Root: e.root}
+	lp := listenPort(t)
+	if code, out := run(t, e.root, "link", "add", "--name", "egress-1", "--host", "203.0.113.5", "--local-port", fmt.Sprint(lp), "--host-key-file", hostKeyFile(t, 5)); code != 0 {
+		t.Fatal(out)
+	}
+	writeFile(t, p.Rules(), "role: ingress\ndefault: egress-1\nrules: [", 0o640)
+
+	code, out := run(t, e.root, "link", "remove", "--name", "egress-1")
+	if code == 0 {
+		t.Fatalf("ожидалась ошибка: %s", out)
+	}
+	if e := decodeError(t, out); e["code"] != "validation" || !strings.Contains(e["message"].(string), "не удалось проверить rules.yaml") {
+		t.Fatalf("ожидался fail-closed по rules.yaml: %s", out)
+	}
+	if linkNode(t, e.root).Find("egress-1") == nil {
+		t.Fatal("при ошибке rules.yaml ссылка не должна удаляться из node.yaml")
+	}
+	if _, err := os.Stat(p.LinkEnv("egress-1")); err != nil {
+		t.Fatalf("файл ссылки не должен удаляться: %v", err)
+	}
+}
+
+func TestLinkRemoveFailsClosedOnBrokenEnvFile(t *testing.T) {
+	e := installRole(t, "ingress")
+	p := paths.Paths{Root: e.root}
+	lp := listenPort(t)
+	if code, out := run(t, e.root, "link", "add", "--name", "egress-1", "--host", "203.0.113.5", "--local-port", fmt.Sprint(lp), "--host-key-file", hostKeyFile(t, 5)); code != 0 {
+		t.Fatal(out)
+	}
+	writeFile(t, p.LinkEnv("egress-1"), "LINK_HOST=\n", 0o640)
+
+	code, out := run(t, e.root, "link", "remove", "--name", "egress-1")
+	if code == 0 {
+		t.Fatalf("ожидалась ошибка: %s", out)
+	}
+	if e := decodeError(t, out); e["code"] != "validation" || !strings.Contains(e["message"].(string), "файл ссылки повреждён") {
+		t.Fatalf("ожидался fail-closed по env: %s", out)
+	}
+	if linkNode(t, e.root).Find("egress-1") == nil {
+		t.Fatal("при повреждённом env ссылка не должна удаляться из node.yaml")
+	}
+}
+
 func TestStatusReportsLinksAndGroups(t *testing.T) {
 	e := installRole(t, "ingress")
 	p := paths.Paths{Root: e.root}

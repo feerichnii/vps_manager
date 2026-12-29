@@ -212,16 +212,24 @@ func cmdLinkAdd(ctx *Context, args []string) (any, error) {
 	}
 	nodeChanged := string(nodeNew) != string(oldNode)
 
-	revert := func() {
+	revert := func() error {
+		var errs []error
 		if khChanged {
-			_ = restoreFile(p.KnownHosts(), khOld, 0o640)
+			if err := restoreFile(p.KnownHosts(), khOld, 0o640); err != nil {
+				errs = append(errs, fmt.Errorf("known_hosts: %w", err))
+			}
 		}
 		if envChanged {
-			_ = restoreFile(linkEnvPath(ctx, *name), envOld, 0o640)
+			if err := restoreFile(linkEnvPath(ctx, *name), envOld, 0o640); err != nil {
+				errs = append(errs, fmt.Errorf("link env: %w", err))
+			}
 		}
 		if nodeChanged {
-			_ = restoreFile(p.Node(), oldNode, 0o640)
+			if err := restoreFile(p.Node(), oldNode, 0o640); err != nil {
+				errs = append(errs, fmt.Errorf("node.yaml: %w", err))
+			}
 		}
+		return errors.Join(errs...)
 	}
 	if khChanged {
 		if err := fsutil.WriteFileAtomic(p.KnownHosts(), khNew, 0o640, paths.ServiceUser); err != nil {
@@ -230,13 +238,19 @@ func cmdLinkAdd(ctx *Context, args []string) (any, error) {
 	}
 	if envChanged {
 		if err := fsutil.WriteFileAtomic(linkEnvPath(ctx, *name), []byte(envNew), 0o640, paths.ServiceUser); err != nil {
-			revert()
+			if rb := revert(); rb != nil {
+				return nil, apperr.New(apperr.RecoveryRequired, "не удалось записать файл ссылки, и откат не завершился").
+					WithDetail("ошибка записи: " + err.Error() + "; откат: " + rb.Error())
+			}
 			return nil, apperr.Wrap(apperr.Permission, "не удалось записать файл ссылки", err)
 		}
 	}
 	if nodeChanged {
 		if err := node.Save(p.Node(), n); err != nil {
-			revert()
+			if rb := revert(); rb != nil {
+				return nil, apperr.New(apperr.RecoveryRequired, "не удалось записать node.yaml, и откат не завершился").
+					WithDetail("ошибка записи: " + err.Error() + "; откат: " + rb.Error())
+			}
 			return nil, apperr.Wrap(apperr.Permission, "не удалось записать node.yaml", err)
 		}
 	}
@@ -246,7 +260,10 @@ func cmdLinkAdd(ctx *Context, args []string) (any, error) {
 	enOut, _ := system.Systemctl("is-enabled", unit)
 	wasEnabled := strings.TrimSpace(string(enOut)) == "enabled"
 	if out, err := system.Systemctl("enable", "--now", unit); err != nil {
-		revert()
+		if rb := revert(); rb != nil {
+			return nil, apperr.New(apperr.RecoveryRequired, "не удалось запустить "+unit+", и откат не завершился").
+				WithDetail("ошибка запуска: " + system.Tail(out) + "; откат: " + rb.Error())
+		}
 		return nil, apperr.New(apperr.Internal, "не удалось запустить "+unit).WithDetail(system.Tail(out))
 	}
 	if wasActive && (envChanged || khChanged) {
@@ -362,17 +379,22 @@ func cmdLinkRemove(ctx *Context, args []string) (any, error) {
 
 	p := ctx.Paths
 	res := linkRemoveResult{Name: *name, RemovedGroups: []string{}}
-	env, _ := readLinkEnv(ctx, *name)
+	env, err := readLinkEnv(ctx, *name)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return nil, apperr.Wrap(apperr.Validation, "файл ссылки повреждён, удаление остановлено", err)
+	}
 	oldNode, err := n.Marshal()
 	if err != nil {
 		return nil, apperr.Wrap(apperr.Internal, "node.yaml не сериализован", err)
 	}
 	groups, found := removeOutbound(n, *name)
 	if found {
-		if f, err := rules.Read(p.Rules(), nil); err == nil {
-			if err := rules.Validate(f, n.Names()); err != nil {
-				return nil, apperr.Wrap(apperr.Validation, "правила ссылаются на удаляемый выход: сначала измените правила", err)
-			}
+		f, err := rules.Read(p.Rules(), nil)
+		if err != nil {
+			return nil, apperr.Wrap(apperr.Validation, "не удалось проверить rules.yaml перед удалением", err)
+		}
+		if err := rules.Validate(f, n.Names()); err != nil {
+			return nil, apperr.Wrap(apperr.Validation, "правила ссылаются на удаляемый выход: сначала измените правила", err)
 		}
 		n.Normalize()
 		if err := n.Validate(); err != nil {
@@ -386,39 +408,64 @@ func cmdLinkRemove(ctx *Context, args []string) (any, error) {
 	}
 
 	unit := paths.LinkUnit(*name)
-	enOut, _ := system.Systemctl("is-enabled", unit)
-	if strings.TrimSpace(string(enOut)) == "enabled" || system.IsActive(unit) {
+	enOut, enErr := system.Systemctl("is-enabled", unit)
+	enabledState := strings.TrimSpace(string(enOut))
+	if enErr != nil && enabledState != "disabled" {
+		return nil, apperr.New(apperr.RecoveryRequired, "не удалось проверить состояние "+unit).WithDetail(system.Tail(enOut))
+	}
+	if enabledState == "enabled" || system.IsActive(unit) {
 		if out, err := system.Systemctl("disable", "--now", unit); err != nil {
-			_ = restoreFile(p.Node(), oldNode, 0o640)
+			if rerr := restoreFile(p.Node(), oldNode, 0o640); rerr != nil {
+				return nil, apperr.New(apperr.RecoveryRequired, "не удалось остановить "+unit+", и откат node.yaml не удался").
+					WithDetail(system.Tail(out) + "; откат: " + rerr.Error())
+			}
 			return nil, apperr.New(apperr.Internal, "не удалось остановить "+unit).WithDetail(system.Tail(out))
 		}
 		res.Changed = true
 	}
 	if err := os.Remove(linkEnvPath(ctx, *name)); err == nil {
 		res.Changed = true
+	} else if !errors.Is(err, os.ErrNotExist) {
+		if res.Changed {
+			return nil, apperr.New(apperr.RecoveryRequired, "не удалось удалить файл ссылки после изменений").
+				WithDetail(err.Error())
+		}
+		return nil, apperr.Wrap(apperr.Permission, "не удалось удалить файл ссылки", err)
 	}
 	if env != nil {
-		ctx.dropKnownHost(*name, env)
+		if err := ctx.dropKnownHost(*name, env); err != nil {
+			if res.Changed {
+				return nil, apperr.New(apperr.RecoveryRequired, "не удалось обновить known_hosts после удаления ссылки").WithDetail(err.Error())
+			}
+			return nil, err
+		}
 	}
 	return res, nil
 }
 
 // dropKnownHost убирает ключ сервера, если им больше не пользуется ни одна ссылка.
-func (c *Context) dropKnownHost(removed string, env *linkEnv) {
+func (c *Context) dropKnownHost(removed string, env *linkEnv) error {
 	pattern := sshkeys.HostPattern(env.Host, env.Port)
 	for _, other := range linkEnvNames(c) {
 		if other == removed {
 			continue
 		}
-		if l, err := readLinkEnv(c, other); err == nil && sshkeys.HostPattern(l.Host, l.Port) == pattern {
-			return
+		l, err := readLinkEnv(c, other)
+		if err != nil {
+			return apperr.Wrap(apperr.Validation, "не удалось проверить остальные файлы ссылок", err)
+		}
+		if sshkeys.HostPattern(l.Host, l.Port) == pattern {
+			return nil
 		}
 	}
 	cur, err := readOrEmpty(c.Paths.KnownHosts())
 	if err != nil {
-		return
+		return apperr.Wrap(apperr.Permission, "не удалось прочитать known_hosts", err)
 	}
 	if out, changed := sshkeys.RemoveKnownHost(cur, pattern); changed {
-		_ = fsutil.WriteFileAtomic(c.Paths.KnownHosts(), out, 0o640, paths.ServiceUser)
+		if err := fsutil.WriteFileAtomic(c.Paths.KnownHosts(), out, 0o640, paths.ServiceUser); err != nil {
+			return apperr.Wrap(apperr.Permission, "не удалось записать known_hosts", err)
+		}
 	}
+	return nil
 }
