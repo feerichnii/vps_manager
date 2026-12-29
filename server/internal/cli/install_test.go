@@ -298,6 +298,25 @@ func TestInstallFailedApplyRestoresPreviousRelease(t *testing.T) {
 	}
 }
 
+func TestInstallFailedApplyRestoresInstallSnapshot(t *testing.T) {
+	e := newInstallEnv(t)
+	p := paths.Paths{Root: e.root}
+	writeFile(t, filepath.Join(e.state, "fail.restart"), "1\n", 0o644)
+
+	code, out := run(t, e.root, "install", "--role", "ingress", "--release-dir", makeRelease(t, 1, "v1.19.2", true), "--socks-port", fmt.Sprint(e.port))
+	if code == 0 {
+		t.Fatal("ожидалась ошибка")
+	}
+	if c := decodeError(t, out)["code"]; c != "reload_failed_rolled_back" {
+		t.Fatalf("код %v", c)
+	}
+	for _, path := range []string{p.Env(), p.Node(), p.Rules(), p.Current(), p.BinLink()} {
+		if _, err := os.Lstat(path); !os.IsNotExist(err) {
+			t.Fatalf("%s должен быть откатан: err=%v", path, err)
+		}
+	}
+}
+
 func TestInstallEgress(t *testing.T) {
 	e := newInstallEnv(t)
 	p := paths.Paths{Root: e.root}

@@ -50,6 +50,25 @@ type installResult struct {
 	Steps   []step     `json:"steps"`
 }
 
+type snapshotFile struct {
+	path   string
+	data   []byte
+	mode   os.FileMode
+	exists bool
+	isDir  bool
+}
+
+type snapshotLink struct {
+	path   string
+	target string
+	exists bool
+}
+
+type installSnapshot struct {
+	files []snapshotFile
+	links []snapshotLink
+}
+
 type steps struct{ list []step }
 
 func (s *steps) add(name string, changed bool, detail string) {
@@ -203,6 +222,83 @@ func writeIfChanged(path string, data []byte, mode os.FileMode) (bool, error) {
 		}
 	}
 	return true, fsutil.WriteFileAtomic(path, data, mode, "")
+}
+
+func captureFile(path string) (snapshotFile, error) {
+	fi, err := os.Lstat(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return snapshotFile{path: path}, nil
+	}
+	if err != nil {
+		return snapshotFile{}, err
+	}
+	if fi.IsDir() {
+		return snapshotFile{path: path, exists: true, isDir: true, mode: fi.Mode().Perm()}, nil
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return snapshotFile{}, err
+	}
+	return snapshotFile{path: path, data: data, mode: fi.Mode().Perm(), exists: true}, nil
+}
+
+func captureLink(path string) snapshotLink {
+	target, err := os.Readlink(path)
+	if err != nil {
+		return snapshotLink{path: path}
+	}
+	return snapshotLink{path: path, target: target, exists: true}
+}
+
+func captureInstallSnapshot(fl *installFlags, p paths.Paths) (*installSnapshot, error) {
+	s := &installSnapshot{}
+	files := []string{p.Env(), p.Node(), p.Rules(), filepath.Join(p.Systemd(), units.MihomoName)}
+	if fl.role == rules.RoleIngress {
+		files = append(files, filepath.Join(p.Systemd(), units.LinkName))
+	}
+	for _, path := range files {
+		sf, err := captureFile(path)
+		if err != nil {
+			return nil, err
+		}
+		s.files = append(s.files, sf)
+	}
+	s.links = append(s.links, captureLink(p.Current()), captureLink(p.BinLink()))
+	return s, nil
+}
+
+func restoreInstallSnapshot(s *installSnapshot, role rules.Role) error {
+	var errs []error
+	for _, sf := range s.files {
+		if sf.isDir {
+			continue
+		}
+		if sf.exists {
+			if err := fsutil.WriteFileAtomic(sf.path, sf.data, sf.mode, ""); err != nil {
+				errs = append(errs, fmt.Errorf("restore %s: %w", sf.path, err))
+			}
+			continue
+		}
+		if err := os.Remove(sf.path); err != nil && !errors.Is(err, os.ErrNotExist) {
+			errs = append(errs, fmt.Errorf("remove %s: %w", sf.path, err))
+		}
+	}
+	for _, sl := range s.links {
+		if sl.exists {
+			if _, err := replaceSymlink(sl.path, sl.target); err != nil {
+				errs = append(errs, fmt.Errorf("restore link %s: %w", sl.path, err))
+			}
+			continue
+		}
+		if err := os.Remove(sl.path); err != nil && !errors.Is(err, os.ErrNotExist) {
+			errs = append(errs, fmt.Errorf("remove link %s: %w", sl.path, err))
+		}
+	}
+	if role == rules.RoleIngress {
+		// Keep link template aligned with snapshot file restoration.
+		_ = role
+	}
+	return errors.Join(errs...)
 }
 
 var releaseSafe = regexp.MustCompile(`[^A-Za-z0-9._-]+`)
@@ -377,6 +473,18 @@ func cmdInstall(ctx *Context, args []string) (any, error) {
 	}
 	defer unlock()
 
+	snap, err := captureInstallSnapshot(fl, p)
+	if err != nil {
+		return nil, apperr.Wrap(apperr.Permission, "не удалось снять snapshot install-состояния", err)
+	}
+	restoreOnErr := func(cause error, msg string) error {
+		if rerr := restoreInstallSnapshot(snap, fl.role); rerr != nil {
+			return apperr.New(apperr.RecoveryRequired, msg+", и rollback install-состояния не завершился").
+				WithDetail(cause.Error() + "; rollback: " + rerr.Error())
+		}
+		return cause
+	}
+
 	if n, err := node.Read(p.Node()); err == nil {
 		existing = n
 		if n.Role != fl.role {
@@ -393,7 +501,7 @@ func cmdInstall(ctx *Context, args []string) (any, error) {
 	// 4. env
 	ch, err := ensureEnv(ctx)
 	if err != nil {
-		return nil, err
+		return nil, restoreOnErr(err, "install не завершился")
 	}
 	st.add("env", ch, "")
 
@@ -405,10 +513,10 @@ func cmdInstall(ctx *Context, args []string) (any, error) {
 			n.Outbounds = []node.Outbound{}
 		}
 		if err := n.Validate(); err != nil {
-			return nil, apperr.Wrap(apperr.Validation, "node.yaml не проходит проверку", err)
+			return nil, restoreOnErr(apperr.Wrap(apperr.Validation, "node.yaml не проходит проверку", err), "install не завершился")
 		}
 		if err := node.Save(p.Node(), n); err != nil {
-			return nil, apperr.Wrap(apperr.Permission, "не удалось записать node.yaml", err)
+			return nil, restoreOnErr(apperr.Wrap(apperr.Permission, "не удалось записать node.yaml", err), "install не завершился")
 		}
 		st.add("node", true, "создан node.yaml")
 	} else {
@@ -416,7 +524,7 @@ func cmdInstall(ctx *Context, args []string) (any, error) {
 	}
 	_, rulesErr := os.Stat(p.Rules())
 	if _, err := rules.Load(p.Rules(), fl.role, n.Names(), n.DefaultOutbound()); err != nil {
-		return nil, apperr.Wrap(apperr.Validation, "rules.yaml не проходит проверку", err)
+		return nil, restoreOnErr(apperr.Wrap(apperr.Validation, "rules.yaml не проходит проверку", err), "install не завершился")
 	}
 	st.add("rules", rulesErr != nil, "")
 
@@ -434,13 +542,13 @@ func cmdInstall(ctx *Context, args []string) (any, error) {
 	for _, name := range names {
 		ch, err := writeIfChanged(filepath.Join(p.Systemd(), name), toWrite[name], 0o644)
 		if err != nil {
-			return nil, apperr.Wrap(apperr.Permission, "не удалось записать юнит "+name, err)
+			return nil, restoreOnErr(apperr.Wrap(apperr.Permission, "не удалось записать юнит "+name, err), "install не завершился")
 		}
 		unitsChanged = unitsChanged || ch
 	}
 	if unitsChanged {
 		if out, err := system.Systemctl("daemon-reload"); err != nil {
-			return nil, apperr.New(apperr.Internal, "systemctl daemon-reload не удался").WithDetail(system.Tail(out))
+			return nil, restoreOnErr(apperr.New(apperr.Internal, "systemctl daemon-reload не удался").WithDetail(system.Tail(out)), "install не завершился")
 		}
 	}
 	st.add("units", unitsChanged, "")
@@ -449,26 +557,26 @@ func cmdInstall(ctx *Context, args []string) (any, error) {
 	relDir := filepath.Join(p.Releases(), release)
 	relChanged := false
 	if err := os.MkdirAll(relDir, 0o755); err != nil {
-		return nil, apperr.Wrap(apperr.Permission, "не удалось создать каталог релиза", err)
+		return nil, restoreOnErr(apperr.Wrap(apperr.Permission, "не удалось создать каталог релиза", err), "install не завершился")
 	}
 	for _, b := range []string{"rulesd", "mihomo"} {
 		ch, err := installFile(filepath.Join(fl.releaseDir, b), filepath.Join(relDir, b), 0o755)
 		if err != nil {
-			return nil, apperr.Wrap(apperr.Permission, "не удалось установить "+b, err)
+			return nil, restoreOnErr(apperr.Wrap(apperr.Permission, "не удалось установить "+b, err), "install не завершился")
 		}
 		relChanged = relChanged || ch
 	}
 	prev, _ := os.Readlink(p.Current())
 	switched, err := replaceSymlink(p.Current(), relDir)
 	if err != nil {
-		return nil, apperr.Wrap(apperr.Permission, "не удалось переключить current", err)
+		return nil, restoreOnErr(apperr.Wrap(apperr.Permission, "не удалось переключить current", err), "install не завершился")
 	}
 	if err := os.MkdirAll(filepath.Dir(p.BinLink()), 0o755); err != nil {
-		return nil, apperr.Wrap(apperr.Permission, "не удалось создать каталог для rulesd", err)
+		return nil, restoreOnErr(apperr.Wrap(apperr.Permission, "не удалось создать каталог для rulesd", err), "install не завершился")
 	}
 	binLinked, err := replaceSymlink(p.BinLink(), filepath.Join(p.Current(), "rulesd"))
 	if err != nil {
-		return nil, apperr.Wrap(apperr.Permission, "не удалось поставить "+ctx.show(p.BinLink()), err)
+		return nil, restoreOnErr(apperr.Wrap(apperr.Permission, "не удалось поставить "+ctx.show(p.BinLink()), err), "install не завершился")
 	}
 	st.add("release", relChanged || switched || binLinked, release)
 
@@ -478,10 +586,10 @@ func cmdInstall(ctx *Context, args []string) (any, error) {
 	needApply := restart || ctx.applyPending(n)
 	if needApply {
 		if _, err := applyLocked(ctx, restart); err != nil {
-			if rerr := ctx.restoreRelease(prev, switched); rerr != nil {
-				e := apperr.From(err)
-				return nil, apperr.New(apperr.RecoveryRequired, "обновление не удалось, и прежний релиз не восстановлен").
-					WithDetail(e.Code + ": " + e.Error() + "; восстановление: " + rerr.Error())
+			e := apperr.From(err)
+			if rerr := restoreInstallSnapshot(snap, fl.role); rerr != nil {
+				return nil, apperr.New(apperr.RecoveryRequired, "обновление не удалось, и install-состояние не восстановлено").
+					WithDetail(e.Code + ": " + e.Error() + "; rollback: " + rerr.Error())
 			}
 			return nil, err
 		}
@@ -494,8 +602,8 @@ func cmdInstall(ctx *Context, args []string) (any, error) {
 	}
 	if out, err := system.Systemctl("enable", "--now", paths.MihomoUnit); err != nil {
 		e := apperr.New(apperr.Internal, "systemctl enable --now не удался").WithDetail(system.Tail(out))
-		if rerr := ctx.restoreRelease(prev, switched); rerr != nil {
-			return nil, apperr.New(apperr.RecoveryRequired, "служба не включилась, и прежний релиз не восстановлен").
+		if rerr := restoreInstallSnapshot(snap, fl.role); rerr != nil {
+			return nil, apperr.New(apperr.RecoveryRequired, "служба не включилась, и install-состояние не восстановлено").
 				WithDetail(e.Error() + "; восстановление: " + rerr.Error())
 		}
 		return nil, e
@@ -505,6 +613,7 @@ func cmdInstall(ctx *Context, args []string) (any, error) {
 	if switched {
 		ctx.pruneReleases(relDir)
 	}
+	_ = prev
 	return installResult{Role: fl.role, Release: release, Changed: st.changed(), Steps: st.list}, nil
 }
 
