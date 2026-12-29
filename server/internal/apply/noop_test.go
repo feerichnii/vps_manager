@@ -64,7 +64,7 @@ func TestApplyRepairsStoppedServiceWithSameConfig(t *testing.T) {
 	if rt.restarts != restarts+1 || *res.ConfigChanged || !*res.RuntimeRepaired || res.RuntimeState != "healthy" {
 		t.Fatalf("restarts %d→%d, %+v", restarts, rt.restarts, res)
 	}
-	if !strings.Contains(strings.Join(res.Warnings, ";"), "перезапущен с тем же конфигом") {
+	if !strings.Contains(strings.Join(res.Warnings, ";"), "выполнен перезапуск с тем же конфигом") {
 		t.Fatalf("warnings %v", res.Warnings)
 	}
 	if now, _ := os.ReadFile(cfg.OutPath); string(now) != string(before) {

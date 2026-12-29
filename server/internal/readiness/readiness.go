@@ -46,7 +46,21 @@ type Spec struct {
 type Report struct {
 	State   State
 	Problem string
+	// TransportReady — трафик по SOCKS работает (unit + listener + handshake), даже если
+	// loaded config пока не подтверждён controller'ом.
+	TransportReady bool
+	// ConfigVerified — controller подтвердил, что загружен ожидаемый config (port/secret).
+	ConfigVerified bool
 }
+
+// IsTransportReady — совместимость: если старый код заполнил только State, считаем Degraded/Healthy
+// как «транспорт работает».
+func (r Report) IsTransportReady() bool {
+	return r.TransportReady || r.State == Healthy || r.State == Degraded
+}
+
+// IsConfigVerified — совместимость: старый код без флага считает verified только Healthy.
+func (r Report) IsConfigVerified() bool { return r.ConfigVerified || r.State == Healthy }
 
 // Prober проверяет готовность; поля подменяют тесты.
 type Prober struct {
@@ -82,21 +96,21 @@ func (p Prober) Wait(ctx context.Context, s Spec) Report {
 func (p Prober) Check(ctx context.Context, s Spec) Report {
 	out, err := p.Systemctl("show", "-p", "ActiveState", "-p", "MainPID", s.Unit)
 	if err != nil {
-		return Report{Unknown, "systemctl show не ответил: " + firstLine(out, err)}
+		return Report{State: Unknown, Problem: "systemctl show не ответил: " + firstLine(out, err)}
 	}
 	props := parseProps(out)
 	switch st := props["ActiveState"]; st {
 	case "active", "reloading":
 	case "activating":
-		return Report{Starting, "служба запускается"}
+		return Report{State: Starting, Problem: "служба запускается"}
 	case "":
-		return Report{Unknown, "systemctl show не сообщил состояние службы"}
+		return Report{State: Unknown, Problem: "systemctl show не сообщил состояние службы"}
 	default:
-		return Report{Down, "служба " + st}
+		return Report{State: Down, Problem: "служба " + st}
 	}
 	pid, _ := strconv.Atoi(props["MainPID"])
 	if pid <= 0 {
-		return Report{Down, "у службы нет основного процесса (MainPID)"}
+		return Report{State: Down, Problem: "у службы нет основного процесса (MainPID)"}
 	}
 
 	ownershipUnknown := ""
@@ -104,14 +118,15 @@ func (p Prober) Check(ctx context.Context, s Spec) Report {
 	case err != nil:
 		ownershipUnknown = "не удалось проверить, кто слушает порт: " + err.Error()
 	case owned == noListener:
-		return Report{Down, fmt.Sprintf("порт %d не слушается", s.SocksPort)}
+		return Report{State: Down, Problem: fmt.Sprintf("порт %d не слушается", s.SocksPort)}
 	case owned == foreign:
-		return Report{Down, fmt.Sprintf("порт %d слушает не mihomo (не процесс %d)", s.SocksPort, pid)}
+		return Report{State: Down, Problem: fmt.Sprintf("порт %d слушает не mihomo (не процесс %d)", s.SocksPort, pid)}
 	}
 
 	if err := socksHandshake(ctx, s.SocksPort, p.step()); err != nil {
-		return Report{Down, "SOCKS5 на порту " + strconv.Itoa(s.SocksPort) + " не отвечает: " + err.Error()}
+		return Report{State: Down, Problem: "SOCKS5 на порту " + strconv.Itoa(s.SocksPort) + " не отвечает: " + err.Error()}
 	}
+	transportReady := true
 
 	degraded := ""
 	cctx, cancel := context.WithTimeout(ctx, p.step())
@@ -120,20 +135,20 @@ func (p Prober) Check(ctx context.Context, s Spec) Report {
 	cancel()
 	switch {
 	case errors.Is(err, mihomoapi.ErrUnauthorized):
-		return Report{Down, "controller отверг MIHOMO_SECRET: mihomo работает не с этим конфигом"}
+		return Report{State: Down, Problem: "controller отверг MIHOMO_SECRET: mihomo работает не с этим конфигом"}
 	case err != nil:
 		degraded = "controller не отвечает, загруженный конфиг не подтверждён: " + err.Error()
 	case cfg.SocksPort != s.SocksPort && cfg.MixedPort != s.SocksPort:
-		return Report{Down, fmt.Sprintf("mihomo загрузил конфиг с socks-port %d, ожидался %d", cfg.SocksPort, s.SocksPort)}
+		return Report{State: Down, Problem: fmt.Sprintf("mihomo загрузил конфиг с socks-port %d, ожидался %d", cfg.SocksPort, s.SocksPort)}
 	}
 
 	switch {
 	case ownershipUnknown != "":
-		return Report{Unknown, ownershipUnknown}
+		return Report{State: Unknown, Problem: ownershipUnknown, TransportReady: transportReady}
 	case degraded != "":
-		return Report{Degraded, degraded}
+		return Report{State: Degraded, Problem: degraded, TransportReady: transportReady}
 	}
-	return Report{Healthy, ""}
+	return Report{State: Healthy, Problem: "", TransportReady: transportReady, ConfigVerified: true}
 }
 
 // Running — служба запущена или запускается (ActiveState active/activating/reloading).

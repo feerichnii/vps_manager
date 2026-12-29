@@ -131,13 +131,13 @@ func Apply(cfg Config, n *node.Node, f *rules.File) (*Result, error) {
 		// Тот же конфиг (с тем же поколением секретов): перезапуск оборвал бы соединения зря.
 		r := cfg.probe(cfgYAML)
 		switch {
-		case r.State.Ready():
+		case r.IsConfigVerified():
 			return cfg.unchanged(res, f, r), nil
 		case r.State == readiness.Unknown:
 			return nil, apperr.New(apperr.Internal, "конфиг не изменился, но работу mihomo доказать нельзя; ничего не перезапущено").WithDetail(r.Problem)
 		}
 		repair = true
-		res.Warnings = append(res.Warnings, "mihomo не работал ("+r.Problem+"): перезапущен с тем же конфигом")
+		res.Warnings = append(res.Warnings, "конфиг не подтверждён ("+r.Problem+"): выполнен перезапуск с тем же конфигом")
 	}
 	res.ConfigChanged, res.RuntimeRepaired = &res.Changed, &repair
 	wasRunning := hadPrev
@@ -325,7 +325,7 @@ func reloadAndWait(cfg Config, conf []byte, restarted func()) (readiness.Report,
 		return readiness.Report{}, nil
 	}
 	r := cfg.readyFor(conf)
-	if !r.State.Ready() {
+	if !r.IsConfigVerified() {
 		state := string(r.State)
 		if state == "" {
 			state = "unknown"

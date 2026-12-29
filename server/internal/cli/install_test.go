@@ -4,10 +4,12 @@ import (
 	"context"
 	"fmt"
 	"net"
+	"net/http"
 	"os"
 	"path/filepath"
 	"regexp"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -24,6 +26,45 @@ type installEnv struct {
 	port  int
 }
 
+var installController struct {
+	once  sync.Once
+	start error
+	mu    sync.RWMutex
+	socks int
+}
+
+func ensureInstallController(t *testing.T, socksPort int) {
+	t.Helper()
+	installController.once.Do(func() {
+		ln, err := net.Listen("tcp", "127.0.0.1:9090")
+		if err != nil {
+			installController.start = err
+			return
+		}
+		go func() {
+			_ = http.Serve(ln, http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+				installController.mu.RLock()
+				socks := installController.socks
+				installController.mu.RUnlock()
+				switch req.URL.Path {
+				case "/configs":
+					fmt.Fprintf(w, `{"port":0,"socks-port":%d,"mixed-port":0}`, socks)
+				case "/proxies":
+					fmt.Fprint(w, `{"proxies":{}}`)
+				default:
+					http.NotFound(w, req)
+				}
+			}))
+		}()
+	})
+	if installController.start != nil {
+		t.Fatal(installController.start)
+	}
+	installController.mu.Lock()
+	installController.socks = socksPort
+	installController.mu.Unlock()
+}
+
 // newInstallEnv: пустой корень, заглушки systemctl/id/useradd/userdel и слушающий порт.
 func newInstallEnv(t *testing.T) *installEnv {
 	t.Helper()
@@ -34,7 +75,9 @@ func newInstallEnv(t *testing.T) *installEnv {
 	t.Cleanup(func() { ln.Close() })
 	state := t.TempDir()
 	root := t.TempDir()
-	readinesstest.Start(t, paths.Paths{Root: root}.Proc(), ln, "")
+	p := paths.Paths{Root: root}
+	readinesstest.Start(t, p.Proc(), ln, "test-controller-secret")
+	ensureInstallController(t, ln.Addr().(*net.TCPAddr).Port)
 	fakeBin(t, "systemctl", fmt.Sprintf(`S=%s
 for a; do U=$a; done
 if [ "$1" = show ]; then

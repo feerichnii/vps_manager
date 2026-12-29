@@ -321,7 +321,7 @@ func (cfg Config) reconcile(o *opLog) error {
 		}
 	case PhaseRestarted:
 		if curExists && cfg.Ready != nil {
-			if r := cfg.readyFor(cur); r.State.Ready() {
+			if r := cfg.readyFor(cur); r.IsConfigVerified() {
 				// Result — ответ, задуманный до мутации (Apply пишет его в журнал заранее).
 				return o.set(PhaseCommitted, "прервана после restart; узел готов с новым конфигом")
 			}

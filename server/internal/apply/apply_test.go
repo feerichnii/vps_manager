@@ -269,7 +269,7 @@ func TestApplySuccessNeedsProvenReadiness(t *testing.T) {
 		runtime string
 	}{
 		{readiness.Healthy, true, "healthy"},
-		{readiness.Degraded, true, "degraded"},
+		{readiness.Degraded, false, ""},
 		{readiness.Starting, false, ""},
 		{readiness.Down, false, ""},
 		{readiness.Unknown, false, ""},

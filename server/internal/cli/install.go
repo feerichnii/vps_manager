@@ -552,7 +552,7 @@ func (c *Context) restoreRelease(prev string, switched bool) error {
 	rctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 	r := cfg.Ready(rctx, readiness.Spec{SocksPort: rt.SocksPort, ControllerPort: rt.ControllerPort, ControllerSecret: rt.Secret})
-	if !r.State.Ready() {
+	if !r.IsConfigVerified() {
 		return fmt.Errorf("прежний mihomo не готов (%s): %s", r.State, r.Problem)
 	}
 	return nil
