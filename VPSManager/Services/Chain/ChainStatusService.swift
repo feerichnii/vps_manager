@@ -77,7 +77,10 @@ final class ChainStatusService {
             let listed = diff.added.count + diff.removed.count + (diff.default == nil ? 0 : 1) + (diff.reordered ? 1 : 0)
                 + (diff.nodeChanged && diff.added.isEmpty && diff.removed.isEmpty ? 1 : 0)
                 + (diff.secretChanged == true ? 1 : 0)
-            // pending with nothing listed (secrets not confirmed by an apply yet) is still one change to apply
+            // Older nodes may report pending without explaining what changed (`changes_known=false`).
+            // Do not invent a fake "1 change": show the reason separately in the UI.
+            if listed == 0, !diff.changesKnown { return total }
+            // pending with nothing listed but known changes (for example, secret state unknown) still counts as one.
             return total + max(listed, 1)
         }
     }
@@ -126,14 +129,16 @@ final class ChainStatusService {
     nonisolated static func combine(
         nodes: Health, tunnel: TunnelService.State, traffic: TunnelService.TrafficState, expectedIP: String?
     ) -> Health {
-        if case .down = nodes { return nodes }
         switch tunnel {
-        case .stopped: return .off
+        case .stopped:
+            // A stopped tunnel carries no traffic regardless of server readings.
+            return .off
         case .connecting: return .unknown
         case .reconnecting(let why): return .down("туннель переподключается: \(why)")
         case .failed(let why): return .down("туннель не запущен: \(why)")
         case .up: break
         }
+        if case .down = nodes { return nodes }
         // The probe depends on an external endpoint: its failure is degraded, never down. Down needs local evidence
         // (tunnel, server readiness), which was checked above.
         switch traffic {
@@ -147,6 +152,50 @@ final class ChainStatusService {
             break
         }
         return nodes
+    }
+
+    func unknownBanner(tunnel: TunnelService.State, now: Date = .now) -> (title: String, message: String) {
+        let stale = unknownDuration(now: now) >= Self.interval * 2
+        let title = stale ? "Состояние не подтверждено" : "Проверяю цепочку…"
+        return (title, unknownReason(tunnel: tunnel))
+    }
+
+    private func unknownDuration(now: Date) -> TimeInterval {
+        let times = nodes.values.compactMap(\.checkedAt)
+        guard let earliest = times.min() else { return 0 }
+        return now.timeIntervalSince(earliest)
+    }
+
+    private func unknownReason(tunnel: TunnelService.State) -> String {
+        guard let config else { return "цепочка не выбрана" }
+        guard let ingress = config.ingress else { return "в цепочке нет ingress" }
+        guard let ingressState = nodes[ingress.id] else { return "ждём первый опрос узла ingress (до 30 секунд)" }
+        if let error = ingressState.error { return "ingress не отвечает: \(error)" }
+        guard let status = ingressState.status else { return "ответ ingress ещё не получен" }
+        if !status.mihomo.controller {
+            return "контроллер mihomo не ответил, подтверждение состояния недоступно"
+        }
+        if status.links.contains(where: { $0.alive == nil }) {
+            return "mihomo ещё не проверил все связи; дождитесь следующего цикла проверки"
+        }
+        if nodes.values.contains(where: { state in
+            guard let diff = state.diff else { return false }
+            return diff.pending && !diff.changesKnown
+        }) {
+            return "узел старой версии не объясняет pending-изменения: обновите узел и выполните apply"
+        }
+        switch tunnel {
+        case .connecting:
+            return "туннель подключается"
+        case .reconnecting(let why):
+            return "туннель переподключается: \(why)"
+        case .failed(let why):
+            return "туннель не запущен: \(why)"
+        case .stopped:
+            return "туннель выключен"
+        case .up:
+            return "недостаточно подтверждений от узлов; обновите статус и проверьте правила"
+        }
     }
 
     private nonisolated static func problem(of node: ChainConfig.Node, _ state: NodeState) -> String? {

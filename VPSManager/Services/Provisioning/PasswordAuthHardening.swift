@@ -348,11 +348,39 @@ enum PasswordAuthHardening {
         fi
         [ -z "$BAD" ] || fail 23 "EFFECTIVE_NOT_DISABLED:$BAD"
 
+        # Warn when some Match block still enables password auth for other users/addresses. This does not fail the
+        # operation for the current connection; it only explains that the hardening is not global.
+        MATCH_WARN="$($SUDO awk '
+          function trim(s) { gsub(/^[[:space:]]+|[[:space:]]+$/, "", s); return s }
+          {
+            line=$0
+            sub(/[[:space:]]*#.*/, "", line)
+            line=trim(line)
+            if (line == "") next
+            lower=tolower(line)
+            if (index(lower, "match ") == 1) { ctx=line; next }
+            split(lower, a, /[[:space:]]+/)
+            key=a[1]
+            val=(length(a) > 1 ? a[2] : "")
+            if (ctx != "" && (key == "passwordauthentication" || key == "kbdinteractiveauthentication" || key == "challengeresponseauthentication") && val == "yes") {
+              print ctx " => " key "=" val
+            }
+          }
+        ' "$CFG" "$DROPDIR"/*.conf 2>/dev/null || true)"
+        WARN=""
+        if [ -n "$MATCH_WARN" ]; then
+          WARN="$(printf '%s' "$MATCH_WARN" | tr '\n' ';' | sed 's/;*$//')"
+        fi
+
         RELOAD_TRIED=1
         reload_sshd || fail 22 "RELOAD_FAILED"
         ls -1 "$CFG".vpsmanager-*.bak 2>/dev/null | sort -r | tail -n +\#(backupsToKeep + 1) | while IFS= read -r OLD; do $SUDO rm -f "$OLD"; done || true
         DONE=1
-        echo "OK passwordauthentication=$PA kbdinteractiveauthentication=${KI:-n/a} permitrootlogin=${PRL:-n/a} backup=$BACKUP mode=$MODE op=$ID watchdog=$WATCHDOG"
+        if [ -n "$WARN" ]; then
+          echo "OK passwordauthentication=$PA kbdinteractiveauthentication=${KI:-n/a} permitrootlogin=${PRL:-n/a} backup=$BACKUP mode=$MODE op=$ID watchdog=$WATCHDOG warning_match=$WARN"
+        else
+          echo "OK passwordauthentication=$PA kbdinteractiveauthentication=${KI:-n/a} permitrootlogin=${PRL:-n/a} backup=$BACKUP mode=$MODE op=$ID watchdog=$WATCHDOG"
+        fi
         """#
     }
 

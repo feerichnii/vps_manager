@@ -62,7 +62,7 @@ final class ChainLogicTests: XCTestCase {
         let up = TunnelService.State.up(latencyMS: 5)
         XCTAssertEqual(verdict(.ok, .stopped), .off, "healthy servers without a tunnel carry nothing")
         XCTAssertEqual(verdict(.ok, up), .ok)
-        XCTAssertEqual(verdict(.down("x"), .stopped), .down("x"))
+        XCTAssertEqual(verdict(.down("x"), .stopped), .off, "stopped tunnel has one verdict regardless of node checks")
         XCTAssertEqual(verdict(.degraded("x"), up), .degraded("x"))
         guard case .down = verdict(.ok, .failed("порт занят")) else { return XCTFail("a failed tunnel is a failure") }
         guard case .degraded = verdict(.ok, up, .failed(.unreachable("нет ответа"))) else {
@@ -430,6 +430,23 @@ final class ChainLogicTests: XCTestCase {
         XCTAssertTrue(TrafficProbe.EgressCheck.isValidAddress("2001:db8::1"))
         XCTAssertFalse(TrafficProbe.EgressCheck.isValidAddress("proxy.example"))
         XCTAssertFalse(TrafficProbe.EgressCheck.isValidAddress("203.0.113.300"))
+    }
+
+    func testPendingCountDoesNotInventLegacyUnknownChanges() {
+        let unknownPending = RulesDiff(
+            pending: true,
+            rulesRevision: "r1",
+            appliedRulesRevision: "r1",
+            nodeChanged: false,
+            changesKnown: false,
+            `default`: nil,
+            added: [],
+            removed: [],
+            reordered: false,
+            secretChanged: nil
+        )
+        let state = ChainStatusService.NodeState(status: nil, diff: unknownPending, error: nil, checkedAt: .now)
+        XCTAssertEqual(ChainStatusService.pendingChanges([UUID(): state]), 0)
     }
 
     func testOperationStorePruneStopsOnUnreadableFiles() throws {

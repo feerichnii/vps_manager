@@ -24,6 +24,21 @@ struct ChainWizard: View {
     @State private var autoStart = true
     @State private var error: String?
 
+    private struct NodeSnapshot {
+        var serverID: UUID
+        var role: ChainRole
+        var order: Int
+        var linkName: String?
+        var expectedEgressIP: String?
+    }
+
+    private struct ChainSnapshot {
+        var name: String
+        var localSocksPort: Int
+        var tunnelAutoStart: Bool
+        var nodes: [NodeSnapshot]
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             Text(chain == nil ? "Новая цепочка" : "Изменить цепочку")
@@ -229,20 +244,26 @@ struct ChainWizard: View {
 
     private func save() {
         guard let ingressID, let localPort else { return }
+        let creating = chain == nil
         let target = chain ?? Chain(name: name)
-        // The Keychain must confirm the proxy change before anything else is saved.
-        do {
-            try services.proxySecrets.apply(proxyEdit, for: target.id)
-        } catch {
-            self.error = "Не удалось изменить прокси в связке ключей: \(describe(error)). Цепочка не сохранена."
-            return
-        }
-        if chain == nil { context.insert(target) }
+        let existing = (try? context.fetch(FetchDescriptor<ChainNode>()))?.filter { $0.chainID == target.id } ?? []
+        let snapshot = ChainSnapshot(
+            name: target.name,
+            localSocksPort: target.localSocksPort,
+            tunnelAutoStart: target.tunnelAutoStart,
+            nodes: existing.map {
+                NodeSnapshot(
+                    serverID: $0.serverID, role: $0.role, order: $0.order, linkName: $0.linkName,
+                    expectedEgressIP: $0.expectedEgressIP
+                )
+            }
+        )
+
         target.name = name.trimmingCharacters(in: .whitespaces)
         target.localSocksPort = localPort
         target.tunnelAutoStart = autoStart
 
-        let existing = (try? context.fetch(FetchDescriptor<ChainNode>()))?.filter { $0.chainID == target.id } ?? []
+        if creating { context.insert(target) }
         // Keep link names stable for egress nodes that stay in the chain: the ingress already has units for them.
         var linkNames: [UUID: String] = [:]
         for node in existing where node.role == .egress { linkNames[node.serverID] = node.linkName }
@@ -267,8 +288,41 @@ struct ChainWizard: View {
             self.error = describe(error)
             return
         }
+
+        do {
+            try services.proxySecrets.apply(proxyEdit, for: target.id)
+        } catch {
+            restoreSnapshot(snapshot, to: target, creating: creating)
+            self.error = "Не удалось изменить прокси в связке ключей: \(describe(error)). Изменения цепочки отменены."
+            return
+        }
+
         services.chainDidChange()
         onSaved(target)
         dismiss()
+    }
+
+    private func restoreSnapshot(_ snapshot: ChainSnapshot, to target: Chain, creating: Bool) {
+        if creating {
+            let created = (try? context.fetch(FetchDescriptor<ChainNode>()))?.filter { $0.chainID == target.id } ?? []
+            for node in created { context.delete(node) }
+            context.delete(target)
+            try? context.save()
+            return
+        }
+
+        target.name = snapshot.name
+        target.localSocksPort = snapshot.localSocksPort
+        target.tunnelAutoStart = snapshot.tunnelAutoStart
+        let current = (try? context.fetch(FetchDescriptor<ChainNode>()))?.filter { $0.chainID == target.id } ?? []
+        for node in current { context.delete(node) }
+        for item in snapshot.nodes {
+            let node = ChainNode(
+                chainID: target.id, serverID: item.serverID, role: item.role, order: item.order, linkName: item.linkName
+            )
+            node.expectedEgressIP = item.expectedEgressIP
+            context.insert(node)
+        }
+        try? context.save()
     }
 }
