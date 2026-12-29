@@ -105,6 +105,18 @@ final class DesignSnapshotTests: XCTestCase {
             try render(DockerView(server: empty), name: "docker-empty", scheme: scheme, services: services, size: CGSize(width: 1000, height: 520))
             try render(DockerView(server: broken), name: "docker-unavailable", scheme: scheme, services: services, size: CGSize(width: 1000, height: 520))
             try render(ChainView(), name: "chain-empty", scheme: scheme, services: services, size: CGSize(width: 1000, height: 700))
+            try render(
+                StorageRecoveryView(
+                    reason: "Не удалось открыть хранилище: database disk image is malformed",
+                    location: URL(fileURLWithPath: "/Users/test/Library/Application Support/VPSManager"),
+                    retry: {},
+                    importBackup: { _ in }
+                ),
+                name: "storage-recovery",
+                scheme: scheme,
+                services: services,
+                size: CGSize(width: 900, height: 520)
+            )
         }
     }
 }

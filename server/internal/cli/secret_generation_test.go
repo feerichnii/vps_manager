@@ -152,6 +152,9 @@ func TestFailedApplyKeepsSecretPending(t *testing.T) {
 
 // Секрет и поколение пишутся одной атомарной заменой env: сбой записи не оставляет одно без другого.
 func TestSecretWriteFailureKeepsValueAndGenerationTogether(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("тест на EACCES невалиден под root")
+	}
 	e := newApplyEnv(t)
 	p := paths.Paths{Root: e.root}
 	if code, out := run(t, e.root, "apply", "--json"); code != 0 {

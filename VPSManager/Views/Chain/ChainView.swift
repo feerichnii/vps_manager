@@ -108,26 +108,21 @@ struct ChainView: View {
         switch health {
         case .ok:
             NoticeBanner(health: .normal, title: "Цепочка работает", message: activeLine) { tunnelToggle(config) }
-                .accessibilityElement(children: .combine)
                 .accessibilityLabel(ChainPresentation.bannerLabel(title: "Цепочка работает", message: activeLine))
         case .degraded(let why):
             NoticeBanner(health: .warning, title: "Цепочка работает с оговорками", message: ChainPresentation.withPending(why, pending: services.chainStatus.pendingChanges)) { tunnelToggle(config) }
-                .accessibilityElement(children: .combine)
                 .accessibilityLabel(ChainPresentation.bannerLabel(title: "Цепочка работает с оговорками", message: why))
         case .down(let why):
             NoticeBanner(health: .critical, title: "Цепочка не работает", message: ChainPresentation.withPending(why, pending: services.chainStatus.pendingChanges)) { tunnelToggle(config) }
-                .accessibilityElement(children: .combine)
                 .accessibilityLabel(ChainPresentation.bannerLabel(title: "Цепочка не работает", message: why))
         case .off:
             NoticeBanner(health: .neutral, title: "Туннель выключен", message: ChainPresentation.withPending("Трафик через цепочку не идёт. Включите туннель, чтобы начать.", pending: services.chainStatus.pendingChanges)) {
                 tunnelToggle(config)
             }
-            .accessibilityElement(children: .combine)
             .accessibilityLabel("Туннель выключен")
         case .unknown:
             let unknown = services.chainStatus.unknownBanner(tunnel: tunnel, networkAvailable: services.tunnel.networkAvailable)
             NoticeBanner(health: .neutral, title: unknown.title, message: ChainPresentation.withPending(unknown.message, pending: services.chainStatus.pendingChanges)) { tunnelToggle(config) }
-                .accessibilityElement(children: .combine)
                 .accessibilityLabel("Состояние цепочки неизвестно")
         }
     }

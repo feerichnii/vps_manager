@@ -15,6 +15,7 @@ struct VPSManagerApp: App {
                         retry: { root.retry() },
                         importBackup: { root.importBackup(from: $0) }
                     )
+                    .preferredColorScheme(.dark)
                 } else {
                     ContentView()
                 }

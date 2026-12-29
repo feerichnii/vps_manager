@@ -305,6 +305,9 @@ func TestApplyEnvProblemsChangeNothing(t *testing.T) {
 }
 
 func TestApplyUnreadableConfigChangesNothing(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("тест на EACCES невалиден под root")
+	}
 	e := newApplyEnv(t)
 	p := paths.Paths{Root: e.root}
 	writeFile(t, p.Mihomo(), "old: config\n", 0o000)
@@ -320,6 +323,9 @@ func TestApplyUnreadableConfigChangesNothing(t *testing.T) {
 }
 
 func TestRollbackRestoreFailureIsRecoveryRequired(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("тест на отказ восстановления прав невалиден под root")
+	}
 	e := newApplyEnv(t)
 	p := paths.Paths{Root: e.root}
 	if code, out := run(t, e.root, "apply", "--json"); code != 0 {
