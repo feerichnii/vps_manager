@@ -33,7 +33,9 @@ final class TunnelEngine: @unchecked Sendable {
     let group = MultiThreadedEventLoopGroup(numberOfThreads: 1)
     private let lock = NIOLock()
     private var connection: SSHConnection?
+    private var connectionGeneration = 0
     private var serverChannel: Channel?
+    private var activeGeneration = 0
     private var remotePort = 1080
     private var openConnections = 0
     /// Upper bound on simultaneous forwarded connections; extra ones are refused instead of exhausting the server.
@@ -46,15 +48,31 @@ final class TunnelEngine: @unchecked Sendable {
     var activeConnections: Int { lock.withLock { openConnections } }
     var isListening: Bool { lock.withLock { serverChannel != nil } }
 
-    func setConnection(_ connection: SSHConnection?, remotePort: Int) {
+    func activate(generation: Int) {
         lock.withLock {
+            activeGeneration = generation
+        }
+    }
+
+    func setConnection(_ connection: SSHConnection?, remotePort: Int, generation: Int) {
+        lock.withLock {
+            guard generation == activeGeneration else { return }
             self.connection = connection
+            connectionGeneration = generation
             self.remotePort = remotePort
         }
     }
 
+    func clearConnection(generation: Int) {
+        lock.withLock {
+            guard connectionGeneration == generation else { return }
+            connection = nil
+            remotePort = 0
+        }
+    }
+
     /// Binds 127.0.0.1:`port`. Only loopback: any process of this user may use the tunnel, nobody else.
-    func listen(port: Int) async throws {
+    func listen(port: Int, generation: Int) async throws {
         if isListening { return }
         let bootstrap = ServerBootstrap(group: group)
             .serverChannelOption(ChannelOptions.backlog, value: 128)
@@ -67,7 +85,14 @@ final class TunnelEngine: @unchecked Sendable {
             }
         do {
             let channel = try await bootstrap.bind(host: "127.0.0.1", port: port).get()
-            lock.withLock { serverChannel = channel }
+            let stale = lock.withLock { () -> Bool in
+                guard generation == activeGeneration else { return true }
+                serverChannel = channel
+                return false
+            }
+            if stale {
+                try? await channel.close().get()
+            }
         } catch let error as IOError where error.errnoCode == EADDRINUSE {
             throw TunnelError.portBusy(port)
         } catch {
@@ -76,13 +101,15 @@ final class TunnelEngine: @unchecked Sendable {
     }
 
     /// Closes the listening socket. Synchronous on purpose: a following `listen` must not race with it.
-    func stopListening() {
+    func stopListening(generation: Int) async {
         let channel = lock.withLock { () -> Channel? in
             let current = serverChannel
             serverChannel = nil
+            activeGeneration = generation
             return current
         }
-        channel?.close(promise: nil)
+        guard let channel else { return }
+        try? await channel.close().get()
     }
 
     private func accept(_ inbound: Channel) -> EventLoopFuture<Void> {
@@ -199,6 +226,8 @@ final class TunnelService {
     @ObservationIgnored private var agentQueue: Task<Void, Never>?
     @ObservationIgnored private var serviceActive = false
     @ObservationIgnored private var trafficTask: Task<Void, Never>?
+    @ObservationIgnored private var stopTask: Task<Void, Never>?
+    @ObservationIgnored private var probeID: UInt64 = 0
 
     static let healthInterval: TimeInterval = 15
     static let trafficInterval: TimeInterval = 60
@@ -225,9 +254,10 @@ final class TunnelService {
     ) {
         let next = TunnelFingerprint(chainID: chainID, ingress: ingress, localPort: localPort, remotePort: remotePort, mode: mode)
         if !adoptInstalled, fingerprint == next, state.isRunning { return }
-        if adoptInstalled { teardown() } else { stop() }
+        if adoptInstalled { teardown(previousGeneration: generation) } else { stop() }
         generation += 1
         let gen = generation
+        engine.activate(generation: gen)
         fingerprint = next
         self.chainID = chainID
         self.localPort = localPort
@@ -256,6 +286,7 @@ final class TunnelService {
         let engine = engine
         let pool = pool
         supervisor = Task { [weak self] in
+            await self?.stopTask?.value
             await self?.agentQueue?.value
             guard !Task.isCancelled else { return }
             if FileManager.default.fileExists(atPath: TunnelAgentPaths.plist.path(percentEncoded: false)) {
@@ -270,12 +301,12 @@ final class TunnelService {
                 return
             }
             do {
-                try await engine.listen(port: localPort)
+                try await engine.listen(port: localPort, generation: gen)
             } catch {
                 self?.setState(.failed(describe(error)), generation: gen)
                 return
             }
-            await Self.supervise(engine: engine, pool: pool, ingress: ingress, remotePort: remotePort, kicker: kicker) { @MainActor state in
+            await Self.supervise(engine: engine, pool: pool, ingress: ingress, remotePort: remotePort, generation: gen, kicker: kicker) { @MainActor state in
                 self?.setState(state, generation: gen)
             }
         }
@@ -369,6 +400,10 @@ final class TunnelService {
             traffic = .unknown
             return
         }
+        let gen = generation
+        guard let expected = fingerprint else { return }
+        probeID += 1
+        let currentProbe = probeID
         let port = localPort
         let outcome: TrafficState
         do {
@@ -377,12 +412,13 @@ final class TunnelService {
         } catch {
             outcome = .failed(TrafficProbe.failure(for: error))
         }
-        guard state.isUp else { return }
+        guard state.isUp, generation == gen, fingerprint == expected, probeID == currentProbe else { return }
         traffic = outcome
     }
 
     /// Stops the tunnel and removes the LaunchAgent, including one installed by an earlier app session.
     func stop() {
+        let previous = generation
         if serviceActive || isServiceInstalled {
             serviceActive = false
             let agent = agent
@@ -390,7 +426,7 @@ final class TunnelService {
         }
         fingerprint = nil
         generation += 1
-        teardown()
+        teardown(previousGeneration: previous)
     }
 
     /// Launch with no chain: an installed agent is reported, and the tunnel is not called up just because a port answers.
@@ -400,7 +436,9 @@ final class TunnelService {
     }
 
     /// Everything this process holds; an installed service keeps running.
-    private func teardown() {
+    private func teardown(previousGeneration: Int? = nil) {
+        let owned = previousGeneration ?? generation
+        let next = generation
         supervisor?.cancel()
         supervisor = nil
         trafficTask?.cancel()
@@ -414,8 +452,10 @@ final class TunnelService {
         wakeObserver = nil
         statsTimer?.invalidate()
         statsTimer = nil
-        engine.setConnection(nil, remotePort: 0)
-        engine.stopListening()
+        stopTask = Task { [engine] in
+            engine.clearConnection(generation: owned)
+            await engine.stopListening(generation: next)
+        }
         setState(.stopped)
         activeConnections = 0
     }
@@ -447,6 +487,7 @@ final class TunnelService {
         pool: SSHConnectionPool,
         ingress: ServerConfig,
         remotePort: Int,
+        generation: Int,
         kicker: TunnelKicker,
         report: @escaping @MainActor @Sendable (State) -> Void
     ) async {
@@ -466,7 +507,7 @@ final class TunnelService {
                 await connection.close()
                 break
             }
-            engine.setConnection(connection, remotePort: remotePort)
+            engine.setConnection(connection, remotePort: remotePort, generation: generation)
             backoff = 1
 
             // Health loop on this connection.
@@ -490,7 +531,7 @@ final class TunnelService {
                     break
                 }
             }
-            engine.setConnection(nil, remotePort: remotePort)
+            engine.clearConnection(generation: generation)
             await connection.close()
             if Task.isCancelled { break }
             await report(.reconnecting(failure ?? "соединение потеряно"))

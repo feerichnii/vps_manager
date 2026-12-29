@@ -398,6 +398,19 @@ final class ChainLogicTests: XCTestCase {
         XCTAssertEqual(pending.load(), [])
     }
 
+    func testPendingCleanupTypedLoadKeepsCorruptStateVisible() throws {
+        let directory = FileManager.default.temporaryDirectory.appending(path: "pending-load-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = PendingCleanupStore(url: directory.appending(path: "pending.json"))
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        try Data("{bad".utf8).write(to: directory.appending(path: "pending.json"))
+        if case .corrupt = store.loadState() {
+            // expected
+        } else {
+            XCTFail("corrupt pending-cleanup file must be reported")
+        }
+    }
+
     func testEgressCheckComparesAddressesNotStrings() {
         XCTAssertEqual(TrafficProbe.EgressCheck.evaluate(observed: "203.0.113.10", expected: nil), .unchecked)
         XCTAssertEqual(TrafficProbe.EgressCheck.evaluate(observed: "203.0.113.10", expected: ""), .unchecked)
@@ -417,6 +430,22 @@ final class ChainLogicTests: XCTestCase {
         XCTAssertTrue(TrafficProbe.EgressCheck.isValidAddress("2001:db8::1"))
         XCTAssertFalse(TrafficProbe.EgressCheck.isValidAddress("proxy.example"))
         XCTAssertFalse(TrafficProbe.EgressCheck.isValidAddress("203.0.113.300"))
+    }
+
+    func testOperationStorePruneStopsOnUnreadableFiles() throws {
+        let directory = FileManager.default.temporaryDirectory.appending(path: "ops-corrupt-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: directory) }
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let store = OperationStore(directory: directory, keep: 1)
+        try store.save(DeployOperation(
+            id: UUID(), chainID: UUID(), startedAt: .now, finishedAt: .now, status: .succeeded, plannedServers: [], steps: []
+        ))
+        try Data("broken".utf8).write(to: directory.appending(path: "broken.json"))
+        let before = (try FileManager.default.contentsOfDirectory(atPath: directory.path)).count
+        store.prune()
+        let after = (try FileManager.default.contentsOfDirectory(atPath: directory.path)).count
+        XCTAssertEqual(before, after, "prune must not delete files while some journals are unreadable")
+        XCTAssertFalse(store.loadReport().unreadableFiles.isEmpty)
     }
 
     func testLinkIdentityIsStableValidAndCollisionSafe() {

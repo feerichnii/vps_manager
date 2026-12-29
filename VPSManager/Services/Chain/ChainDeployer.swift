@@ -45,6 +45,7 @@ final class ChainDeployer {
     @ObservationIgnored private let store: OperationStore
     @ObservationIgnored private let pending: PendingCleanupStore
     @ObservationIgnored private var current: DeployOperation?
+    @ObservationIgnored private var pendingLoadIssue: String?
 
     /// Name of the fallback group on the ingress that rules and the default route point to.
     nonisolated static let egressGroup = "egress"
@@ -60,8 +61,26 @@ final class ChainDeployer {
         self.store = store
         self.pending = pending
         store.recoverInterrupted()
-        operation = store.loadAll().first
-        pendingCleanup = pending.load()
+        let journalReport = store.loadReport()
+        operation = journalReport.operations.first
+        switch pending.loadState() {
+        case .missing:
+            pendingCleanup = []
+        case .loaded(let items):
+            pendingCleanup = items
+        case .corrupt(let message):
+            pendingCleanup = []
+            pendingLoadIssue = "Файл cleanup повреждён: \(message)"
+        case .ioError(let message):
+            pendingCleanup = []
+            pendingLoadIssue = "Файл cleanup недоступен: \(message)"
+        }
+        if !journalReport.unreadableFiles.isEmpty {
+            let list = journalReport.unreadableFiles.joined(separator: ", ")
+            lastError = "Часть журналов установки не читается (\(list)); автоматическая очистка отключена до ручной проверки."
+        } else if let issue = pendingLoadIssue {
+            lastError = issue + " Автоматическая очистка отключена до ручной проверки."
+        }
     }
 
     struct Outcome: Sendable {
@@ -279,6 +298,7 @@ final class ChainDeployer {
     }
 
     private func rememberKeys(of links: [NodeStatus.Link], servers: [ServerConfig]) throws {
+        guard pendingLoadIssue == nil else { throw DeployError.cleanupJournalUnavailable(pendingLoadIssue ?? "") }
         let items = links.map { link in
             PendingCleanup(
                 linkName: link.name, host: link.host, port: link.port,
@@ -293,6 +313,7 @@ final class ChainDeployer {
     /// not answer (often it is simply gone) does not fail the deploy: it stays on the list and is asked again next time.
     /// `wanted`: links of this chain; their keys are in use and must stay.
     private func revokePendingKeys(client: RulesdClient, servers: [ServerConfig], wanted: [LinkRemoval.Target]) async throws {
+        guard pendingLoadIssue == nil else { throw DeployError.cleanupJournalUnavailable(pendingLoadIssue ?? "") }
         let items = LinkRemoval.stillPending(pendingCleanup, wanted: wanted)
         try savePending(items)
         for item in items {
@@ -331,6 +352,7 @@ final class ChainDeployer {
     }
 
     private func savePending(_ items: [PendingCleanup]) throws {
+        guard pendingLoadIssue == nil else { throw DeployError.cleanupJournalUnavailable(pendingLoadIssue ?? "") }
         guard items != pendingCleanup else { return }
         try pending.save(items)
         pendingCleanup = items
@@ -609,6 +631,7 @@ enum DeployError: LocalizedError {
     case serverUnknown
     case proxyInUse(String)
     case linkNameConflict(name: String, expected: String, existing: String)
+    case cleanupJournalUnavailable(String)
 
     var errorDescription: String? {
         switch self {
@@ -622,6 +645,9 @@ enum DeployError: LocalizedError {
         case .linkNameConflict(let name, let expected, let existing):
             "Имя связи \(name) уже занято другим узлом (\(existing), ожидался \(expected)). " +
             "Это конфликт идентичности: откройте мастер цепочки, пересохраните и повторите установку."
+        case .cleanupJournalUnavailable(let detail):
+            "Автоочистка временно отключена: локальный журнал cleanup не читается. " +
+            "Проверьте файл pending-cleanup.json вручную и повторите установку. Детали: \(detail)"
         }
     }
 }

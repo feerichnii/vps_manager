@@ -162,6 +162,13 @@ struct PendingCleanup: Codable, Equatable, Sendable, Identifiable {
 }
 
 struct PendingCleanupStore {
+    enum LoadState: Equatable, Sendable {
+        case missing
+        case loaded([PendingCleanup])
+        case corrupt(String)
+        case ioError(String)
+    }
+
     let url: URL
 
     static var standard: PendingCleanupStore {
@@ -169,9 +176,26 @@ struct PendingCleanupStore {
         return PendingCleanupStore(url: support.appending(path: "VPSManager/pending-cleanup.json"))
     }
 
+    func loadState() -> LoadState {
+        do {
+            let data = try Data(contentsOf: url)
+            do {
+                return .loaded(try JSONDecoder().decode([PendingCleanup].self, from: data))
+            } catch {
+                return .corrupt(describe(error))
+            }
+        } catch let error as NSError where error.domain == NSCocoaErrorDomain && error.code == NSFileReadNoSuchFileError {
+            return .missing
+        } catch {
+            return .ioError(describe(error))
+        }
+    }
+
     func load() -> [PendingCleanup] {
-        guard let data = try? Data(contentsOf: url) else { return [] }
-        return (try? JSONDecoder().decode([PendingCleanup].self, from: data)) ?? []
+        switch loadState() {
+        case .loaded(let items): return items
+        case .missing, .corrupt, .ioError: return []
+        }
     }
 
     func save(_ items: [PendingCleanup]) throws {
@@ -208,6 +232,11 @@ enum LinkRemoval {
 
 /// Keeps the most recent deploy journals as one JSON file each under Application Support.
 struct OperationStore {
+    struct LoadReport: Sendable {
+        var operations: [DeployOperation]
+        var unreadableFiles: [String]
+    }
+
     let directory: URL
     var keep = 20
 
@@ -238,22 +267,33 @@ struct OperationStore {
         try handle.synchronize()
     }
 
+    func loadReport() -> LoadReport {
+        let files = (try? FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)) ?? []
+        var operations: [DeployOperation] = []
+        var unreadable: [String] = []
+        for url in files where url.pathExtension == "json" {
+            do {
+                let data = try Data(contentsOf: url)
+                operations.append(try Self.decoder.decode(DeployOperation.self, from: data))
+            } catch {
+                unreadable.append(url.lastPathComponent)
+            }
+        }
+        operations.sort { $0.startedAt > $1.startedAt }
+        return LoadReport(operations: operations, unreadableFiles: unreadable)
+    }
+
     /// Newest first. Files that cannot be read are skipped: one damaged journal must not hide the others.
     func loadAll() -> [DeployOperation] {
-        let files = (try? FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)) ?? []
-        return files
-            .filter { $0.pathExtension == "json" }
-            .compactMap { url -> DeployOperation? in
-                guard let data = try? Data(contentsOf: url) else { return nil }
-                return try? Self.decoder.decode(DeployOperation.self, from: data)
-            }
-            .sorted { $0.startedAt > $1.startedAt }
+        loadReport().operations
     }
 
     /// A deploy still marked `running` belongs to a previous app session that ended before it finished.
     /// A step that was still `running` has an unknown outcome.
     func recoverInterrupted() {
-        for var operation in loadAll() where operation.status == .running {
+        let report = loadReport()
+        guard report.unreadableFiles.isEmpty else { return }
+        for var operation in report.operations where operation.status == .running {
             operation.status = .interrupted
             for index in operation.steps.indices where operation.steps[index].state == .running {
                 operation.steps[index].state = .unknown
@@ -263,7 +303,10 @@ struct OperationStore {
     }
 
     func prune() {
-        for operation in loadAll().dropFirst(keep) {
+        let report = loadReport()
+        guard report.unreadableFiles.isEmpty else { return }
+        let terminal: Set<DeployOperation.Status> = [.succeeded, .failed, .interrupted]
+        for operation in report.operations.filter({ terminal.contains($0.status) }).dropFirst(keep) {
             try? FileManager.default.removeItem(at: fileURL(for: operation.id))
         }
     }
