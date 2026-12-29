@@ -12,6 +12,7 @@ import (
 )
 
 type secretView struct {
+	Changed       bool  `json:"changed"`
 	Pending       bool  `json:"pending"`
 	SecretChanged *bool `json:"secret_changed"`
 }
@@ -92,12 +93,26 @@ func TestSecretOnlyChangeIsPendingUntilApplied(t *testing.T) {
 	if out := setProxy(t, e.root, "http://u:hunter2@proxy.example:8080"); !strings.Contains(out, `"changed": false`) || generation(t, e.root) != afterSet {
 		t.Fatalf("тот же set изменил поколение: %s", out)
 	}
+	var repeat secretView
+	if err := json.Unmarshal([]byte(setProxy(t, e.root, "http://u:hunter2@proxy.example:8080")), &repeat); err != nil {
+		t.Fatal(err)
+	}
+	if repeat.Changed || !repeat.Pending {
+		t.Fatalf("повторный set до apply должен быть changed=false pending=true: %+v", repeat)
+	}
 
 	code, out := run(t, e.root, "apply", "--json")
 	if code != 0 {
 		t.Fatal(out)
 	}
 	expectSecretChanged(t, e.root, ptr(false), false)
+	var after secretView
+	if err := json.Unmarshal([]byte(setProxy(t, e.root, "http://u:hunter2@proxy.example:8080")), &after); err != nil {
+		t.Fatal(err)
+	}
+	if after.Changed || after.Pending {
+		t.Fatalf("повторный set после apply должен быть changed=false pending=false: %+v", after)
+	}
 	var res struct {
 		OperationID string `json:"operation_id"`
 	}

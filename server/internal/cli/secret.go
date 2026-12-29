@@ -116,7 +116,7 @@ func cmdSecretSet(ctx *Context, args []string) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	return secretSetResult{Name: *name, Changed: changed, Pending: changed}, nil
+	return secretSetResult{Name: *name, Changed: changed, Pending: secretPending(ctx)}, nil
 }
 
 func cmdSecretUnset(ctx *Context, args []string) (any, error) {
@@ -140,7 +140,16 @@ func cmdSecretUnset(ctx *Context, args []string) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	return secretSetResult{Name: *name, Changed: changed, Pending: changed}, nil
+	return secretSetResult{Name: *name, Changed: changed, Pending: secretPending(ctx)}, nil
+}
+
+func secretPending(c *Context) bool {
+	cfg, err := os.ReadFile(c.Paths.Mihomo())
+	if err != nil {
+		return true
+	}
+	changed := c.secretChanged(cfg)
+	return changed == nil || *changed
 }
 
 // writeEnvVar заменяет (или удаляет при пустом value) строку NAME=… в env, сохраняя остальные
