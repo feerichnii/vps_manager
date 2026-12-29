@@ -194,11 +194,12 @@ struct RulesdClient: Sendable {
             pause = min(pause * 2, 8)
             guard let status = try? await operation(id, on: server) else { continue }
             seen = status.operation
-            guard status.operation.finished else { continue }
             switch status.operation.outcome {
             case .committed:
+                guard status.operation.finished else { continue }
                 if let result = status.operation.result { return result }
             case .rolledBack:
+                guard status.operation.finished else { continue }
                 let failure = status.operation.error
                 throw RulesdError.server(
                     code: failure?.code ?? RulesdError.Kind.interrupted.rawValue,
@@ -212,7 +213,8 @@ struct RulesdClient: Sendable {
                     detail: "операция \(id)"
                 )
             case .unknown:
-                break
+                if status.operation.finished { break }
+                continue
             }
             break
         }
