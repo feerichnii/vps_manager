@@ -35,7 +35,9 @@ verify-manifest: server
 	python3 scripts/verify_manifest.py $(SERVER_BIN)
 	python3 scripts/verify_manifest.py --self-test
 
-# Распространение: без Developer ID и данных нотаризации завершается ошибкой. Ключи в репозиторий не пишутся.
+# Опциональный gate для сценария распространения:
+# RELEASE_DISTRIBUTION=1 make signing-gate
+# Без флага выполняется режим личной ad-hoc установки (проверки пропускаются).
 signing-gate:
 	sh scripts/signing_gate.sh
 

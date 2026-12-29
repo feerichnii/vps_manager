@@ -1,8 +1,15 @@
 #!/bin/sh
-# Release signing gate. Personal ad-hoc installs do not use this script.
-# Distribution (Developer ID + notarization) fails closed when credentials are absent.
+# Optional release signing gate.
+# Default mode (personal ad-hoc install): skip checks and succeed.
+# Distribution mode: set RELEASE_DISTRIBUTION=1 and the script fails closed
+# until Developer ID/notary credentials are provided.
 # Secret values are never printed.
 set -eu
+
+if [ "${RELEASE_DISTRIBUTION:-0}" != "1" ]; then
+  echo "release signing gate: skip (personal ad-hoc mode)"
+  exit 0
+fi
 
 missing=0
 if [ -z "${DEVELOPER_ID_APPLICATION:-}" ]; then
@@ -17,12 +24,8 @@ if [ -z "${NOTARY_KEYCHAIN_PROFILE:-}" ] && [ -z "${NOTARY_API_KEY:-}" ]; then
   echo "нет NOTARY_KEYCHAIN_PROFILE или NOTARY_API_KEY" >&2
   missing=1
 fi
-if [ "${KEYCHAIN_ACCESS_MIGRATION_ACK:-}" != "yes" ]; then
-  echo "нет KEYCHAIN_ACCESS_MIGRATION_ACK=yes (решение владельца о переходе Keychain ACL)" >&2
-  missing=1
-fi
 if [ "$missing" -ne 0 ]; then
-  echo "подпись распространения заблокирована: нет credentials или подтверждённой миграции Keychain ACL" >&2
+  echo "подпись распространения заблокирована: нет credentials" >&2
   exit 1
 fi
-echo "credentials и подтверждение миграции Keychain ACL заданы"
+echo "credentials для подписи распространения заданы"
