@@ -418,4 +418,20 @@ final class ChainLogicTests: XCTestCase {
         XCTAssertFalse(TrafficProbe.EgressCheck.isValidAddress("proxy.example"))
         XCTAssertFalse(TrafficProbe.EgressCheck.isValidAddress("203.0.113.300"))
     }
+
+    func testLinkIdentityIsStableValidAndCollisionSafe() {
+        let serverID = UUID(uuidString: "11111111-2222-3333-4444-555555555555")!
+        let stable = LinkIdentity.stableName(for: serverID)
+        XCTAssertEqual(stable, "eg-111111112222333344445555")
+        XCTAssertTrue(LinkIdentity.isValid(stable))
+
+        var used = Set([stable])
+        let second = LinkIdentity.allocate(serverID: serverID, used: &used)
+        XCTAssertNotEqual(second, stable)
+        XCTAssertTrue(LinkIdentity.isValid(second))
+        XCTAssertTrue(used.contains(second))
+
+        XCTAssertFalse(LinkIdentity.isValid("egress/1"))
+        XCTAssertFalse(LinkIdentity.isValid("-egress"))
+    }
 }

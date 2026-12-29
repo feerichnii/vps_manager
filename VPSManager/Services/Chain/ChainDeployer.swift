@@ -146,9 +146,30 @@ final class ChainDeployer {
                 try await client.linkKeygen(on: ingress.server)
             }
 
-            for (index, node) in chain.egress.enumerated() {
-                let name = node.linkName ?? "egress-\(index + 1)"
+            var usedLinkNames: Set<String> = []
+            for node in chain.egress {
+                let preferred = node.linkName.flatMap { LinkIdentity.isValid($0) ? $0 : nil }
+                let name = preferred.flatMap { usedLinkNames.contains($0) ? nil : $0 }
+                    ?? LinkIdentity.allocate(serverID: node.server.id, used: &usedLinkNames)
+                usedLinkNames.insert(name)
                 outcome.linkNames[node.id] = name
+            }
+
+            let ingressLinks = try await client.status(on: ingress.server).links
+            for node in chain.egress {
+                guard let name = outcome.linkNames[node.id] else { continue }
+                if let existing = ingressLinks.first(where: { $0.name == name }),
+                   (existing.host != node.server.host || existing.port != node.server.port) {
+                    throw DeployError.linkNameConflict(
+                        name: name,
+                        expected: "\(node.server.host):\(node.server.port)",
+                        existing: "\(existing.host):\(existing.port)"
+                    )
+                }
+            }
+
+            for node in chain.egress {
+                guard let name = outcome.linkNames[node.id] else { continue }
                 let auth = try await step(node.server.name, "Разрешить связь \(name)", summary: { _ in "ключ ingress принят" }) {
                     try await client.linkAuthorize(name: name, publicKey: key.publicKey, on: node.server)
                 }
@@ -587,6 +608,7 @@ enum DeployError: LocalizedError {
     case noAlternativeRoute
     case serverUnknown
     case proxyInUse(String)
+    case linkNameConflict(name: String, expected: String, existing: String)
 
     var errorDescription: String? {
         switch self {
@@ -597,6 +619,9 @@ enum DeployError: LocalizedError {
         case .linkDown(let name): "Связь \(name) создана, но порт на ingress не открылся: смотрите журнал selfvpn-link@\(name)"
         case .noAlternativeRoute: "Старая связь оставлена: ни один egress из цепочки пока не проходит проверку mihomo. Остальные изменения применены. Проверьте оставшиеся egress и повторите установку."
         case .serverUnknown: "сервера нет в приложении"
+        case .linkNameConflict(let name, let expected, let existing):
+            "Имя связи \(name) уже занято другим узлом (\(existing), ожидался \(expected)). " +
+            "Это конфликт идентичности: откройте мастер цепочки, пересохраните и повторите установку."
         }
     }
 }

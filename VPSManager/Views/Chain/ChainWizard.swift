@@ -246,18 +246,16 @@ struct ChainWizard: View {
         // Keep link names stable for egress nodes that stay in the chain: the ingress already has units for them.
         var linkNames: [UUID: String] = [:]
         for node in existing where node.role == .egress { linkNames[node.serverID] = node.linkName }
-        var used = Set(linkNames.values)
         for node in existing { context.delete(node) }
 
         context.insert(ChainNode(chainID: target.id, serverID: ingressID, role: .ingress))
+        var used: Set<String> = []
         for (index, serverID) in egressIDs.enumerated() {
-            var link = linkNames[serverID]
-            if link == nil {
-                var n = 1
-                while used.contains("egress-\(n)") { n += 1 }
-                link = "egress-\(n)"
-                used.insert(link!)
+            let preserved = linkNames[serverID].flatMap { name in
+                LinkIdentity.isValid(name) && !used.contains(name) ? name : nil
             }
+            let link = preserved ?? LinkIdentity.allocate(serverID: serverID, used: &used)
+            used.insert(link)
             let node = ChainNode(chainID: target.id, serverID: serverID, role: .egress, order: index, linkName: link)
             let expected = expectedIPs[serverID]?.trimmingCharacters(in: .whitespaces) ?? ""
             node.expectedEgressIP = expected.isEmpty ? nil : expected
