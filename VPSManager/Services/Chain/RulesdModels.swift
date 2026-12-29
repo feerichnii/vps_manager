@@ -422,10 +422,57 @@ struct NodeStatus: Decodable, Sendable, Equatable {
     var recoveryRequired: Bool? = nil
     /// Secrets in env changed since the last apply; nil — unknown.
     var secretChanged: Bool? = nil
+    /// An operation on the node was cut off before commit: `runtimeState` is what runs now, the next mutation
+    /// starts with recovery. nil — none, or an older server.
+    var recoveryPending: Bool? = nil
+    /// The server could not read its operation journal; mutations there are refused.
+    var recoveryJournalError: String? = nil
 
     enum CodingKeys: String, CodingKey {
         case role, mihomo, links, groups, authorized
         case secretChanged = "secret_changed"
+        case recoveryPending = "recovery_pending"
+        case recoveryJournalError = "recovery_journal_error"
+    }
+}
+
+/// Answer of `link revoke`: the key is gone for new logins; what happened to open sessions is said separately.
+struct LinkRevoked: Decodable, Sendable, Equatable {
+    let name: String
+    let changed: Bool
+    let keyRemoved: Bool
+    let sessionsDropped: Bool
+    /// "none" | "unknown"; nil — the key was not there (older server: always nil).
+    let sessionsRemaining: String?
+    /// "other_links_authorized" | "pkill_failed".
+    let sessionsDropReason: String?
+
+    enum CodingKeys: String, CodingKey {
+        case name, changed
+        case keyRemoved = "key_removed"
+        case sessionsDropped = "sessions_dropped"
+        case sessionsRemaining = "sessions_remaining"
+        case sessionsDropReason = "sessions_drop_reason"
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        name = try c.decode(String.self, forKey: .name)
+        changed = try c.decode(Bool.self, forKey: .changed)
+        keyRemoved = try c.decodeIfPresent(Bool.self, forKey: .keyRemoved) ?? changed
+        sessionsDropped = try c.decodeIfPresent(Bool.self, forKey: .sessionsDropped) ?? false
+        sessionsRemaining = try c.decodeIfPresent(String.self, forKey: .sessionsRemaining)
+        sessionsDropReason = try c.decodeIfPresent(String.self, forKey: .sessionsDropReason)
+    }
+
+    /// One line for the deploy journal.
+    var summary: String {
+        guard keyRemoved else { return "ключа уже не было" }
+        switch sessionsRemaining {
+        case "none": return "ключ удалён, открытые сеансы оборваны"
+        case "unknown" where sessionsDropReason == "other_links_authorized": return "ключ удалён; открытые сеансы могли остаться (на узле есть другие связи)"
+        default: return sessionsDropped ? "ключ удалён, сеансы оборваны" : "ключ удалён; состояние открытых сеансов неизвестно"
+        }
     }
 }
 
@@ -438,6 +485,8 @@ extension NodeStatus {
         groups = try c.decode([Group].self, forKey: .groups)
         authorized = try c.decode([String].self, forKey: .authorized)
         secretChanged = try c.decodeIfPresent(Bool.self, forKey: .secretChanged)
+        recoveryPending = try c.decodeIfPresent(Bool.self, forKey: .recoveryPending)
+        recoveryJournalError = try c.decodeIfPresent(String.self, forKey: .recoveryJournalError)
         let op = try decoder.container(keyedBy: RulesdOperationKeys.self)
         operationID = try op.decodeIfPresent(String.self, forKey: .operationID)
         runtimeState = try op.decodeIfPresent(RulesdRuntimeState.self, forKey: .runtimeState) ?? .unknown

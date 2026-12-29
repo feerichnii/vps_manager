@@ -191,7 +191,7 @@ struct AddServerWizard: View {
                     HStack { ProgressView().controlSize(.small); Text("Применяю…") }
                 case .done(let report):
                     Label("Вход по паролю отключён", systemImage: "lock.fill").foregroundStyle(.green)
-                    Text(report).font(.caption.monospaced()).foregroundStyle(.secondary).textSelection(.enabled)
+                    Text(report).font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
                 case .failed(let message):
                     Label(message, systemImage: "exclamationmark.triangle.fill").foregroundStyle(.orange)
                     Button("Повторить…") { confirmHardening = true }

@@ -302,6 +302,19 @@ final class RulesdContractTests: XCTestCase {
         XCTAssertTrue(why.contains("восстановление"), why)
     }
 
+    func testUnfinishedServerOperationDegradesTheChain() {
+        var egress = NodeStatus(
+            role: "egress", mihomo: .init(active: true, controller: true, controllerError: nil),
+            links: [], groups: [], authorized: [], recoveryPending: true
+        )
+        guard case .degraded(let why) = health(ingress: status(), egress: egress) else { return XCTFail("pending") }
+        XCTAssertTrue(why.contains("незакрытая операция"), why)
+        egress.recoveryPending = nil
+        egress.recoveryJournalError = "журнал повреждён"
+        guard case .degraded(let broken) = health(ingress: status(), egress: egress) else { return XCTFail("journal") }
+        XCTAssertTrue(broken.contains("журнал повреждён"), broken)
+    }
+
     // MARK: - Operation status (T12)
 
     func testOperationStatusTellsCommittedFromRolledBack() throws {

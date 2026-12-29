@@ -116,6 +116,14 @@ final class ChainStatusService {
         }
         if !dead.isEmpty { problems.append("недоступно: " + dead.map(\.name).joined(separator: ", ")) }
         if status.runtimeState == .degraded { problems.append("\(ingress.server.name): сервер сообщает о деградации") }
+        for node in [ingress] + config.egress {
+            guard let state = nodes[node.id]?.status else { continue }
+            if let why = state.recoveryJournalError, !why.isEmpty {
+                problems.append("\(node.server.name): журнал операций не читается (\(why)), см. docs/RECOVERY.md")
+            } else if state.recoveryPending == true {
+                problems.append("\(node.server.name): незакрытая операция, следующая установка или apply начнёт с восстановления")
+            }
+        }
         guard problems.isEmpty else { return .degraded(problems.joined(separator: "; ")) }
         let proven = status.mihomo.controller && status.links.contains { $0.alive == true && $0.unit == "active" }
         return proven ? .ok : .unknown

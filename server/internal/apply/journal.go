@@ -254,6 +254,12 @@ func (o *opLog) snapshot() ([]byte, error) {
 // openOps читает журналы операций, старые первыми. Каталог без журнала — обрыв в begin
 // до любой мутации: он удаляется.
 func openOps(opsDir string, now func() time.Time) ([]*opLog, error) {
+	return readOps(opsDir, now, true)
+}
+
+// readOps с cleanup=false ничего не удаляет: без блокировки каталог без журнала может быть
+// операцией, которую другой процесс как раз начинает.
+func readOps(opsDir string, now func() time.Time, cleanup bool) ([]*opLog, error) {
 	entries, err := os.ReadDir(opsDir)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil, nil
@@ -269,7 +275,9 @@ func openOps(opsDir string, now func() time.Time) ([]*opLog, error) {
 		dir := filepath.Join(opsDir, e.Name())
 		data, err := os.ReadFile(filepath.Join(dir, journalName))
 		if errors.Is(err, os.ErrNotExist) {
-			_ = os.RemoveAll(dir)
+			if cleanup {
+				_ = os.RemoveAll(dir)
+			}
 			continue
 		}
 		if err != nil {
@@ -313,6 +321,22 @@ func pruneOps(ops []*opLog) {
 	for i := 0; i < len(done)-keepFinished; i++ {
 		_ = os.RemoveAll(done[i].dir)
 	}
+}
+
+// HasUnfinished — в журнале есть незакрытая операция, дошедшая до снимка: runtime может расходиться с
+// файлами, и следующая мутация начнёт с восстановления. Фаза accepted не считается: она ничего не меняла.
+// Только чтение, блокировка не нужна; идущую операцию вызывающий отличает сам. Ошибка — журнал не читается.
+func HasUnfinished(opsDir string) (bool, error) {
+	ops, err := readOps(opsDir, time.Now, false)
+	if err != nil {
+		return false, err
+	}
+	for _, o := range unfinished(ops, "") {
+		if o.j.Phase != PhaseAccepted {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 // ReadOperation возвращает журнал операции по ID.

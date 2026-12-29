@@ -306,7 +306,8 @@ final class ChainDeployer {
         } catch {
             lastError = describe(error)
             do {
-                try persist(.failed)
+                // reconcile() picks up only interrupted and unknown deploys.
+                try persist(log.last?.status == .unknown ? .unknown : .failed)
             } catch {
                 markUnknown(describe(error) + ". Журнал после сбоя не записан.")
             }
@@ -372,7 +373,7 @@ final class ChainDeployer {
                     throw DeployError.serverUnknown
                 }
                 let revoked = try await revokeIfOurs(item.linkName, on: server, client: client)
-                finishLast(.done, detail: revoked ? "отозван" : "уже отозван")
+                finishLast(.done, detail: revoked?.summary ?? "уже отозван")
             } catch {
                 finishLast(.skipped, detail: "не отозван, повторим при следующей установке: \(describe(error))")
             }
@@ -381,12 +382,11 @@ final class ChainDeployer {
         }
     }
 
-    /// false when the node no longer lists the key.
-    private func revokeIfOurs(_ linkName: String, on server: ServerConfig, client: RulesdClient) async throws -> Bool {
+    /// nil when the node no longer lists the key.
+    private func revokeIfOurs(_ linkName: String, on server: ServerConfig, client: RulesdClient) async throws -> LinkRevoked? {
         let status = try await client.status(on: server)
-        guard LinkRemoval.ownsManagedKey(authorized: status.authorized, linkName: linkName) else { return false }
-        _ = try await client.linkRevoke(name: linkName, on: server)
-        return true
+        guard LinkRemoval.ownsManagedKey(authorized: status.authorized, linkName: linkName) else { return nil }
+        return try await client.linkRevoke(name: linkName, on: server)
     }
 
     /// The user says the old node is gone or was cleaned by hand. Nothing is changed on any server.
@@ -679,7 +679,10 @@ final class ChainDeployer {
             return value
         } catch {
             if log.last?.status != .unknown {
-                finishLast(.failed, detail: describe(error))
+                // A lost answer is not a failure: the server may have done the work. The journal says "unknown"
+                // and the next launch asks the server by operation ID.
+                let lost = (error as? RulesdError)?.kind == .timeout
+                finishLast(lost ? .unknown : .failed, detail: describe(error))
                 try? persist()
             }
             throw error

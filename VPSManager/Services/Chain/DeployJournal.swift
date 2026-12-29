@@ -18,7 +18,7 @@ struct DeployOperation: Codable, Identifiable, Equatable, Sendable {
         case failed
         /// The app stopped while the deploy was running, so what reached the servers is unknown.
         case interrupted
-        /// A step may have reached a server, but the journal could not be written afterwards.
+        /// A step may have reached a server, but its answer was lost or the journal could not be written afterwards.
         case unknown
     }
 
@@ -110,7 +110,8 @@ enum RecoveryPlan {
             if let note = operation.reconcileNote, !note.isEmpty { text += " " + note }
             return text
         case .unknown:
-            var text = "Журнал установки не записался после шага на сервере, поэтому успех не подтверждён. "
+            let at = operation.steps.last.map { " на шаге «\($0.title)» на \($0.server)" } ?? ""
+            var text = "Установка остановлена\(at), успех не подтверждён: потерян ответ сервера или не записался журнал. "
                 + "Не считайте установку завершённой. Сверьте узлы и повторите «Установить / обновить»."
             if let note = operation.reconcileNote, !note.isEmpty { text += " " + note }
             return text

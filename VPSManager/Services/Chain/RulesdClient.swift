@@ -345,7 +345,7 @@ struct RulesdClient: Sendable {
         }
     }
 
-    func linkRevoke(name: String, on egress: ServerConfig) async throws -> LinkRemoved {
+    func linkRevoke(name: String, on egress: ServerConfig) async throws -> LinkRevoked {
         try await call(["link", "revoke", "--name", name], on: egress, timeout: Self.mutationTimeout, mutating: true)
     }
 

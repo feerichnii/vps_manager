@@ -548,6 +548,8 @@ enum ChainPresentation {
         guard let status else { return nil }
         var parts: [String] = []
         if status.recoveryRequired == true { parts.append("нужно ручное восстановление") }
+        if status.recoveryPending == true { parts.append("незакрытая операция") }
+        if status.recoveryJournalError?.isEmpty == false { parts.append("журнал операций не читается") }
         parts.append(status.mihomo.active ? "mihomo работает" : "mihomo остановлен")
         if diff?.pending == true { parts.append("есть неприменённые правки") }
         if diff?.secretChanged == true { parts.append("секрет изменён — примените") }

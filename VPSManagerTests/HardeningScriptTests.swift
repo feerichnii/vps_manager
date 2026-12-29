@@ -259,6 +259,9 @@ final class HardeningScriptTests: XCTestCase {
         let host = try dropInHost(matchBlock: "Match User somebody-else\n    PasswordAuthentication yes\n")
         let result = try host.run(script(host))
         XCTAssertEqual(result.status, 0, result.err)
+        let report = PasswordAuthHardening.parseReport(result.out)
+        XCTAssertEqual(report.matchWarning, "Match User somebody-else => passwordauthentication=yes", result.out)
+        XCTAssertNotNil(report.operationID)
     }
 
     func testKbdInteractiveStillEnabledFailsTheCheck() throws {
@@ -642,9 +645,10 @@ final class HardeningFlowTests: XCTestCase {
         let server = server(port: sshd.port, hostKey: try sshd.hostKeyLine)
 
         let report = try await PasswordAuthHardening.disable(on: server, using: pool, paths: host.paths)
-        XCTAssertTrue(report.contains("passwordauthentication=no"), report)
+        XCTAssertTrue(report.hasPrefix("Вход по паролю отключён"), report)
+        XCTAssertTrue(report.contains("sshd_config.vpsmanager-"), report)
         XCTAssertTrue(host.configText.hasPrefix("# vpsmanager-hardening begin\nPasswordAuthentication no"))
-        let id = try XCTUnwrap(PasswordAuthHardening.parseReport(report).operationID)
+        let id = try XCTUnwrap(FileManager.default.contentsOfDirectory(atPath: host.state.path).first { UUID(uuidString: $0) != nil })
         XCTAssertTrue(host.marker("committed", of: id), "a verified operation is committed")
         XCTAssertFalse(host.lockExists)
         await pool.disconnectAll()

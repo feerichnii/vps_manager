@@ -378,6 +378,7 @@ enum PasswordAuthHardening {
         # operation for the current connection; it only explains that the hardening is not global.
         MATCH_WARN="$($SUDO awk '
           function trim(s) { gsub(/^[[:space:]]+|[[:space:]]+$/, "", s); return s }
+          FNR == 1 { ctx="" }
           {
             line=$0
             sub(/[[:space:]]*#.*/, "", line)
@@ -389,7 +390,8 @@ enum PasswordAuthHardening {
             key=a[1]
             val=(length(a) > 1 ? a[2] : "")
             if (ctx != "" && (key == "passwordauthentication" || key == "kbdinteractiveauthentication" || key == "challengeresponseauthentication") && val == "yes") {
-              print ctx " => " key "=" val
+              w = ctx " => " key "=" val
+              if (!(w in seen)) { seen[w]=1; print w }
             }
           }
         ' "$CFG" "$DROPDIR"/*.conf 2>/dev/null || true)"
@@ -479,14 +481,36 @@ enum PasswordAuthHardening {
         var backup: String?
         var mode: String?
         var operationID: String?
+        /// `Match` blocks that still allow passwords for other users or addresses (`warning_match=`), if any.
+        var matchWarning: String?
+
+        /// What the user reads. The raw `OK …` line stays in `summary` for logs and tests.
+        var message: String {
+            var text = "Вход по паролю отключён"
+            if let mode { text += mode == "dropin" ? " (файл в sshd_config.d)" : " (блок в sshd_config)" }
+            if let backup { text += ", резервная копия \(backup)" }
+            text += "."
+            if let matchWarning {
+                text += " Внимание: для других пользователей или адресов пароль остаётся разрешён — "
+                    + matchWarning.replacingOccurrences(of: ";", with: "; ") + ". Проверьте блоки Match в sshd_config."
+            }
+            return text
+        }
     }
 
     static func parseReport(_ stdout: String) -> Report {
         let line = stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+        // The warning is the last field and contains spaces.
+        let tail = line.range(of: " warning_match=")
+        let fields = tail.map { line[..<$0.lowerBound] } ?? line[...]
+        let warning = tail.map { line[$0.upperBound...].trimmingCharacters(in: .whitespaces) } ?? ""
         func value(_ key: String) -> String? {
-            line.split(separator: " ").first { $0.hasPrefix(key + "=") }.map { String($0.dropFirst(key.count + 1)) }
+            fields.split(separator: " ").first { $0.hasPrefix(key + "=") }.map { String($0.dropFirst(key.count + 1)) }
         }
-        return Report(summary: line, backup: value("backup"), mode: value("mode"), operationID: value("op"))
+        return Report(
+            summary: line, backup: value("backup"), mode: value("mode"), operationID: value("op"),
+            matchWarning: warning.isEmpty ? nil : warning
+        )
     }
 
     /// Runs the hardening, then proves key login still works on a *separate* connection while the original
@@ -537,7 +561,7 @@ enum PasswordAuthHardening {
             throw Failure.commitUnconfirmed(operationID)
         }
         switch committed.exitCode {
-        case 0: return report.summary
+        case 0: return report.message
         case 27: throw Failure.rolledBackByTimer
         case 26: throw Failure.recoveryRequired(operationID)
         default: throw Failure.commitUnconfirmed(operationID)

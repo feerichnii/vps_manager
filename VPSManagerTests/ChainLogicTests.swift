@@ -509,4 +509,35 @@ final class ChainLogicTests: XCTestCase {
         XCTAssertFalse(LinkIdentity.isValid("egress/1"))
         XCTAssertFalse(LinkIdentity.isValid("-egress"))
     }
+
+    func testStatusDecodesRecoveryPendingAndRevokeAnswer() throws {
+        let status = """
+        {"role":"ingress","mihomo":{"active":true,"controller":true},"links":[],"groups":[],"authorized":[],"recovery_pending":true}
+        """
+        XCTAssertEqual(try JSONDecoder().decode(NodeStatus.self, from: Data(status.utf8)).recoveryPending, true)
+        let old = """
+        {"role":"ingress","mihomo":{"active":true,"controller":true},"links":[],"groups":[],"authorized":[]}
+        """
+        XCTAssertNil(try JSONDecoder().decode(NodeStatus.self, from: Data(old.utf8)).recoveryPending)
+
+        let revoked = try JSONDecoder().decode(LinkRevoked.self, from: Data("""
+        {"name":"a","changed":true,"key_removed":true,"sessions_dropped":false,"sessions_remaining":"unknown","sessions_drop_reason":"other_links_authorized"}
+        """.utf8))
+        XCTAssertTrue(revoked.summary.contains("могли остаться"))
+        let legacy = try JSONDecoder().decode(LinkRevoked.self, from: Data(#"{"name":"a","changed":true,"sessions_dropped":true}"#.utf8))
+        let notDropped = try JSONDecoder().decode(LinkRevoked.self, from: Data("""
+        {"name":"a","changed":true,"key_removed":true,"sessions_dropped":false,"sessions_remaining":"unknown","sessions_drop_reason":"pkill_failed"}
+        """.utf8))
+        XCTAssertFalse(notDropped.summary.contains("другие связи"), notDropped.summary)
+        XCTAssertTrue(legacy.keyRemoved)
+        XCTAssertTrue(legacy.summary.contains("оборваны"))
+    }
+
+    func testHardeningReportMessageCarriesMatchWarning() {
+        let line = "OK passwordauthentication=no kbdinteractiveauthentication=no permitrootlogin=n/a backup=/etc/ssh/sshd_config.vpsmanager-1.bak mode=dropin op=x warning_match=Match User deploy => passwordauthentication=yes"
+        let report = PasswordAuthHardening.parseReport(line)
+        XCTAssertEqual(report.matchWarning, "Match User deploy => passwordauthentication=yes")
+        XCTAssertTrue(report.message.contains("пароль остаётся разрешён"))
+        XCTAssertNil(PasswordAuthHardening.parseReport(String(line.split(separator: " warning_match")[0])).matchWarning)
+    }
 }

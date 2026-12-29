@@ -273,3 +273,47 @@ func TestRunRequestReturnsRecoveryRequiredWhenFinishWriteFails(t *testing.T) {
 		t.Fatalf("err = %+v", e)
 	}
 }
+
+// status предупреждает о незакрытой операции: runtime_state описывает текущий процесс, а не желаемое состояние.
+func TestStatusReportsRecoveryPending(t *testing.T) {
+	e := installRole(t, "ingress")
+	p := paths.Paths{Root: e.root}
+	get := func() string {
+		t.Helper()
+		code, out := run(t, e.root, "status", "--json")
+		if code != 0 {
+			t.Fatalf("%d %s", code, out)
+		}
+		return out
+	}
+	if out := get(); strings.Contains(out, "recovery_") {
+		t.Fatalf("без незакрытых операций полей быть не должно: %s", out)
+	}
+	dir := filepath.Join(p.Operations(), otherOp)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	get()
+	if _, err := os.Stat(dir); err != nil {
+		t.Fatalf("status удалил каталог начинающейся операции: %v", err)
+	}
+	journal := filepath.Join(dir, "journal.json")
+	writeFile(t, journal, `{"id":"`+otherOp+`","kind":"apply","phase":"replaced"}`, 0o600)
+
+	unlock, err := fsutil.Lock(context.Background(), filepath.Join(p.Etc(), ".lock"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	running := get()
+	unlock()
+	if strings.Contains(running, "recovery_pending") {
+		t.Fatalf("идущая операция показана как оборванная: %s", running)
+	}
+	if out := get(); !strings.Contains(out, `"recovery_pending": true`) {
+		t.Fatal(out)
+	}
+	writeFile(t, journal, `{bad`, 0o600)
+	if out := get(); !strings.Contains(out, "recovery_journal_error") || strings.Contains(out, "recovery_pending") {
+		t.Fatal(out)
+	}
+}
