@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"context"
 	"fmt"
 	"net"
 	"os"
@@ -8,9 +9,13 @@ import (
 	"regexp"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/feerichnii/vps_manager/server/internal/fsutil"
+	"github.com/feerichnii/vps_manager/server/internal/node"
 	"github.com/feerichnii/vps_manager/server/internal/paths"
 	"github.com/feerichnii/vps_manager/server/internal/readiness/readinesstest"
+	"github.com/feerichnii/vps_manager/server/internal/rules"
 )
 
 type installEnv struct {
@@ -187,6 +192,46 @@ func TestInstallUpgradeSwitchesRelease(t *testing.T) {
 	// узел и ключи не тронуты
 	if _, err := os.Stat(p.Node()); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestInstallReadsNodeUnderLock(t *testing.T) {
+	e := newInstallEnv(t)
+	p := paths.Paths{Root: e.root}
+	if code, out := run(t, e.root, "install", "--role", "ingress", "--release-dir", makeRelease(t, 1, "v1.19.2", true), "--socks-port", fmt.Sprint(e.port)); code != 0 {
+		t.Fatal(out)
+	}
+	unlock, err := fsutil.Lock(context.Background(), filepath.Join(p.Etc(), ".lock"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unlock()
+
+	type result struct {
+		code int
+		out  string
+	}
+	done := make(chan result, 1)
+	go func() {
+		code, out := runWithEnv(t, e.root, Env{Version: "0.3.0", Geteuid: func() int { return 0 }, LockWait: 2 * time.Second},
+			"install", "--role", "ingress", "--release-dir", makeRelease(t, 1, "v1.19.2", true))
+		done <- result{code: code, out: out}
+	}()
+
+	time.Sleep(120 * time.Millisecond)
+	n := node.FromLegacy(rules.RoleEgress, e.port, "")
+	if err := node.Save(p.Node(), n); err != nil {
+		t.Fatal(err)
+	}
+	unlock()
+
+	got := <-done
+	if got.code == 0 {
+		t.Fatalf("ожидалась ошибка: %s", got.out)
+	}
+	errBody := decodeError(t, got.out)
+	if errBody["code"] != "validation" || !strings.Contains(errBody["message"].(string), "узел уже установлен с ролью egress") {
+		t.Fatalf("ожидался отказ по новой роли под lock: code=%v out=%s", errBody["code"], got.out)
 	}
 }
 

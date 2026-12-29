@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"context"
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/json"
@@ -12,7 +13,9 @@ import (
 	"regexp"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/feerichnii/vps_manager/server/internal/fsutil"
 	"github.com/feerichnii/vps_manager/server/internal/node"
 	"github.com/feerichnii/vps_manager/server/internal/paths"
 )
@@ -398,6 +401,44 @@ func TestLinkAddUnreachableKeepsConfig(t *testing.T) {
 	}
 	if linkNode(t, e.root).Find("a") == nil {
 		t.Error("служба продолжит попытки, поэтому настройка должна остаться")
+	}
+}
+
+func TestLinkAddReadsNodeUnderLock(t *testing.T) {
+	e := installRole(t, "ingress")
+	p := paths.Paths{Root: e.root}
+	unlock, err := fsutil.Lock(context.Background(), filepath.Join(p.Etc(), ".lock"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unlock()
+
+	type result struct {
+		code int
+		out  string
+	}
+	done := make(chan result, 1)
+	go func() {
+		code, out := runWithEnv(t, e.root, Env{Version: "0.3.0", Geteuid: func() int { return 0 }, LockWait: 2 * time.Second},
+			"link", "add", "--name", "proxy", "--host", "203.0.113.5", "--local-port", fmt.Sprint(listenPort(t)), "--host-key-file", hostKeyFile(t, 5))
+		done <- result{code: code, out: out}
+	}()
+
+	time.Sleep(120 * time.Millisecond)
+	n := linkNode(t, e.root)
+	n.Outbounds = append(n.Outbounds, node.Outbound{Name: "proxy", Type: node.TypeHTTP, FromEnv: "PROXY_URL"})
+	if err := node.Save(p.Node(), n); err != nil {
+		t.Fatal(err)
+	}
+	unlock()
+
+	got := <-done
+	if got.code == 0 {
+		t.Fatalf("ожидалась ошибка, получено: %s", got.out)
+	}
+	errBody := decodeError(t, got.out)
+	if errBody["code"] != "validation" || !strings.Contains(errBody["message"].(string), "не ссылка socks5") {
+		t.Fatalf("ожидался отказ по новому node.yaml, код=%v, out=%s", errBody["code"], got.out)
 	}
 }
 

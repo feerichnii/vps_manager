@@ -321,18 +321,8 @@ func cmdInstall(ctx *Context, args []string) (any, error) {
 	}
 
 	var existing *node.Node
-	if n, err := node.Read(p.Node()); err == nil {
-		existing = n
-		if n.Role != fl.role {
-			return nil, apperr.Newf(apperr.Validation, "узел уже установлен с ролью %s, а запрошена %s", n.Role, fl.role)
-		}
-	} else if !errors.Is(err, os.ErrNotExist) {
-		return nil, apperr.Wrap(apperr.Validation, "node.yaml не проходит проверку", err)
-	}
 	port := fl.socksPort
-	if existing != nil {
-		port = existing.SocksPort
-	} else if port == 0 {
+	if port == 0 {
 		port = node.DefaultSocksPort
 	}
 	if !ctx.Env.SkipPortCheck && !system.IsActive(paths.MihomoUnit) && ctx.portBusy(port) {
@@ -386,6 +376,19 @@ func cmdInstall(ctx *Context, args []string) (any, error) {
 		return nil, err
 	}
 	defer unlock()
+
+	if n, err := node.Read(p.Node()); err == nil {
+		existing = n
+		if n.Role != fl.role {
+			return nil, apperr.Newf(apperr.Validation, "узел уже установлен с ролью %s, а запрошена %s", n.Role, fl.role)
+		}
+		port = n.SocksPort
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return nil, apperr.Wrap(apperr.Validation, "node.yaml не проходит проверку", err)
+	}
+	if !ctx.Env.SkipPortCheck && !system.IsActive(paths.MihomoUnit) && ctx.portBusy(port) {
+		return nil, apperr.Newf(apperr.Validation, "порт 127.0.0.1:%d уже занят другой программой", port)
+	}
 
 	// 4. env
 	ch, err := ensureEnv(ctx)

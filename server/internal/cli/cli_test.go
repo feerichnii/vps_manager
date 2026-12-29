@@ -31,6 +31,28 @@ func run(t *testing.T, root string, args ...string) (int, string) {
 	return code, out.String()
 }
 
+func runWithEnv(t *testing.T, root string, env Env, args ...string) (int, string) {
+	t.Helper()
+	var out, errb bytes.Buffer
+	if env.Version == "" {
+		env.Version = "0.3.0"
+	}
+	if env.Geteuid == nil {
+		env.Geteuid = func() int { return 0 }
+	}
+	if env.PortWait == 0 {
+		env.PortWait = 300 * time.Millisecond
+	}
+	if env.LockWait == 0 {
+		env.LockWait = 300 * time.Millisecond
+	}
+	env.SkipPortCheck = true
+	env.Stdout = &out
+	env.Stderr = &errb
+	code := Main(append([]string{"--root", root}, args...), env)
+	return code, out.String()
+}
+
 // golden сверяет вывод с testdata/<name>.golden.json. Эти файлы — контракт для VPS Manager:
 // он разбирает ответы rulesd по ним, поэтому правятся только вместе с APIVersion.
 func golden(t *testing.T, name, got string) {

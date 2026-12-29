@@ -104,14 +104,14 @@ func cmdSecretSet(ctx *Context, args []string) (any, error) {
 		// Текст ошибки ParseProxyURL не содержит самого URL (в нём пароль).
 		return nil, apperr.Wrap(apperr.Validation, *name+" не принят", err)
 	}
-	if _, err := loadNode(ctx); err != nil {
-		return nil, err
-	}
 	unlock, err := ctx.lock()
 	if err != nil {
 		return nil, err
 	}
 	defer unlock()
+	if _, err := loadNode(ctx); err != nil {
+		return nil, err
+	}
 	changed, err := ctx.writeEnvVar(*name, value)
 	if err != nil {
 		return nil, err
@@ -128,14 +128,14 @@ func cmdSecretUnset(ctx *Context, args []string) (any, error) {
 	if _, ok := secretNames[*name]; !ok {
 		return nil, apperr.Newf(apperr.Validation, "переменную %q нельзя менять через secret (можно: %s)", *name, strings.Join(secretList(), ", "))
 	}
-	if _, err := loadNode(ctx); err != nil {
-		return nil, err
-	}
 	unlock, err := ctx.lock()
 	if err != nil {
 		return nil, err
 	}
 	defer unlock()
+	if _, err := loadNode(ctx); err != nil {
+		return nil, err
+	}
 	changed, err := ctx.writeEnvVar(*name, "")
 	if err != nil {
 		return nil, err

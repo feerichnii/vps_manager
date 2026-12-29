@@ -1,12 +1,15 @@
 package cli
 
 import (
+	"context"
 	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/feerichnii/vps_manager/server/internal/fsutil"
 	"github.com/feerichnii/vps_manager/server/internal/paths"
 )
 
@@ -83,6 +86,47 @@ func TestSecretUnset(t *testing.T) {
 	got, _ := os.ReadFile(p.Env())
 	if string(got) != "MIHOMO_SECRET=abc\nSELFVPN_SECRETS_GENERATION=1\n" {
 		t.Fatalf("env после unset: %q", got)
+	}
+}
+
+func TestSecretSetReadsNodeUnderLock(t *testing.T) {
+	root := installedRoot(t)
+	p := paths.Paths{Root: root}
+	before, _ := os.ReadFile(p.Env())
+
+	unlock, err := fsutil.Lock(context.Background(), filepath.Join(p.Etc(), ".lock"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unlock()
+
+	type result struct {
+		code int
+		out  string
+	}
+	done := make(chan result, 1)
+	go func() {
+		code, out := runWithEnv(t, root, Env{Version: "0.3.0", Geteuid: func() int { return 0 }, LockWait: 2 * time.Second},
+			"secret", "set", "--name", "PROXY_URL", "--file", secretFile(t, "http://u:p@example.org:8080"))
+		done <- result{code: code, out: out}
+	}()
+
+	time.Sleep(120 * time.Millisecond)
+	if err := os.Remove(p.Node()); err != nil {
+		t.Fatal(err)
+	}
+	unlock()
+
+	got := <-done
+	if got.code == 0 {
+		t.Fatalf("ожидалась ошибка: %s", got.out)
+	}
+	if e := decodeError(t, got.out); e["code"] != "not_installed" {
+		t.Fatalf("ожидался not_installed, получено %v (%s)", e["code"], got.out)
+	}
+	after, _ := os.ReadFile(p.Env())
+	if string(after) != string(before) {
+		t.Fatalf("env изменился при отказе:\n%s", after)
 	}
 }
 

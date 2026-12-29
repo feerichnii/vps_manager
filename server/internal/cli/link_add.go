@@ -129,6 +129,11 @@ func cmdLinkAdd(ctx *Context, args []string) (any, error) {
 		return nil, apperr.Wrap(apperr.Validation, "ключ сервера не принят", err)
 	}
 
+	unlock, err := ctx.lock()
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
 	n, err := requireRole(ctx, rules.RoleIngress, "link add")
 	if err != nil {
 		return nil, err
@@ -136,11 +141,6 @@ func cmdLinkAdd(ctx *Context, args []string) (any, error) {
 	if _, err := os.Stat(filepath.Join(ctx.Paths.Systemd(), units.LinkName)); err != nil {
 		return nil, apperr.New(apperr.NotInstalled, "юнит selfvpn-link@.service не установлен: выполните install")
 	}
-	unlock, err := ctx.lock()
-	if err != nil {
-		return nil, err
-	}
-	defer unlock()
 
 	used := map[int]string{n.SocksPort: "socks_port", n.ControllerPort: "controller_port"}
 	for _, other := range linkEnvNames(ctx) {
@@ -350,15 +350,15 @@ func cmdLinkRemove(ctx *Context, args []string) (any, error) {
 	if !sshkeys.ValidName(*name) {
 		return nil, apperr.Newf(apperr.Validation, "недопустимое имя ссылки %q", *name)
 	}
-	n, err := requireRole(ctx, rules.RoleIngress, "link remove")
-	if err != nil {
-		return nil, err
-	}
 	unlock, err := ctx.lock()
 	if err != nil {
 		return nil, err
 	}
 	defer unlock()
+	n, err := requireRole(ctx, rules.RoleIngress, "link remove")
+	if err != nil {
+		return nil, err
+	}
 
 	p := ctx.Paths
 	res := linkRemoveResult{Name: *name, RemovedGroups: []string{}}
