@@ -89,6 +89,15 @@ final class ChainDeployer {
             finishedAt: nil,
             status: .running,
             plannedServers: ((chain.ingress.map { [$0] } ?? []) + chain.egress).map(\.server.name),
+            plannedNodes: ((chain.ingress.map { [$0] } ?? []) + chain.egress).map { node in
+                DeployOperation.PlannedNode(
+                    nodeID: node.id,
+                    serverID: node.server.id,
+                    serverName: node.server.name,
+                    host: node.server.host,
+                    port: node.server.port
+                )
+            },
             steps: []
         )
         // The plan is on disk before any server is touched. A journal that cannot be written blocks the deploy.
@@ -313,17 +322,43 @@ final class ChainDeployer {
         let client = RulesdClient(pool: pool)
         var parts: [String] = []
         let nodes = (chain.ingress.map { [$0] } ?? []) + chain.egress
-        for name in record.plannedServers {
-            guard let node = nodes.first(where: { $0.server.name == name }) else {
-                parts.append("\(name): узла больше нет в цепочке")
+        let planned = record.plannedNodes.isEmpty ? record.plannedServers.map { name in
+            DeployOperation.PlannedNode(nodeID: UUID(), serverID: UUID(), serverName: name, host: "", port: 0)
+        } : record.plannedNodes
+
+        for item in planned {
+            let label = item.serverName
+            guard let node = resolveNode(item, in: nodes) else {
+                parts.append("\(label): узел не найден (возможна смена плана)")
                 continue
             }
-            if let status = try? await client.status(on: node.server) {
-                let runtime = status.runtimeState.rawValue
-                parts.append("\(name): \(runtime)")
-            } else {
-                parts.append("\(name): сервер не ответил")
+
+            if !item.host.isEmpty && item.port > 0 && (item.host != node.server.host || item.port != node.server.port) {
+                parts.append("\(label): конфликт идентичности (ожидался \(item.host):\(item.port), сейчас \(node.server.host):\(node.server.port))")
+                continue
             }
+
+            var checks: [String] = []
+            let stepOperationIDs = Set(
+                record.steps
+                    .filter { $0.server == label }
+                    .compactMap(\.remoteOperationID)
+            )
+
+            for operationID in stepOperationIDs.sorted() {
+                if let status = try? await client.operation(operationID, on: node.server).operation {
+                    checks.append(operationSummary(status, id: operationID))
+                } else {
+                    checks.append("operation \(operationID): неизвестно")
+                }
+            }
+
+            if let status = try? await client.status(on: node.server) {
+                checks.append("runtime \(status.runtimeState.rawValue)")
+            } else {
+                checks.append("runtime: сервер не ответил")
+            }
+            parts.append("\(label): " + checks.joined(separator: ", "))
         }
         record.reconcileNote = "Сверка: " + parts.joined(separator: "; ") + "."
         do {
@@ -331,6 +366,25 @@ final class ChainDeployer {
             operation = record
         } catch {
             lastError = "Сверка прерванной установки не записана: \(describe(error))"
+        }
+    }
+
+    private func resolveNode(_ planned: DeployOperation.PlannedNode, in nodes: [ChainConfig.Node]) -> ChainConfig.Node? {
+        if let byNodeID = nodes.first(where: { $0.id == planned.nodeID }) { return byNodeID }
+        if let byServerID = nodes.first(where: { $0.server.id == planned.serverID }) { return byServerID }
+        return nodes.first(where: { $0.server.name == planned.serverName })
+    }
+
+    private func operationSummary(_ status: OperationStatus, id: String) -> String {
+        switch status.outcome {
+        case .committed:
+            return "operation \(id): подтверждена"
+        case .rolledBack:
+            return "operation \(id): откат (\(status.phase))"
+        case .recoveryRequired:
+            return "operation \(id): требуется recovery"
+        case .unknown:
+            return "operation \(id): неизвестно (\(status.phase))"
         }
     }
 

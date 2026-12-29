@@ -4,6 +4,14 @@ import Foundation
 /// quit shows up on the next launch instead of disappearing. Holds server names, step titles and error text; the
 /// deployer never puts `PROXY_URL` into any of them.
 struct DeployOperation: Codable, Identifiable, Equatable, Sendable {
+    struct PlannedNode: Codable, Equatable, Sendable {
+        var nodeID: UUID
+        var serverID: UUID
+        var serverName: String
+        var host: String
+        var port: Int
+    }
+
     enum Status: String, Codable, Sendable {
         case running
         case succeeded
@@ -40,9 +48,50 @@ struct DeployOperation: Codable, Identifiable, Equatable, Sendable {
     var status: Status
     /// Servers in the order the deploy visits them (ingress first).
     var plannedServers: [String]
+    /// Immutable node/server identity recorded at planning time. Empty in older journals.
+    var plannedNodes: [PlannedNode] = []
     var steps: [Step]
     /// Filled on the next launch by comparing the journal with the servers. Absent until then.
     var reconcileNote: String? = nil
+
+    enum CodingKeys: String, CodingKey {
+        case id, chainID, startedAt, finishedAt, status, plannedServers, plannedNodes, steps, reconcileNote
+    }
+
+    init(
+        id: UUID,
+        chainID: UUID,
+        startedAt: Date,
+        finishedAt: Date?,
+        status: Status,
+        plannedServers: [String],
+        plannedNodes: [PlannedNode] = [],
+        steps: [Step],
+        reconcileNote: String? = nil
+    ) {
+        self.id = id
+        self.chainID = chainID
+        self.startedAt = startedAt
+        self.finishedAt = finishedAt
+        self.status = status
+        self.plannedServers = plannedServers
+        self.plannedNodes = plannedNodes
+        self.steps = steps
+        self.reconcileNote = reconcileNote
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(UUID.self, forKey: .id)
+        chainID = try c.decode(UUID.self, forKey: .chainID)
+        startedAt = try c.decode(Date.self, forKey: .startedAt)
+        finishedAt = try c.decodeIfPresent(Date.self, forKey: .finishedAt)
+        status = try c.decode(Status.self, forKey: .status)
+        plannedServers = try c.decode([String].self, forKey: .plannedServers)
+        plannedNodes = try c.decodeIfPresent([PlannedNode].self, forKey: .plannedNodes) ?? []
+        steps = try c.decode([Step].self, forKey: .steps)
+        reconcileNote = try c.decodeIfPresent(String.self, forKey: .reconcileNote)
+    }
 }
 
 /// What the user does after a deploy that did not finish. Built from the journal alone, so it reads the same after
