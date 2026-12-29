@@ -17,8 +17,12 @@ if [ -z "${NOTARY_KEYCHAIN_PROFILE:-}" ] && [ -z "${NOTARY_API_KEY:-}" ]; then
   echo "нет NOTARY_KEYCHAIN_PROFILE или NOTARY_API_KEY" >&2
   missing=1
 fi
+if [ "${KEYCHAIN_ACCESS_MIGRATION_ACK:-}" != "yes" ]; then
+  echo "нет KEYCHAIN_ACCESS_MIGRATION_ACK=yes (решение владельца о переходе Keychain ACL)" >&2
+  missing=1
+fi
 if [ "$missing" -ne 0 ]; then
-  echo "подпись распространения заблокирована: нет credentials" >&2
+  echo "подпись распространения заблокирована: нет credentials или подтверждённой миграции Keychain ACL" >&2
   exit 1
 fi
-echo "credentials для подписи распространения заданы"
+echo "credentials и подтверждение миграции Keychain ACL заданы"
