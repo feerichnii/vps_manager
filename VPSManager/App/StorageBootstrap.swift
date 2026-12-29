@@ -80,70 +80,137 @@ struct StorageBootstrap {
 
     /// "Открыть резервную копию…": brings a user-chosen store in. An existing (unopenable) store is moved aside first.
     func importBackup(from source: URL) -> Outcome {
+        let sourcePath = source.standardizedFileURL.path
+        let activePath = locations.store.standardizedFileURL.path
+        if sourcePath == activePath || sourcePath == activePath + "-wal" || sourcePath == activePath + "-shm" {
+            return .failed("Выбран текущий файл базы. Выберите резервную копию .store.")
+        }
         do {
             try fileManager.createDirectory(at: locations.directory, withIntermediateDirectories: true)
             removeTemporary()
-            if fileManager.fileExists(atPath: locations.store.path) {
-                let stamp = Int(Date().timeIntervalSince1970)
-                for suffix in ["", "-wal", "-shm"] {
-                    let from = URL(fileURLWithPath: locations.store.path + suffix)
-                    guard fileManager.fileExists(atPath: from.path) else { continue }
-                    try fileManager.moveItem(at: from, to: URL(fileURLWithPath: locations.store.path + ".broken-\(stamp)" + suffix))
-                }
-            }
         } catch {
             return .failed("Не удалось подготовить каталог данных: \(error.localizedDescription)")
         }
-        switch migrate(from: source) {
-        case .skippedForeign: return .failed("Выбранный файл не похож на базу VPS Manager.")
-        case let other: return other
+        let sourceCounts: Counts
+        switch prepareMigratedStore(from: source, to: locations.temporary) {
+        case .skippedForeign:
+            removeTemporary()
+            return .failed("Выбранный файл не похож на базу VPS Manager.")
+        case .failed(let reason):
+            removeTemporary()
+            return .failed(reason)
+        case .ready(let counts):
+            sourceCounts = counts
+        }
+
+        var moved: [(from: URL, to: URL)] = []
+        do {
+            moved = try moveCurrentStoreAside(tag: UUID().uuidString.lowercased())
+            guard rename(locations.temporary.path, locations.store.path) == 0 else {
+                throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+            }
+            removeTemporary()
+            writeMarker(source: source.path, counts: sourceCounts)
+            return .migrated(sourceCounts)
+        } catch {
+            rollbackMoves(moved)
+            removeTemporary()
+            return .failed(Self.reason(error))
         }
     }
 
     // MARK: - Steps
 
     private func migrate(from source: URL) -> Outcome {
+        switch prepareMigratedStore(from: source, to: locations.temporary) {
+        case .skippedForeign:
+            removeTemporary()
+            return .skippedForeign
+        case .failed(let reason):
+            removeTemporary()
+            return .failed(reason)
+        case .ready(let counts):
+            guard rename(locations.temporary.path, locations.store.path) == 0 else {
+                let error = POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+                removeTemporary()
+                return .failed(Self.reason(error))
+            }
+            removeTemporary()
+            writeMarker(source: source.path, counts: counts)
+            return .migrated(counts)
+        }
+    }
+
+    private func removeTemporary() {
+        for suffix in ["", "-wal", "-shm", "-journal"] {
+            try? fileManager.removeItem(atPath: locations.temporary.path + suffix)
+        }
+    }
+
+    private enum PreparedStore {
+        case skippedForeign
+        case failed(String)
+        case ready(Counts)
+    }
+
+    /// Validates `source` and writes a self-contained SQLite file to `destination`.
+    private func prepareMigratedStore(from source: URL, to destination: URL) -> PreparedStore {
         let sourceCounts: Counts
         do {
             let tables = try SQLiteFile.tables(at: source)
             // Tables of `Server` and `SSHKeyRecord`, present since the first release.
             guard tables.contains("ZSERVER"), tables.contains("ZSSHKEYRECORD") else { return .skippedForeign }
             sourceCounts = try SQLiteFile.counts(at: source, tables: tables)
-        } catch {
-            return .failed("Старая база \(source.path) не читается: \(error.localizedDescription). Она не изменена.")
-        }
-
-        do {
-            try snapshot(source, locations.temporary)
-            let copied = try Self.countWithCurrentSchema(at: locations.temporary)
+            try snapshot(source, destination)
+            let copied = try Self.countWithCurrentSchema(at: destination)
             guard copied == sourceCounts else {
-                removeTemporary()
                 return .failed("Перенос не сошёлся: в старой базе \(Self.describe(sourceCounts)), в копии \(Self.describe(copied)). Старая база не изменена.")
             }
-            // One self-contained file, so that the rename below is a single atomic step.
-            try SQLiteFile.collapseWAL(at: locations.temporary)
-            guard rename(locations.temporary.path, locations.store.path) == 0 else {
-                throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
-            }
-            // A stale -shm index may remain; the renamed file no longer needs it.
-            removeTemporary()
+            // One self-contained file, so that the final rename is a single atomic step.
+            try SQLiteFile.collapseWAL(at: destination)
+            return .ready(sourceCounts)
         } catch {
-            removeTemporary()
+            if let posix = error as? POSIXError, posix.code == .ENOENT {
+                return .failed("Старая база \(source.path) не читается: \(error.localizedDescription). Она не изменена.")
+            }
+            if let failure = error as? SQLiteFile.Failure, failure.code == SQLITE_CANTOPEN {
+                return .failed("Старая база \(source.path) не читается: \(error.localizedDescription). Она не изменена.")
+            }
             return .failed(Self.reason(error))
         }
+    }
 
-        let marker = Marker(source: source.path, counts: sourceCounts, migratedAt: .now)
+    private func writeMarker(source: String, counts: Counts) {
+        let marker = Marker(source: source, counts: counts, migratedAt: .now)
         let encoder = JSONEncoder()
         encoder.dateEncodingStrategy = .iso8601
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
         // Informational only: the store file itself is the proof that the migration finished.
         try? encoder.encode(marker).write(to: locations.marker, options: .atomic)
-        return .migrated(sourceCounts)
     }
 
-    private func removeTemporary() {
-        for suffix in ["", "-wal", "-shm", "-journal"] {
-            try? fileManager.removeItem(atPath: locations.temporary.path + suffix)
+    private func moveCurrentStoreAside(tag: String) throws -> [(from: URL, to: URL)] {
+        var moved: [(from: URL, to: URL)] = []
+        for suffix in ["", "-wal", "-shm"] {
+            let from = URL(fileURLWithPath: locations.store.path + suffix)
+            guard fileManager.fileExists(atPath: from.path) else { continue }
+            let to = URL(fileURLWithPath: locations.store.path + ".broken-\(tag)" + suffix)
+            do {
+                try fileManager.moveItem(at: from, to: to)
+                moved.append((from, to))
+            } catch {
+                rollbackMoves(moved)
+                throw error
+            }
+        }
+        return moved
+    }
+
+    private func rollbackMoves(_ moved: [(from: URL, to: URL)]) {
+        for pair in moved.reversed() {
+            if fileManager.fileExists(atPath: pair.to.path) {
+                try? fileManager.moveItem(at: pair.to, to: pair.from)
+            }
         }
     }
 

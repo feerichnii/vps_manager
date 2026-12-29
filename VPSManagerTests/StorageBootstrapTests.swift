@@ -196,6 +196,42 @@ final class StorageBootstrapTests: XCTestCase {
         XCTAssertTrue(names.contains { $0.hasPrefix("VPSManager.store.broken-") }, "\(names)")
         XCTAssertEqual(try openMigrated().fetchCount(FetchDescriptor<Server>()), 2)
     }
+
+    func testImportBackupRejectsCurrentStorePath() throws {
+        let fixture = try makeLegacyStore()
+        defer { withExtendedLifetime(fixture) {} }
+        XCTAssertEqual(bootstrap.prepare(), .migrated(.init(servers: 2, keys: 1, chains: 1, nodes: 2)))
+        let before = try digest(locations.store)
+
+        guard case .failed(let reason) = bootstrap.importBackup(from: locations.store) else {
+            return XCTFail("current active store must be rejected")
+        }
+        XCTAssertTrue(reason.contains("текущий файл"), reason)
+        XCTAssertEqual(try digest(locations.store), before)
+        let names = try fm.contentsOfDirectory(atPath: locations.directory.path)
+        XCTAssertFalse(names.contains { $0.hasPrefix("VPSManager.store.broken-") }, "\(names)")
+    }
+
+    func testImportBackupValidatesSourceBeforeReplacingExistingStore() throws {
+        let fixture = try makeLegacyStore()
+        defer { withExtendedLifetime(fixture) {} }
+        XCTAssertEqual(bootstrap.prepare(), .migrated(.init(servers: 2, keys: 1, chains: 1, nodes: 2)))
+        let before = try digest(locations.store)
+
+        let foreign = root.appendingPathComponent("foreign.store")
+        var db: OpaquePointer?
+        XCTAssertEqual(sqlite3_open(foreign.path, &db), SQLITE_OK)
+        XCTAssertEqual(sqlite3_exec(db, "CREATE TABLE ZNOTE (Z_PK INTEGER PRIMARY KEY, ZTEXT VARCHAR); INSERT INTO ZNOTE VALUES (1, 'x');", nil, nil, nil), SQLITE_OK)
+        sqlite3_close(db)
+
+        guard case .failed(let reason) = bootstrap.importBackup(from: foreign) else {
+            return XCTFail("foreign backup must fail")
+        }
+        XCTAssertTrue(reason.contains("не похож на базу"), reason)
+        XCTAssertEqual(try digest(locations.store), before)
+        let names = try fm.contentsOfDirectory(atPath: locations.directory.path)
+        XCTAssertFalse(names.contains { $0.hasPrefix("VPSManager.store.broken-") }, "\(names)")
+    }
 }
 
 private extension JSONDecoder {
