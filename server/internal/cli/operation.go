@@ -34,8 +34,13 @@ func (c *Context) runRequest(req apply.Request, run func(*apply.Ticket) (any, er
 			err = e.WithOperation(req.ID)
 		}
 	}
-	// Итог не записался — ответ всё равно верный; статус покажет фазу, записанную Apply.
-	_ = t.Finish(res, err)
+	if ferr := t.Finish(res, err); ferr != nil {
+		detail := ferr.Error()
+		if err != nil {
+			detail = apperr.From(err).Error() + "; " + detail
+		}
+		return nil, apperr.New(apperr.RecoveryRequired, "итог операции не записан в журнал").WithDetail(detail).WithOperation(req.ID)
+	}
 	return res, err
 }
 

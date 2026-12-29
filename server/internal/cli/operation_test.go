@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/feerichnii/vps_manager/server/internal/apperr"
 	"github.com/feerichnii/vps_manager/server/internal/apply"
 	"github.com/feerichnii/vps_manager/server/internal/fsutil"
 	"github.com/feerichnii/vps_manager/server/internal/paths"
@@ -246,5 +247,26 @@ func TestVersionAdvertisesOperationID(t *testing.T) {
 	_, out := run(t, installedRoot(t), "version", "--json")
 	if !strings.Contains(out, `"operation_id"`) {
 		t.Fatalf("%s", out)
+	}
+}
+
+func TestRunRequestReturnsRecoveryRequiredWhenFinishWriteFails(t *testing.T) {
+	root := t.TempDir()
+	ctx := &Context{Paths: paths.Paths{Root: root}}
+	req := apply.Request{ID: clientOp, Kind: "apply", Params: "restart=false"}
+	_, err := ctx.runRequest(req, func(tk *apply.Ticket) (any, error) {
+		if tk == nil {
+			t.Fatal("ticket не создан")
+		}
+		opDir := filepath.Join(ctx.Paths.Operations(), tk.ID())
+		if err := os.Chmod(opDir, 0o500); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(opDir, 0o700) })
+		return map[string]any{"ok": true}, nil
+	})
+	e := apperr.From(err)
+	if e.Code != apperr.RecoveryRequired || e.OperationID != clientOp {
+		t.Fatalf("err = %+v", e)
 	}
 }

@@ -344,6 +344,33 @@ func TestApplyUnknownServiceStateChangesNothing(t *testing.T) {
 	}
 }
 
+func TestApplyCommitMarkerWriteFailureReturnsRecoveryRequired(t *testing.T) {
+	cfg, rt := journalConfig(t)
+	rt.readyPort = 7891
+	origReady := cfg.Ready
+	cfg.Ready = func(ctx context.Context, s readiness.Spec) readiness.Report {
+		ops, _ := openOps(cfg.OpsDir, cfg.now)
+		open := unfinished(ops, "")
+		if len(open) == 1 {
+			_ = os.Chmod(open[0].dir, 0o500)
+		}
+		return origReady(ctx, s)
+	}
+
+	_, err := Apply(cfg, nodeOnPort(7891), rulesWith("a.example"))
+	if codeOf(err) != apperr.RecoveryRequired {
+		t.Fatalf("err = %v", err)
+	}
+	id := apperr.From(err).OperationID
+	if id == "" {
+		t.Fatalf("ошибка без operation_id: %v", err)
+	}
+	_ = os.Chmod(filepath.Join(cfg.OpsDir, id), 0o700)
+	if j := readJournal(t, cfg, id); j.Phase != PhaseRestarted || (j.HadPrevious && !snapshotExists(cfg, id)) {
+		t.Fatalf("журнал %+v, снимок: %v", j, snapshotExists(cfg, id))
+	}
+}
+
 func TestPruneKeepsUnfinishedAndRecentFinished(t *testing.T) {
 	cfg, rt := journalConfig(t)
 	good, bad := appliedConfigs(t, cfg, rt)

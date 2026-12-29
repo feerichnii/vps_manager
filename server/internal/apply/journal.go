@@ -127,11 +127,9 @@ func (o *opLog) prepare(prev []byte, hadPrev, wasRunning bool, gen string) error
 	return err
 }
 
-// durable: файл на месте, но каталог не сброшен — для журнала это не повод проваливать операцию.
+// durable: для журнала и снимка fsync каталога обязателен. Ошибка означает, что итог на диске
+// неопределён, поэтому операцию нельзя считать успешно записанной.
 func durable(err error) error {
-	if fsutil.Replaced(err) {
-		return nil
-	}
 	return err
 }
 

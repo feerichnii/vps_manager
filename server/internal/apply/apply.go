@@ -191,11 +191,14 @@ func Apply(cfg Config, n *node.Node, f *rules.File) (*Result, error) {
 		// Ответ, задуманный до мутации: его отдаст статус, если операцию закроет reconcile после обрыва.
 		op.j.Result, _ = json.Marshal(res)
 	}
-	// Фаза не записалась — не повод останавливаться: reconcile сверяет диск со снимком сам.
-	phase := func(p Phase, problem string) {
-		if err := op.set(p, problem); err != nil {
-			res.Warnings = append(res.Warnings, err.Error())
+	phase := func(p Phase, problem string) error {
+		if op == nil {
+			return nil
 		}
+		if err := op.set(p, problem); err != nil {
+			return apperr.Wrap(apperr.RecoveryRequired, "журнал операции не записывается", err).WithOperation(res.OperationID)
+		}
+		return nil
 	}
 
 	if err := staged.Commit(); err != nil {
@@ -206,9 +209,15 @@ func Apply(cfg Config, n *node.Node, f *rules.File) (*Result, error) {
 		}
 		res.Warnings = append(res.Warnings, err.Error())
 	}
-	phase(PhaseReplaced, "")
+	if err := phase(PhaseReplaced, ""); err != nil {
+		return nil, cfg.rollback(op, prev, hadPrev, wasRunning, err)
+	}
 
-	ready, err := reloadAndWait(cfg, cfgYAML, func() { phase(PhaseRestarted, "") })
+	var restartPhaseErr error
+	ready, err := reloadAndWait(cfg, cfgYAML, func() { restartPhaseErr = phase(PhaseRestarted, "") })
+	if restartPhaseErr != nil {
+		return nil, cfg.rollback(op, prev, hadPrev, wasRunning, restartPhaseErr)
+	}
 	if err != nil {
 		return nil, cfg.rollback(op, prev, hadPrev, wasRunning, err)
 	}
@@ -227,7 +236,10 @@ func Apply(cfg Config, n *node.Node, f *rules.File) (*Result, error) {
 	if op != nil {
 		op.j.Result, _ = json.Marshal(res)
 	}
-	phase(PhaseCommitted, "")
+	if err := phase(PhaseCommitted, ""); err != nil {
+		e := apperr.New(apperr.RecoveryRequired, "новый конфиг применён, но итог операции не подтверждён на диске")
+		return nil, e.WithDetail(err.Error()).WithOperation(res.OperationID)
+	}
 	if op != nil {
 		ops, _ := openOps(cfg.OpsDir, cfg.now)
 		for _, stuck := range unfinished(ops, op.j.ID) {
