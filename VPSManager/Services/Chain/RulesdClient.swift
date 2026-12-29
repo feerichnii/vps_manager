@@ -140,16 +140,23 @@ struct RulesdClient: Sendable {
         try await call(["diff"], on: server)
     }
 
-    func apply(on server: ServerConfig) async throws -> ApplyResult {
-        try await tracked(["apply"], on: server)
+    func apply(
+        on server: ServerConfig,
+        prepareOperation: (@Sendable (_ operationID: String) async throws -> Void)? = nil
+    ) async throws -> ApplyResult {
+        try await tracked(["apply"], on: server, prepareOperation: prepareOperation)
     }
 
     func history(on server: ServerConfig) async throws -> HistoryList {
         try await call(["history"], on: server)
     }
 
-    func rollback(to id: String, on server: ServerConfig) async throws -> ApplyResult {
-        try await tracked(["rollback", id], on: server)
+    func rollback(
+        to id: String,
+        on server: ServerConfig,
+        prepareOperation: (@Sendable (_ operationID: String) async throws -> Void)? = nil
+    ) async throws -> ApplyResult {
+        try await tracked(["rollback", id], on: server, prepareOperation: prepareOperation)
     }
 
     /// Status of an operation started with an ID. Read-only: safe to ask while the operation is still running.
@@ -159,11 +166,16 @@ struct RulesdClient: Sendable {
 
     /// apply/rollback with a client ID when the server supports it. A lost answer is resolved by asking the status
     /// with bounded backoff, never by sending the mutation again. An older server gets the plain call.
-    private func tracked(_ arguments: [String], on server: ServerConfig) async throws -> ApplyResult {
+    private func tracked(
+        _ arguments: [String],
+        on server: ServerConfig,
+        prepareOperation: (@Sendable (_ operationID: String) async throws -> Void)? = nil
+    ) async throws -> ApplyResult {
         guard let version = try? await version(on: server), version.supports(Self.operationFeature) else {
             return try await call(arguments, on: server, timeout: Self.applyTimeout, mutating: true)
         }
         let id = Self.newOperationID()
+        try await prepareOperation?(id)
         do {
             return try await call(arguments + ["--operation-id", id], on: server, timeout: Self.applyTimeout, mutating: true)
         } catch let error as RulesdError where error.kind == .timeout {

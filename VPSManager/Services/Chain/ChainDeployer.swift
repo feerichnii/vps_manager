@@ -219,13 +219,21 @@ final class ChainDeployer {
 
     private func applyNode(_ node: ChainConfig.Node, client: RulesdClient) async throws {
         _ = try await step(node.server.name, RecoveryPlan.applyStep, summary: { $0 }) {
-            let result = try await client.apply(on: node.server)
+            let result = try await client.apply(on: node.server) { operationID in
+                try await self.rememberRemoteOperationID(operationID)
+            }
             if let id = result.operationID, !log.isEmpty {
                 log[log.count - 1].remoteOperationID = id
             }
             let warnings = result.warnings.isEmpty ? "" : " · " + result.warnings.joined(separator: "; ")
             return result.outcome + warnings
         }
+    }
+
+    private func rememberRemoteOperationID(_ operationID: String) throws {
+        guard !log.isEmpty else { return }
+        log[log.count - 1].remoteOperationID = operationID
+        try persist()
     }
 
     /// Waits until mihomo on the ingress reports one of `wanted` alive and returns its name. The first check runs
