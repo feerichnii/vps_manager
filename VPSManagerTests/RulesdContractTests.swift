@@ -355,4 +355,15 @@ final class RulesdContractTests: XCTestCase {
         XCTAssertTrue(command.contains("'/usr/local/bin/rulesd' 'route' 'a'\\''b.example' '--json'"), command)
         XCTAssertTrue(command.contains("sudo -n"))
     }
+
+    func testUninstallLeftoverProbeLooksPastTheMissingBinary() {
+        let purge = RulesdClient.leftoverProbe(purge: true)
+        XCTAssertTrue(purge.contains("/usr/local/lib/selfvpn"), purge)
+        XCTAssertTrue(purge.contains("/etc/selfvpn"), purge)
+        XCTAssertTrue(purge.contains("id -u selfvpn"), purge)
+        XCTAssertTrue(purge.contains("sudo -n") || purge.contains("id -u"), purge)
+        let keep = RulesdClient.leftoverProbe(purge: false)
+        XCTAssertFalse(keep.contains("/etc/selfvpn"), keep)
+        XCTAssertTrue(keep.contains("/usr/local/lib/selfvpn"), keep)
+    }
 }

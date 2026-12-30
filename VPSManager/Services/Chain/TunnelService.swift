@@ -300,6 +300,8 @@ final class TunnelService {
     private(set) var activeConnections = 0
     private(set) var localPort = 1080
     private(set) var chainID: UUID?
+    /// Why «Работать как служба» could not be turned on. nil when the switch is off or the service can run.
+    private(set) var serviceNotice: String?
     /// What the running tunnel was started with. A metadata-only edit leaves it unchanged.
     private(set) var fingerprint: TunnelFingerprint?
     @ObservationIgnored var onStateChange: (@MainActor (State) -> Void)?
@@ -322,6 +324,10 @@ final class TunnelService {
     /// Grows every time the tunnel stops being up (reconnect, stop, network loss): a probe started before
     /// the interruption measured another session and is dropped even inside one generation.
     @ObservationIgnored private var probeEpoch: UInt64 = 0
+
+    func setServiceNotice(_ text: String?) {
+        serviceNotice = text
+    }
 
     static let healthInterval: TimeInterval = 15
     static let trafficInterval: TimeInterval = 60

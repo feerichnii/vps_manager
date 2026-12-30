@@ -170,17 +170,19 @@ struct ChainView: View {
             Toggle(isOn: Binding(
                 get: { chain.tunnelAsService },
                 set: { on in
-                    chain.tunnelAsService = on
+                    services.requestTunnelAsService(on, chain: chain)
                     try? context.save()
-                    services.chainDidChange()
                 }
             )) {
                 Text("Работать как служба")
             }
             .toggleStyle(.switch)
-            Text("Туннель живёт в LaunchAgent и переживает закрытие приложения. Нужен ssh-agent с ключом для ingress; ключ на диск не копируется. Приложение только ставит службу и следит за портом.")
+            Text("Туннель живёт в LaunchAgent и переживает закрытие приложения. Служба входит на ingress тем же ключом, что и приложение; ключ на диск не копируется.")
                 .font(.caption)
                 .foregroundStyle(.secondary)
+            if let notice = services.tunnel.serviceNotice {
+                StateRow(health: .warning, text: notice)
+            }
             VStack(alignment: .leading, spacing: 6) {
                 ForEach(Array(layerRows(config).enumerated()), id: \.offset) { _, row in
                     StateRow(health: row.health, text: "\(row.name): \(row.text)")
@@ -420,11 +422,19 @@ struct ChainView: View {
     private func uninstall(_ config: ChainConfig) {
         services.tunnel.stop()
         let client = RulesdClient(pool: services.pool)
+        let pool = services.pool
+        let components = services.components
         Task {
             var failures: [String] = []
             for node in config.nodes {
                 do {
-                    _ = try await client.uninstall(purge: true, on: node.server)
+                    _ = try await client.uninstallIfPresent(purge: true, on: node.server) {
+                        let uname = try await pool.run("uname -m", on: node.server, timeout: 20)
+                        guard let arch = ServerArch(uname: uname.stdout) else {
+                            throw ComponentError.unsupportedArch(uname.stdout.trimmingCharacters(in: .whitespacesAndNewlines))
+                        }
+                        return try components.rulesd(for: arch).data
+                    }
                 } catch {
                     failures.append("\(node.server.name): \(describe(error))")
                 }

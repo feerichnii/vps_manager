@@ -328,8 +328,76 @@ struct RulesdClient: Sendable {
         return try await call(args, binary: binary, on: server, timeout: Self.installTimeout, mutating: true)
     }
 
-    func uninstall(purge: Bool, on server: ServerConfig) async throws -> UninstallResult {
-        try await call(["uninstall"] + (purge ? ["--purge"] : []), on: server, timeout: 120, mutating: true)
+    func uninstall(purge: Bool, on server: ServerConfig, binary: String = installedBinary) async throws -> UninstallResult {
+        try await call(["uninstall"] + (purge ? ["--purge"] : []), binary: binary, on: server, timeout: 120, mutating: true)
+    }
+
+    /// Uninstall deletes `/usr/local/bin/rulesd`. A second call must not fail just because that path is gone.
+    /// `stagedRulesd` is the bundled binary for this server: it finishes leftovers when the installed copy is already gone.
+    func uninstallIfPresent(
+        purge: Bool,
+        on server: ServerConfig,
+        stagedRulesd: @Sendable () async throws -> Data
+    ) async throws -> UninstallResult {
+        if try await version(on: server) != nil {
+            do {
+                return try await uninstall(purge: purge, on: server)
+            } catch let error as RulesdError {
+                // The binary can disappear between the version probe and the uninstall, including after a first
+                // uninstall that already removed it and then lost the answer.
+                guard case .transport(let output) = error, output.contains("No such file or directory") else { throw error }
+            }
+        }
+        guard try await hasUninstallLeftovers(purge: purge, on: server) else {
+            return UninstallResult(purged: purge, changed: false, steps: [])
+        }
+        let data = try await stagedRulesd()
+        return try await uninstall(purge: purge, stagedRulesd: data, on: server)
+    }
+
+    /// True when uninstall still has something to remove even though `/usr/local/bin/rulesd` is gone.
+    func hasUninstallLeftovers(purge: Bool, on server: ServerConfig) async throws -> Bool {
+        let result = try await pool.run(Self.leftoverProbe(purge: purge), on: server, timeout: 20)
+        let answer = result.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard result.succeeded, answer == "dirty" || answer == "clean" else {
+            throw RulesdError.transport(result.combinedOutput.isEmpty ? "не удалось проверить остатки серверной части" : result.combinedOutput)
+        }
+        return answer == "dirty"
+    }
+
+    /// Paths `rulesd uninstall` removes. A missing binary is not enough to call the node clean.
+    static func leftoverProbe(purge: Bool) -> String {
+        var checks = [
+            "[ -e /usr/local/bin/rulesd ]",
+            "[ -e /usr/local/lib/selfvpn ]",
+            "[ -e /etc/systemd/system/selfvpn-mihomo.service ]",
+            "[ -e /etc/systemd/system/selfvpn-link@.service ]",
+        ]
+        if purge {
+            checks += [
+                "[ -e /etc/selfvpn ]",
+                "[ -e /var/lib/selfvpn ]",
+                "id -u selfvpn >/dev/null 2>&1",
+                "id -u selfvpn-link >/dev/null 2>&1",
+            ]
+        }
+        let body = checks.joined(separator: " || ")
+        return ServiceCommands.asRoot("if \(body); then echo dirty; else echo clean; fi")
+    }
+
+    private func uninstall(purge: Bool, stagedRulesd data: Data, on server: ServerConfig) async throws -> UninstallResult {
+        let uploader = uploader
+        let staging = try await uploader.makeStagingDirectory(on: server)
+        do {
+            let path = try staging.file("rulesd")
+            try await uploader.upload(data, to: path, mode: "0755", on: server)
+            let result = try await uninstall(purge: purge, on: server, binary: path)
+            try await uploader.cleanup(staging, on: server)
+            return result
+        } catch {
+            try? await uploader.cleanup(staging, on: server)
+            throw error
+        }
     }
 
     func linkKeygen(on ingress: ServerConfig) async throws -> LinkKey {

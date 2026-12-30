@@ -165,6 +165,11 @@ struct ServerSettingsView: View {
                         Text(agentError).font(.caption).foregroundStyle(Health.warning.color)
                     }
                 }
+                if server.agentKeyFingerprint == nil {
+                    Text("Служба туннеля входит на этот сервер ключом приложения. Список ssh-agent нужен только чтобы переключить сам вход на ключ из агента.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
                 if server.agentKeyFingerprint != nil {
                     Text("Закрытый ключ остаётся в ssh-agent: приложение просит агент только подписать запрос входа. Поддерживаются ed25519 и ECDSA; RSA через агент не поддерживается. Если агент требует Touch ID или подтверждение, подключение ждёт до 30 секунд. Ротация и отключение пароля работают как обычно, но ключ на сервере устанавливать нужно самому (ssh-copy-id).")
                         .font(.caption)

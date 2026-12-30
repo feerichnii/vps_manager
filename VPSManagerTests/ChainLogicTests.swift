@@ -154,24 +154,44 @@ final class ChainLogicTests: XCTestCase {
         )
     }
 
-    func testTunnelAgentSpecBuildsSSHArgumentsAndPlist() throws {
-        let spec = try TunnelAgentSpec(ingress: ingress(port: 2222), localPort: 1080, remotePort: 1080, agentSocket: "/tmp/agent.sock")
+    func testTunnelAgentSpecBuildsHelperArgumentsAndPlist() throws {
+        let spec = try TunnelAgentSpec(
+            ingress: ingress(port: 2222), localPort: 1080, remotePort: 1080, agentSocket: "/tmp/agent.sock",
+            executablePath: "/Applications/VPSManager.app/Contents/MacOS/VPSManager"
+        )
         XCTAssertEqual(spec.knownHostsLine, "[203.0.113.5]:2222 ssh-ed25519 AAAAC3Nza")
+        XCTAssertEqual(spec.programArguments, [
+            "/Applications/VPSManager.app/Contents/MacOS/VPSManager",
+            TunnelServiceProcess.argument,
+            TunnelAgentPaths.config.path(percentEncoded: false),
+        ])
+        XCTAssertEqual(spec.config.agentSocket, "/tmp/agent.sock")
+        XCTAssertEqual(spec.config.port, 2222)
 
-        let args = spec.sshArguments(knownHostsPath: "/tmp/known_hosts")
-        XCTAssertTrue(args.contains("-N"))
-        XCTAssertTrue(args.contains("ExitOnForwardFailure=yes"))
-        XCTAssertTrue(args.contains("StrictHostKeyChecking=yes"))
-        XCTAssertTrue(args.contains("IdentityAgent=/tmp/agent.sock"))
-        XCTAssertEqual(Array(args.suffix(3)), ["-L", "127.0.0.1:1080:127.0.0.1:1080", "root@203.0.113.5"])
-        XCTAssertEqual(args[args.firstIndex(of: "-p")! + 1], "2222")
-
-        let data = try spec.plistData(knownHostsPath: "/tmp/known_hosts", logPath: "/tmp/tunnel.log")
+        let data = try spec.plistData(logPath: "/tmp/tunnel.log")
         let plist = try XCTUnwrap(PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any])
         XCTAssertEqual(plist["Label"] as? String, TunnelAgentPaths.label)
-        XCTAssertEqual(plist["ProgramArguments"] as? [String], ["/usr/bin/ssh"] + args)
+        XCTAssertEqual(plist["ProgramArguments"] as? [String], spec.programArguments)
         XCTAssertEqual(plist["KeepAlive"] as? Bool, true)
         XCTAssertEqual(plist["RunAtLoad"] as? Bool, true)
+    }
+
+    func testServiceModeUsesTheAppKeyWithoutAnAgent() throws {
+        let keyID = UUID()
+        let server = ServerConfig(
+            id: UUID(), name: "ingress", host: "203.0.113.5", port: 2222, username: "root", keyID: keyID,
+            hostKey: "ssh-ed25519 AAAAC3Nza", monitoringEnabled: false, monitoringInterval: 10, agentKeyFingerprint: nil
+        )
+        let decision = TunnelStartPolicy.decide(
+            requestedService: true, ingress: server, localPort: 1080, remotePort: 1080, agentSocket: nil
+        )
+        XCTAssertEqual(decision.mode, .service)
+        XCTAssertNil(decision.notice)
+        let spec = try TunnelAgentSpec(
+            ingress: server, localPort: 1080, remotePort: 1080, agentSocket: nil, executablePath: "/tmp/VPSManager"
+        )
+        XCTAssertEqual(spec.config.keyID, keyID)
+        XCTAssertNil(spec.config.agentSocket)
     }
 
     func testTunnelAgentKnownHostsLineUsesBarePortTwentyTwo() throws {
@@ -179,9 +199,36 @@ final class ChainLogicTests: XCTestCase {
         XCTAssertEqual(spec.knownHostsLine, "203.0.113.5 ssh-ed25519 AAAAC3Nza")
     }
 
-    func testTunnelAgentRefusesWithoutAgentKeyOrHostKeyOrSocket() {
+    func testServiceModeStaysOffWhenIngressHasNoLoginKey() {
+        let decision = TunnelStartPolicy.decide(
+            requestedService: true, ingress: ingress(agent: nil), localPort: 1080, remotePort: 1080, agentSocket: "/tmp/agent.sock"
+        )
+        XCTAssertEqual(decision.mode, .app)
+        XCTAssertEqual(
+            decision.notice,
+            "Службу включить нельзя: У ingress нет ключа для входа: сначала добавьте сервер в приложение."
+        )
+    }
+
+    func testServiceModeIsUsedWhenTheIngressAgentKeyAndSocketArePresent() {
+        let decision = TunnelStartPolicy.decide(
+            requestedService: true, ingress: ingress(), localPort: 1080, remotePort: 1080, agentSocket: "/tmp/agent.sock"
+        )
+        XCTAssertEqual(decision.mode, .service)
+        XCTAssertNil(decision.notice)
+    }
+
+    func testAppModeDoesNotRequireAnAgentKey() {
+        let decision = TunnelStartPolicy.decide(
+            requestedService: false, ingress: ingress(agent: nil), localPort: 1080, remotePort: 1080, agentSocket: nil
+        )
+        XCTAssertEqual(decision.mode, .app)
+        XCTAssertNil(decision.notice)
+    }
+
+    func testTunnelAgentRefusesWithoutLoginKeyOrHostKeyOrSocket() {
         XCTAssertThrowsError(try TunnelAgentSpec(ingress: ingress(agent: nil), localPort: 1080, remotePort: 1080, agentSocket: "/tmp/a")) {
-            guard case TunnelAgentError.needsAgentKey = $0 else { return XCTFail("\($0)") }
+            guard case TunnelAgentError.needsLoginKey = $0 else { return XCTFail("\($0)") }
         }
         XCTAssertThrowsError(try TunnelAgentSpec(ingress: ingress(), localPort: 1080, remotePort: 1080, agentSocket: nil)) {
             guard case TunnelAgentError.noAgentSocket = $0 else { return XCTFail("\($0)") }

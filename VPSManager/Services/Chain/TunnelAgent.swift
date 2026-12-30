@@ -2,20 +2,23 @@ import Darwin
 import Foundation
 
 enum TunnelAgentError: LocalizedError {
-    case needsAgentKey
+    case needsLoginKey
     case noAgentSocket
     case noHostKey
+    case noExecutable
     case invalidTarget(String)
     case launchctl(String)
 
     var errorDescription: String? {
         switch self {
-        case .needsAgentKey:
-            "Служба туннеля входит на ingress только по ключу из ssh-agent. В настройках ingress выберите ключ из ssh-agent."
+        case .needsLoginKey:
+            "У ingress нет ключа для входа: сначала добавьте сервер в приложение."
         case .noAgentSocket:
-            "ssh-agent не запущен: служба туннеля не сможет войти на ingress."
+            "ssh-agent не запущен: ingress входит ключом из ssh-agent, и служба не сможет его использовать."
         case .noHostKey:
             "У ingress нет закреплённого host key: сначала подключитесь к серверу из приложения."
+        case .noExecutable:
+            "Не найден исполняемый файл приложения: служба туннеля не будет запущена."
         case .invalidTarget(let what):
             "Некорректный адрес ingress (\(what)): служба не будет его использовать."
         case .launchctl(let output):
@@ -24,39 +27,84 @@ enum TunnelAgentError: LocalizedError {
     }
 }
 
-/// Everything the LaunchAgent needs to hold the chain tunnel: `/usr/bin/ssh -N -L` from the local SOCKS port to
-/// mihomo on the ingress. Logs in through the user's ssh-agent (the private key never leaves it) and pins the host key
-/// the app already confirmed, so the agent never trusts a key it has not seen.
+/// Chooses the tunnel transport. The service logs in the same way as the app: the ingress key from the Keychain,
+/// or the ssh-agent key if that is what the server settings selected.
+enum TunnelStartPolicy {
+    struct Decision: Equatable {
+        var mode: TunnelService.Mode
+        /// Set when service mode was requested and could not start. The tunnel then runs inside the app.
+        var notice: String?
+    }
+
+    static func decide(
+        requestedService: Bool, ingress: ServerConfig, localPort: Int, remotePort: Int, agentSocket: String?
+    ) -> Decision {
+        guard requestedService else { return Decision(mode: .app, notice: nil) }
+        do {
+            _ = try TunnelAgentSpec(
+                ingress: ingress, localPort: localPort, remotePort: remotePort, agentSocket: agentSocket,
+                executablePath: "/usr/bin/true"
+            )
+            return Decision(mode: .service, notice: nil)
+        } catch {
+            let reason = (error as? LocalizedError)?.errorDescription ?? String(describing: error)
+            return Decision(
+                mode: .app,
+                notice: "Службу включить нельзя: \(reason)"
+            )
+        }
+    }
+}
+
+/// Everything the LaunchAgent needs to hold the chain tunnel. The service is this app in headless mode:
+/// it opens the local SOCKS port and forwards it to mihomo on the ingress, using the same login as the app.
+/// The private key is read from the Keychain and is not written to disk.
 struct TunnelAgentSpec: Sendable, Equatable {
     let host: String
     let port: Int
     let user: String
     /// `<type> <base64>` of the ingress host key, without comment.
     let hostKeyLine: String
-    let agentSocket: String
     let localPort: Int
     let remotePort: Int
+    let executablePath: String
+    let config: TunnelServiceConfig
 
-    init(ingress: ServerConfig, localPort: Int, remotePort: Int, agentSocket: String?) throws {
-        guard ingress.agentKeyFingerprint != nil else { throw TunnelAgentError.needsAgentKey }
-        guard let agentSocket, !agentSocket.isEmpty else { throw TunnelAgentError.noAgentSocket }
+    init(
+        ingress: ServerConfig, localPort: Int, remotePort: Int, agentSocket: String?,
+        executablePath: String = Bundle.main.executablePath ?? ""
+    ) throws {
+        if ingress.agentKeyFingerprint != nil {
+            guard let agentSocket, !agentSocket.isEmpty else { throw TunnelAgentError.noAgentSocket }
+        } else if ingress.keyID == nil {
+            throw TunnelAgentError.needsLoginKey
+        }
         guard let hostKey = ingress.hostKey else { throw TunnelAgentError.noHostKey }
         let tokens = hostKey.split(whereSeparator: \.isWhitespace)
         guard tokens.count >= 2 else { throw TunnelAgentError.noHostKey }
-        // ssh reads a leading dash as an option, so such a name would be an option injection.
+        // A leading dash would be read as an option by a command line, so such a name is refused.
         guard !ingress.host.isEmpty, !ingress.host.hasPrefix("-"), !ingress.username.isEmpty, !ingress.username.hasPrefix("-") else {
             throw TunnelAgentError.invalidTarget(ingress.host)
         }
         guard (1...65535).contains(ingress.port), (1...65535).contains(localPort), (1...65535).contains(remotePort) else {
             throw TunnelAgentError.invalidTarget("порт")
         }
+        guard !executablePath.isEmpty, !executablePath.hasPrefix("-") else { throw TunnelAgentError.noExecutable }
         host = ingress.host
         port = ingress.port
         user = ingress.username
         hostKeyLine = "\(tokens[0]) \(tokens[1])"
-        self.agentSocket = agentSocket
         self.localPort = localPort
         self.remotePort = remotePort
+        self.executablePath = executablePath
+        config = TunnelServiceConfig(
+            ingress: ingress, localPort: localPort, remotePort: remotePort,
+            agentSocket: ingress.agentKeyFingerprint == nil ? nil : agentSocket
+        )
+    }
+
+    var programArguments: [String] {
+        [executablePath, TunnelServiceProcess.argument, TunnelAgentPaths.config.path(percentEncoded: false)]
     }
 
     /// OpenSSH `known_hosts` entry for the ingress: a bare host on port 22, `[host]:port` elsewhere.
@@ -64,32 +112,12 @@ struct TunnelAgentSpec: Sendable, Equatable {
         (port == 22 ? host : "[\(host)]:\(port)") + " " + hostKeyLine
     }
 
-    func sshArguments(knownHostsPath: String) -> [String] {
-        [
-            "-N", "-T",
-            "-o", "BatchMode=yes",
-            "-o", "ExitOnForwardFailure=yes",
-            "-o", "ServerAliveInterval=15",
-            "-o", "ServerAliveCountMax=3",
-            "-o", "ConnectTimeout=15",
-            "-o", "StrictHostKeyChecking=yes",
-            "-o", "UserKnownHostsFile=\(knownHostsPath)",
-            "-o", "GlobalKnownHostsFile=/dev/null",
-            "-o", "IdentityAgent=\(agentSocket)",
-            "-o", "ControlMaster=no",
-            "-o", "ControlPath=none",
-            "-p", String(port),
-            "-L", "127.0.0.1:\(localPort):127.0.0.1:\(remotePort)",
-            "\(user)@\(host)",
-        ]
-    }
-
-    func plistData(knownHostsPath: String, logPath: String) throws -> Data {
+    func plistData(logPath: String) throws -> Data {
         let plist: [String: Any] = [
             "Label": TunnelAgentPaths.label,
-            "ProgramArguments": ["/usr/bin/ssh"] + sshArguments(knownHostsPath: knownHostsPath),
+            "ProgramArguments": programArguments,
             "RunAtLoad": true,
-            // launchd restarts ssh whenever it exits; the throttle keeps a dead ingress from being hammered.
+            // launchd restarts the helper whenever it exits; the throttle keeps a dead ingress from being hammered.
             "KeepAlive": true,
             "ThrottleInterval": 10,
             "StandardOutPath": logPath,
@@ -106,8 +134,8 @@ enum TunnelAgentPaths {
         FileManager.default.homeDirectoryForCurrentUser.appending(path: "Library/LaunchAgents/\(label).plist")
     }
 
-    static var knownHosts: URL {
-        FileManager.default.homeDirectoryForCurrentUser.appending(path: "Library/Application Support/VPSManager/tunnel/known_hosts")
+    static var config: URL {
+        FileManager.default.homeDirectoryForCurrentUser.appending(path: "Library/Application Support/VPSManager/tunnel/service.json")
     }
 
     static var log: URL {
@@ -123,14 +151,13 @@ actor TunnelAgent {
     /// Replaces any earlier copy of the agent and starts it now; launchd then keeps it running and loads it at login.
     func install(_ spec: TunnelAgentSpec) async throws {
         let fileManager = FileManager.default
-        for url in [TunnelAgentPaths.plist, TunnelAgentPaths.knownHosts, TunnelAgentPaths.log] {
+        for url in [TunnelAgentPaths.plist, TunnelAgentPaths.config, TunnelAgentPaths.log] {
             try fileManager.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
         }
-        try Data((spec.knownHostsLine + "\n").utf8).write(to: TunnelAgentPaths.knownHosts, options: .atomic)
-        let data = try spec.plistData(
-            knownHostsPath: TunnelAgentPaths.knownHosts.path(percentEncoded: false),
-            logPath: TunnelAgentPaths.log.path(percentEncoded: false)
-        )
+        let config = try JSONEncoder().encode(spec.config)
+        try config.write(to: TunnelAgentPaths.config, options: .atomic)
+        try fileManager.setAttributes([.posixPermissions: 0o600], ofItemAtPath: TunnelAgentPaths.config.path(percentEncoded: false))
+        let data = try spec.plistData(logPath: TunnelAgentPaths.log.path(percentEncoded: false))
         try data.write(to: TunnelAgentPaths.plist, options: .atomic)
 
         _ = await Launchctl.run(["bootout", "\(domain)/\(TunnelAgentPaths.label)"])
@@ -147,7 +174,7 @@ actor TunnelAgent {
     func remove() async {
         _ = await Launchctl.run(["bootout", "\(domain)/\(TunnelAgentPaths.label)"])
         try? FileManager.default.removeItem(at: TunnelAgentPaths.plist)
-        try? FileManager.default.removeItem(at: TunnelAgentPaths.knownHosts)
+        try? FileManager.default.removeItem(at: TunnelAgentPaths.config)
     }
 }
 

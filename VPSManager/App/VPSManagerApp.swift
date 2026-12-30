@@ -1,7 +1,6 @@
 import SwiftData
 import SwiftUI
 
-@main
 struct VPSManagerApp: App {
     @State private var root = AppRoot()
 
