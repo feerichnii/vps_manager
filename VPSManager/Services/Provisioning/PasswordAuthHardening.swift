@@ -23,7 +23,12 @@ enum PasswordAuthHardening {
         var config = "/etc/ssh/sshd_config"
         var dropInDirectory = "/etc/ssh/sshd_config.d"
         var stateDirectory = "/var/lib/vpsmanager/hardening"
+        /// Where the boot-time recovery unit is installed. Overridden only by tests.
+        var systemdDirectory = "/etc/systemd/system"
     }
+
+    /// The boot-time recovery unit: runs before sshd and returns the snapshot of an operation the reboot cut off.
+    static let recoveryUnit = "vpsmanager-hardening-recovery.service"
 
     enum Failure: LocalizedError, Equatable {
         case needsPrivileges
@@ -37,6 +42,7 @@ enum PasswordAuthHardening {
         case rolledBackByTimer
         case commitUnconfirmed(String)
         case recoveryRequired(String)
+        case recoveryUnitFailed(String)
         case unexpected(String)
 
         var errorDescription: String? {
@@ -63,6 +69,8 @@ enum PasswordAuthHardening {
                 "Вход по ключу работает, но подтвердить операцию \(operation) не удалось. Если подтверждение не дошло до сервера, таймер вернёт прежнюю конфигурацию. Проверьте состояние сервера (docs/RECOVERY.md)."
             case .recoveryRequired(let operation):
                 "Не удалось автоматически вернуть конфигурацию sshd (операция \(operation)). Нужен ручной откат через консоль хостинга: docs/RECOVERY.md."
+            case .recoveryUnitFailed(let detail):
+                "Не удалось поставить службу восстановления sshd после перезагрузки (\(detail.trimmingCharacters(in: .whitespaces))). Без неё перезагрузка посреди операции оставила бы новый конфиг, поэтому ничего не изменено."
             case .unexpected(let output):
                 "Не удалось отключить вход по паролю: \(output)"
             }
@@ -87,6 +95,8 @@ enum PasswordAuthHardening {
         LOCK="$STATE/.lock"
         SSHD="$(command -v sshd || true)"
         [ -n "$SSHD" ] || SSHD=/usr/sbin/sshd
+        # Identity of the current boot; tests point it at a file of their own.
+        BOOT_ID_FILE="${VPSMANAGER_BOOT_ID_FILE:-/proc/sys/kernel/random/boot_id}"
         reload_sshd() {
           $SUDO systemctl reload ssh 2>/dev/null || $SUDO systemctl reload sshd 2>/dev/null || $SUDO service ssh reload 2>/dev/null || $SUDO service sshd reload 2>/dev/null
         }
@@ -100,6 +110,23 @@ enum PasswordAuthHardening {
         }
         release_lock() {
           if [ "$($SUDO cat "$LOCK/op" 2>/dev/null)" = "$(basename "$1")" ]; then $SUDO rm -rf "$LOCK"; fi
+        }
+        # Boot-time recovery of one operation directory: an undecided operation from an earlier boot lost its
+        # timer with the reboot, so its snapshot comes back before sshd starts. Decided ones are left alone.
+        recover_op() {
+          op="$1"
+          cur="$(cat "$BOOT_ID_FILE" 2>/dev/null || true)"
+          if [ -n "$cur" ] && [ "$(cat "$op/boot" 2>/dev/null || true)" = "$cur" ]; then return 0; fi
+          [ -f "$op/committed" ] && return 0
+          mkdir "$op/decided" 2>/dev/null || return 0
+          # sshd -t needs the privilege-separation directory, and nothing has created it yet this early in boot.
+          if restore_files "$op" && { mkdir -p /run/sshd 2>/dev/null || true; } && "$SSHD" -t >/dev/null 2>&1; then
+            touch "$op/restored" "$op/restored_at_boot"
+            release_lock "$op"
+            reload_sshd || true
+          else
+            touch "$op/recovery_required"
+          fi
         }
         wait_outcome() {
           i=0
@@ -238,7 +265,7 @@ enum PasswordAuthHardening {
 
         $SUDO mkdir -p "$STATE"
         $SUDO chmod 700 "$STATE"
-        BOOT="$(cat /proc/sys/kernel/random/boot_id 2>/dev/null || true)"
+        BOOT="$(cat "$BOOT_ID_FILE" 2>/dev/null || true)"
         # A lock is abandoned when the server rebooted since (the rollback timer died with it) or when it is much
         # older than the timer. The current configuration is kept: this very connection proves that it lets us in.
         # An operation that needs manual recovery keeps its lock.
@@ -294,6 +321,7 @@ enum PasswordAuthHardening {
 
         $SUDO mkdir -m 700 "$OP"
         printf '%s\n' "$$" | $SUDO tee "$OP/pid" >/dev/null
+        printf '%s\n' "$BOOT" | $SUDO tee "$OP/boot" >/dev/null
         $SUDO cp -p "$CFG" "$OP/sshd_config"
         if $SUDO test -e "$DROPIN"; then $SUDO cp -p "$DROPIN" "$OP/dropin"; else $SUDO touch "$OP/dropin.absent"; fi
         BACKUP="$CFG.vpsmanager-$(date +%Y%m%d%H%M%S).bak"
@@ -333,6 +361,45 @@ enum PasswordAuthHardening {
         fi
 
         # Rollback timer is armed before the first config mutation: a killed session still has server-side recovery.
+        # The transient timer dies with a reboot; this unit runs before sshd on the next boot and returns the
+        # snapshot of an operation that never reached commit. Installed (idempotently) before the first change.
+        RECOVERY=none
+        if command -v systemctl >/dev/null 2>&1 && [ -d \#(shellQuote(paths.systemdDirectory)) ]; then
+          $SUDO tee "$STATE/recover.sh" >/dev/null <<'VPSMANAGER_RECOVER'
+        #!/bin/sh
+        SUDO=""
+        \#(commonShell(paths: paths))
+        for d in "$STATE"/*-*-*-*-*; do
+          [ -d "$d" ] || continue
+          recover_op "$d"
+        done
+        exit 0
+        VPSMANAGER_RECOVER
+          $SUDO chmod 700 "$STATE/recover.sh"
+          T="$($SUDO mktemp \#(shellQuote(paths.systemdDirectory))/.vpsmanager-unit.XXXXXX)"
+          $SUDO tee "$T" >/dev/null <<VPSMANAGER_UNIT
+        [Unit]
+        Description=VPS Manager: return sshd_config after a hardening cut off by a reboot
+        DefaultDependencies=no
+        After=local-fs.target
+        Before=ssh.service sshd.service ssh.socket sshd.socket sysinit.target
+
+        [Service]
+        Type=oneshot
+        ExecStart=/bin/sh $STATE/recover.sh
+
+        [Install]
+        WantedBy=sysinit.target
+        VPSMANAGER_UNIT
+          $SUDO chmod 644 "$T"
+          $SUDO mv -f "$T" \#(shellQuote(paths.systemdDirectory))/\#(recoveryUnit)
+          T=""
+          if ! OUT="$($SUDO systemctl daemon-reload 2>&1 && $SUDO systemctl enable --quiet \#(recoveryUnit) 2>&1)"; then
+            fail 28 "RECOVERY_UNIT_FAILED: $OUT"
+          fi
+          RECOVERY=unit
+        fi
+
         arm_watchdog
 
         # New content goes to a temp file next to the target (same filesystem), then an atomic rename.
@@ -405,9 +472,9 @@ enum PasswordAuthHardening {
         ls -1 "$CFG".vpsmanager-*.bak 2>/dev/null | sort -r | tail -n +\#(backupsToKeep + 1) | while IFS= read -r OLD; do $SUDO rm -f "$OLD"; done || true
         DONE=1
         if [ -n "$WARN" ]; then
-          echo "OK passwordauthentication=$PA kbdinteractiveauthentication=${KI:-n/a} permitrootlogin=${PRL:-n/a} backup=$BACKUP mode=$MODE op=$ID watchdog=$WATCHDOG warning_match=$WARN"
+          echo "OK passwordauthentication=$PA kbdinteractiveauthentication=${KI:-n/a} permitrootlogin=${PRL:-n/a} backup=$BACKUP mode=$MODE op=$ID watchdog=$WATCHDOG recovery=$RECOVERY warning_match=$WARN"
         else
-          echo "OK passwordauthentication=$PA kbdinteractiveauthentication=${KI:-n/a} permitrootlogin=${PRL:-n/a} backup=$BACKUP mode=$MODE op=$ID watchdog=$WATCHDOG"
+          echo "OK passwordauthentication=$PA kbdinteractiveauthentication=${KI:-n/a} permitrootlogin=${PRL:-n/a} backup=$BACKUP mode=$MODE op=$ID watchdog=$WATCHDOG recovery=$RECOVERY"
         fi
         """#
     }
@@ -483,6 +550,8 @@ enum PasswordAuthHardening {
         var operationID: String?
         /// `Match` blocks that still allow passwords for other users or addresses (`warning_match=`), if any.
         var matchWarning: String?
+        /// `unit` — the boot-time recovery unit is installed; `none` — no systemd, a reboot mid-operation is not covered.
+        var recovery: String?
 
         /// What the user reads. The raw `OK …` line stays in `summary` for logs and tests.
         var message: String {
@@ -490,6 +559,9 @@ enum PasswordAuthHardening {
             if let mode { text += mode == "dropin" ? " (файл в sshd_config.d)" : " (блок в sshd_config)" }
             if let backup { text += ", резервная копия \(backup)" }
             text += "."
+            if recovery == "none" {
+                text += " На сервере нет systemd: перезагрузка посреди операции не откатывается автоматически."
+            }
             if let matchWarning {
                 text += " Внимание: для других пользователей или адресов пароль остаётся разрешён — "
                     + matchWarning.replacingOccurrences(of: ";", with: "; ") + ". Проверьте блоки Match в sshd_config."
@@ -509,7 +581,8 @@ enum PasswordAuthHardening {
         }
         return Report(
             summary: line, backup: value("backup"), mode: value("mode"), operationID: value("op"),
-            matchWarning: warning.isEmpty ? nil : warning
+            matchWarning: warning.isEmpty ? nil : warning,
+            recovery: value("recovery")
         )
     }
 
@@ -536,6 +609,7 @@ enum PasswordAuthHardening {
             case 24: throw Failure.busy(output)
             case 25: throw Failure.watchdogUnavailable
             case 26: throw Failure.recoveryRequired(operationID)
+            case 28: throw Failure.recoveryUnitFailed(output.replacingOccurrences(of: "RECOVERY_UNIT_FAILED:", with: ""))
             default: throw Failure.unexpected(output)
             }
         }

@@ -9,14 +9,19 @@ final class FakeSSHHost {
     let config: URL
     let dropIns: URL
     let state: URL
+    let systemd: URL
     let log: URL
 
     /// What the script sees as `$SSH_CONNECTION` when run directly (client ip/port, server ip/port).
     static let connection = "203.0.113.5 50022 198.51.100.7 22"
 
     var paths: PasswordAuthHardening.Paths {
-        .init(config: config.path, dropInDirectory: dropIns.path, stateDirectory: state.path)
+        .init(config: config.path, dropInDirectory: dropIns.path, stateDirectory: state.path, systemdDirectory: systemd.path)
     }
+
+    var recoveryUnit: URL { systemd.appendingPathComponent(PasswordAuthHardening.recoveryUnit) }
+    var bootID: URL { root.appendingPathComponent("boot_id") }
+    var recoverScript: URL { state.appendingPathComponent("recover.sh") }
 
     init(config text: (FakeSSHHost) -> String) throws {
         root = FileManager.default.temporaryDirectory.appendingPathComponent("vpsm-fakehost-\(UUID().uuidString)")
@@ -24,10 +29,13 @@ final class FakeSSHHost {
         config = root.appendingPathComponent("sshd_config")
         dropIns = root.appendingPathComponent("sshd_config.d")
         state = root.appendingPathComponent("state")
+        systemd = root.appendingPathComponent("systemd")
         log = root.appendingPathComponent("calls.log")
         let fm = FileManager.default
         try fm.createDirectory(at: bin, withIntermediateDirectories: true)
         try fm.createDirectory(at: dropIns, withIntermediateDirectories: true)
+        try fm.createDirectory(at: systemd, withIntermediateDirectories: true)
+        try "boot-1\n".write(to: bootID, atomically: true, encoding: .utf8)
         try "".write(to: log, atomically: true, encoding: .utf8)
         try install("sudo", """
         #!/bin/sh
@@ -38,7 +46,10 @@ final class FakeSSHHost {
         try install("systemctl", """
         #!/bin/sh
         echo "systemctl $*" >> "$FAKE_LOG"
-        [ "$FAKE_RELOAD_FAIL" = "1" ] && exit 1
+        case "$1" in
+          reload) [ "$FAKE_RELOAD_FAIL" = "1" ] && exit 1 ;;
+          enable) [ "$FAKE_SYSTEMCTL_ENABLE_FAIL" = "1" ] && { echo "Failed to enable unit" >&2; exit 1; } ;;
+        esac
         exit 0
         """)
         try install("service", """
@@ -83,6 +94,7 @@ final class FakeSSHHost {
             "PATH": "\(bin.path):/usr/bin:/bin",
             "FAKE_SSHD_CONFIG": config.path,
             "FAKE_LOG": log.path,
+            "VPSMANAGER_BOOT_ID_FILE": bootID.path,
         ]
         env.merge(extra) { $1 }
         return env
@@ -245,7 +257,7 @@ final class HardeningScriptTests: XCTestCase {
         XCTAssertEqual(result.status, 23, result.err)
         XCTAssertTrue(result.err.contains("passwordauthentication=yes"))
         XCTAssertFalse(FileManager.default.fileExists(atPath: host.dropIn.path), "the drop-in must be removed again")
-        XCTAssertFalse(host.calls.contains("reload"), "nothing was applied, so sshd must not be reloaded")
+        XCTAssertFalse(host.calls.contains("systemctl reload"), "nothing was applied, so sshd must not be reloaded")
     }
 
     func testMatchBlockOverrideIsDetectedAndRolledBack() throws {
@@ -532,6 +544,62 @@ final class HardeningScriptTests: XCTestCase {
         XCTAssertEqual(try host.run(script(host)).status, 24)
         XCTAssertEqual(host.configText, original)
         XCTAssertTrue(host.lockExists)
+    }
+
+    /// The boot-time recovery unit is written and enabled before the first change; the report says so.
+    func testRecoveryUnitIsInstalledBeforeMutation() throws {
+        let host = try standardHost()
+        let result = try host.run(script(host))
+        XCTAssertEqual(result.status, 0, result.err)
+        let unit = try String(contentsOf: host.recoveryUnit, encoding: .utf8)
+        XCTAssertTrue(unit.contains("Before=ssh.service sshd.service ssh.socket sshd.socket"), unit)
+        XCTAssertTrue(unit.contains("ExecStart=/bin/sh \(host.state.path)/recover.sh"), unit)
+        XCTAssertTrue(FileManager.default.isExecutableFile(atPath: host.recoverScript.path))
+        XCTAssertTrue(host.calls.contains("systemctl daemon-reload"))
+        XCTAssertTrue(host.calls.contains("systemctl enable --quiet \(PasswordAuthHardening.recoveryUnit)"))
+        XCTAssertEqual(PasswordAuthHardening.parseReport(result.out).recovery, "unit")
+        let calls = host.calls
+        XCTAssertLessThan(try XCTUnwrap(calls.range(of: "systemctl enable")).lowerBound,
+                          try XCTUnwrap(calls.range(of: "systemctl reload")).lowerBound, "the unit is in place before sshd is touched")
+    }
+
+    /// systemd refuses the unit: nothing is changed.
+    func testRecoveryUnitFailureChangesNothing() throws {
+        let host = try standardHost()
+        let original = host.configText
+        let result = try host.run(script(host), env: ["FAKE_SYSTEMCTL_ENABLE_FAIL": "1"])
+        XCTAssertEqual(result.status, 28, result.err)
+        XCTAssertEqual(host.configText, original)
+        XCTAssertFalse(host.calls.contains("systemctl reload"))
+        XCTAssertFalse(host.lockExists)
+    }
+
+    /// After a reboot the unit returns the snapshot of an undecided operation and leaves decided ones alone.
+    func testRecoverScriptRestoresOperationsCutOffByReboot() throws {
+        let host = try standardHost()
+        let original = host.configText
+        let cut = UUID().uuidString.lowercased()
+        XCTAssertEqual(try host.run(script(host, id: cut)).status, 0) // not committed: the "reboot" happens now
+        XCTAssertNotEqual(host.configText, original)
+        try "boot-2\n".write(to: host.bootID, atomically: true, encoding: .utf8) // the reboot
+
+        let fresh = UUID().uuidString.lowercased()
+        let broken = UUID().uuidString.lowercased()
+        let fm = FileManager.default
+        // An operation of this very boot (still running) and one that already needs a human: both untouched.
+        try fm.createDirectory(at: host.operation(fresh), withIntermediateDirectories: true)
+        try "boot-2\n".write(to: host.operation(fresh).appendingPathComponent("boot"), atomically: true, encoding: .utf8)
+        try fm.createDirectory(at: host.operation(broken).appendingPathComponent("decided"), withIntermediateDirectories: true)
+        try "".write(to: host.operation(broken).appendingPathComponent("recovery_required"), atomically: true, encoding: .utf8)
+
+        let recover = try host.run(try String(contentsOf: host.recoverScript, encoding: .utf8))
+        XCTAssertEqual(recover.status, 0, recover.err)
+        XCTAssertEqual(host.configText, original, "the snapshot is back before sshd starts")
+        XCTAssertTrue(host.marker("restored_at_boot", of: cut))
+        XCTAssertFalse(host.lockExists)
+        XCTAssertFalse(host.marker("decided", of: fresh))
+        XCTAssertTrue(host.marker("recovery_required", of: broken))
+        XCTAssertFalse(host.marker("restored", of: broken))
     }
 
     func testNoWatchdogMeansNoChange() throws {
