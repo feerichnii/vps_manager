@@ -44,6 +44,9 @@ enum Theme {
     static let sidebarSelection = Color(red: 0.28, green: 0.31, blue: 0.37)
     static let border = Color.white.opacity(0.12)
     static let accent = Color(red: 0.24, green: 0.58, blue: 0.96)
+
+    /// Motion: one curve and duration for bars, banners and hovers.
+    static let motion = Animation.snappy(duration: 0.35)
 }
 
 /// Semantic state of a metric or object: green = normal, orange = warning, red = problem, gray = no data.
@@ -184,6 +187,8 @@ struct NoticeBanner<Trailing: View>: View {
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .panel(tint: health == .neutral ? nil : health.color)
+        // Status flips (online -> offline, warning -> critical) crossfade instead of snapping.
+        .animation(Theme.motion, value: health)
     }
 }
 
@@ -221,7 +226,7 @@ struct MetricCard: View {
             }
             Text(value)
                 .font(.title2.monospacedDigit().weight(.semibold))
-                .foregroundStyle(.white)
+                .foregroundStyle(.primary)
                 .lineLimit(1)
                 .minimumScaleFactor(0.7)
             Group {
@@ -269,6 +274,9 @@ struct HealthBar: View {
             }
         }
         .frame(height: 6)
+        // Metric updates glide instead of jumping between poll intervals.
+        .animation(Theme.motion, value: fraction)
+        .animation(Theme.motion, value: health)
         .accessibilityElement()
         .accessibilityValue(Text(Format.percent(fraction * 100)))
     }
@@ -373,6 +381,7 @@ struct ToneButton: View {
 struct ToneButtonStyle: ButtonStyle {
     let tint: Color?
     @Environment(\.isEnabled) private var isEnabled
+    @State private var hovering = false
 
     func makeBody(configuration: Configuration) -> some View {
         let shape = RoundedRectangle(cornerRadius: 6, style: .continuous)
@@ -382,10 +391,19 @@ struct ToneButtonStyle: ButtonStyle {
             .foregroundStyle(tint ?? Color.primary)
             .padding(.horizontal, 9)
             .padding(.vertical, 4)
-            .background(shape.fill((tint ?? Color.primary).opacity(configuration.isPressed ? 0.22 : 0.09)))
+            .background(shape.fill((tint ?? Color.primary).opacity(fillOpacity(pressed: configuration.isPressed))))
             .overlay(shape.strokeBorder((tint ?? Color.primary).opacity(tint == nil ? 0.18 : 0.35), lineWidth: 0.5))
             .opacity(isEnabled ? 1 : 0.45)
             .contentShape(shape)
+            .onHover { hovering in
+                guard isEnabled else { return }
+                withAnimation(Theme.motion) { self.hovering = hovering }
+            }
+    }
+
+    private func fillOpacity(pressed: Bool) -> Double {
+        if pressed { return 0.22 }
+        return hovering ? 0.15 : 0.09
     }
 }
 
