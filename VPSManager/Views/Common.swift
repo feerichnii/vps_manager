@@ -26,8 +26,15 @@ extension View {
 /// Shared metrics so every panel, card and banner looks the same.
 enum Theme {
     static let cornerRadius: CGFloat = 10
-    static let panelPadding: CGFloat = 16
-    static let spacing: CGFloat = 16
+    /// 8pt spacing scale: every gap and padding comes from one of these six steps.
+    static let spaceXS: CGFloat = 4
+    static let spaceS: CGFloat = 8
+    static let spaceM: CGFloat = 12
+    static let spaceL: CGFloat = 16
+    static let spaceXL: CGFloat = 24
+    static let spaceXXL: CGFloat = 32
+    static let panelPadding: CGFloat = spaceL
+    static let spacing: CGFloat = spaceL
     static let gridSpacing: CGFloat = 10
     static let cardHeight: CGFloat = 112
 
@@ -131,7 +138,7 @@ struct SectionCard<Content: View>: View {
     @ViewBuilder var content: Content
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
+        VStack(alignment: .leading, spacing: Theme.spaceM) {
             Label {
                 Text(title).font(.headline.weight(.semibold))
             } icon: {
@@ -151,7 +158,7 @@ private struct SectionTitleLabelStyle: LabelStyle {
     let hasIcon: Bool
 
     func makeBody(configuration: Configuration) -> some View {
-        HStack(spacing: 8) {
+        HStack(spacing: Theme.spaceS) {
             if hasIcon { configuration.icon }
             configuration.title
         }
@@ -167,12 +174,12 @@ struct NoticeBanner<Trailing: View>: View {
     @ViewBuilder var trailing: Trailing
 
     var body: some View {
-        HStack(alignment: .center, spacing: 12) {
+        HStack(alignment: .center, spacing: Theme.spaceM) {
             Image(systemName: systemImage ?? health.symbol)
                 .font(.title3)
                 .foregroundStyle(health.color)
                 .frame(width: 26)
-            VStack(alignment: .leading, spacing: 3) {
+            VStack(alignment: .leading, spacing: Theme.spaceXS) {
                 Text(title).font(.headline.weight(.semibold))
                 if let message {
                     Text(message)
@@ -182,7 +189,7 @@ struct NoticeBanner<Trailing: View>: View {
                         .fixedSize(horizontal: false, vertical: true)
                 }
             }
-            Spacer(minLength: 12)
+            Spacer(minLength: Theme.spaceM)
             trailing
         }
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -213,8 +220,8 @@ struct MetricCard: View {
     private static let padding: CGFloat = 14
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            HStack(spacing: 6) {
+        VStack(alignment: .leading, spacing: Theme.spaceS) {
+            HStack(spacing: Theme.spaceS) {
                 Image(systemName: systemImage)
                     .font(.callout.weight(.medium))
                     .foregroundStyle(resolvedIconTint)
@@ -288,11 +295,11 @@ struct StatusPill: View {
     let health: Health
 
     var body: some View {
-        HStack(spacing: 5) {
+        HStack(spacing: Theme.spaceXS) {
             Circle().fill(health.color).frame(width: 6, height: 6)
             Text(text).font(.caption.weight(.medium))
         }
-        .padding(.horizontal, 8)
+        .padding(.horizontal, Theme.spaceS)
         .padding(.vertical, 2)
         .background(health.color.opacity(0.16), in: Capsule())
         .foregroundStyle(.primary)
@@ -323,7 +330,7 @@ struct PanelEmptyState<Actions: View>: View {
     @ViewBuilder var actions: Actions
 
     var body: some View {
-        VStack(spacing: 8) {
+        VStack(spacing: Theme.spaceS) {
             Image(systemName: systemImage)
                 .font(.system(size: 30, weight: .regular))
                 .foregroundStyle(health == .neutral ? Color.secondary : health.color)

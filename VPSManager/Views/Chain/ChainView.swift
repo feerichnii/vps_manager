@@ -24,14 +24,28 @@ struct ChainView: View {
         Group {
             if let chain, let config {
                 ScrollView {
-                    VStack(alignment: .leading, spacing: Theme.spacing) {
-                        statusBanner(config)
-                        ChainDiagram(config: config)
-                        tunnelPanel(chain, config)
-                        deployPanel(config)
-                        rulesPanel(config)
+                    // Two columns when the window is wide, one long column when it is not.
+                    ViewThatFits(in: .horizontal) {
+                        HStack(alignment: .top, spacing: Theme.spacing) {
+                            VStack(alignment: .leading, spacing: Theme.spacing) {
+                                statusBanner(config)
+                                ChainDiagram(config: config)
+                                tunnelPanel(chain, config)
+                            }
+                            VStack(alignment: .leading, spacing: Theme.spacing) {
+                                deployPanel(config)
+                                rulesPanel(config)
+                            }
+                        }
+                        VStack(alignment: .leading, spacing: Theme.spacing) {
+                            statusBanner(config)
+                            ChainDiagram(config: config)
+                            tunnelPanel(chain, config)
+                            deployPanel(config)
+                            rulesPanel(config)
+                        }
                     }
-                    .padding(20)
+                    .padding(Theme.spaceXL)
                     .frame(maxWidth: 1100, alignment: .leading)
                 }
                 .navigationTitle(chain.name)

@@ -155,12 +155,12 @@ struct RulesEditorView: View {
                 .panel()
             } else {
                 VStack(spacing: 0) {
-                    HStack(spacing: 10) {
-                        Text("#").frame(width: 22, alignment: .trailing)
-                        Text("Тип").frame(width: 140, alignment: .leading)
+                    HStack(spacing: Theme.spaceM) {
+                        Text("#").frame(minWidth: 22, alignment: .trailing)
+                        Text("Тип").frame(minWidth: 120, idealWidth: 140, alignment: .leading)
                         Text("Значение")
-                        Spacer()
-                        Text("Маршрут").frame(width: 150, alignment: .leading)
+                        Spacer(minLength: Theme.spaceS)
+                        Text("Маршрут").frame(minWidth: 120, idealWidth: 150, alignment: .leading)
                         Color.clear.frame(width: 24)
                     }
                     .font(.caption.weight(.semibold))
@@ -427,24 +427,26 @@ private struct RuleRow: View {
     let onDelete: () -> Void
 
     var body: some View {
-        HStack(spacing: 10) {
+        HStack(spacing: Theme.spaceM) {
             Text("\(index + 1)")
                 .font(.caption.monospacedDigit())
                 .foregroundStyle(.secondary)
-                .frame(width: 22, alignment: .trailing)
+                .frame(minWidth: 22, alignment: .trailing)
             Text(rule.match.title)
                 .font(.caption)
                 .foregroundStyle(.secondary)
-                .frame(width: 140, alignment: .leading)
+                .frame(minWidth: 120, idealWidth: 140, alignment: .leading)
             Text(rule.value)
                 .font(.body.monospaced())
                 .textSelection(.enabled)
-            Spacer()
+                .lineLimit(1)
+                .truncationMode(.middle)
+            Spacer(minLength: Theme.spaceS)
             Picker("", selection: $rule.outbound) {
                 ForEach(targets.contains(rule.outbound) ? targets : targets + [rule.outbound], id: \.self) { Text($0).tag($0) }
             }
             .labelsHidden()
-            .frame(width: 150)
+            .frame(minWidth: 120, idealWidth: 150)
             Button(role: .destructive, action: onDelete) {
                 Image(systemName: "trash")
             }
