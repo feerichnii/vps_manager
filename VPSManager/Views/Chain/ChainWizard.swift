@@ -103,7 +103,8 @@ struct ChainWizard: View {
                         )
                         .font(.caption)
                         .foregroundStyle(.orange)
-                        SecureField(Self.proxyPlaceholder, text: .constant(""))
+                        TextField("Адрес прокси", text: .constant(""), prompt: Text(Self.proxyPlaceholder))
+                            .textFieldStyle(.roundedBorder)
                             .disabled(true)
                     } else {
                         Picker("Прокси", selection: $proxyMode) {
@@ -113,11 +114,12 @@ struct ChainWizard: View {
                         }
                         .pickerStyle(.segmented)
                         if proxyMode == .replace {
-                            SecureField(Self.proxyPlaceholder, text: $proxyInput)
+                            TextField("Адрес прокси", text: $proxyInput, prompt: Text(Self.proxyPlaceholder))
+                                .textFieldStyle(.roundedBorder)
                         }
                     }
                 } header: {
-                    Text("Прокси для выхода proxy на egress (необязательно)")
+                    Text("Прокси на egress (необязательно)")
                 } footer: {
                     Text("Хранится в связке ключей macOS и на egress в /etc/selfvpn/env (0640). В журнал и вывод не попадает. «Удалить» убирает прокси и с egress при следующем успешном развёртывании.")
                 }

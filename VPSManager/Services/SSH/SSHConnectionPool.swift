@@ -60,7 +60,13 @@ actor SSHConnectionPool {
                 return try await finish(inFlight.task, for: server.id, generation: gen)
             }
             // A background attempt cannot ask the user and fails fast; once it is out of the way, ask properly.
+            // Waiting does not clear `pending` by itself: the starter clears it in `defer`, and that can run
+            // after this waiter resumes. Recursing while the finished attempt is still recorded waits on the
+            // same completed task again and overflows the stack. Drop that record here, then start a new attempt.
             _ = try? await inFlight.task.value
+            if pending[server.id]?.token == inFlight.token {
+                pending[server.id] = nil
+            }
             return try await connection(for: server, interactive: interactive)
         }
 

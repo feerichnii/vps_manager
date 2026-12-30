@@ -284,7 +284,16 @@ final class ChainLogicTests: XCTestCase {
     }
 
     func testTrafficFailureSeparatesChainFromProbeEndpoint() {
-        guard case .unreachable = TrafficProbe.failure(for: URLError(.timedOut)) else { return XCTFail("timeout through the chain is unreachable") }
+        guard case .unreachable(let timeout) = TrafficProbe.failure(for: URLError(.timedOut)) else { return XCTFail("timeout through the chain is unreachable") }
+        XCTAssertEqual(timeout, "нет ответа за отведённое время")
+        let socks = NSError(domain: kCFErrorDomainCFNetwork as String, code: 310, userInfo: [
+            "_kCFStreamErrorDomainKey": 4,
+        ])
+        guard case .unreachable(let proxy) = TrafficProbe.failure(for: socks) else {
+            return XCTFail("a CFNetwork proxy failure is the chain, not the check endpoint")
+        }
+        XCTAssertEqual(proxy, "локальный SOCKS не пропустил запрос")
+        XCTAssertFalse(proxy.contains("kCFErrorDomainCFNetwork"))
         guard case .probeUnavailable = TrafficProbe.failure(for: TrafficProbe.ProbeError.badStatus(503)) else {
             return XCTFail("HTTP error from the check endpoint is probe-unavailable")
         }

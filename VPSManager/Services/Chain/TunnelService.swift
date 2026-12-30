@@ -109,7 +109,18 @@ final class TunnelEngine: @unchecked Sendable {
             .childChannelOption(ChannelOptions.allowRemoteHalfClosure, value: true)
             .childChannelInitializer { [weak self] inbound in
                 guard let self else { return inbound.close() }
-                return self.accept(inbound)
+                // Finish the initializer immediately so the accepted socket becomes active.
+                // A read issued before that is remembered and then never started while autoRead is off.
+                // autoRead stays off until the SSH glue is in place, then it is turned back on:
+                // one manual read would pass the SOCKS greeting and then sit still for the next packet.
+                let starter = TunnelStartReadHandler()
+                do {
+                    try inbound.pipeline.syncOperations.addHandler(starter)
+                } catch {
+                    return inbound.eventLoop.makeFailedFuture(error)
+                }
+                self.beginForward(inbound, starter: starter)
+                return inbound.eventLoop.makeSucceededFuture(())
             }
         do {
             let channel = try await bootstrap.bind(host: "127.0.0.1", port: port).get()
@@ -149,25 +160,34 @@ final class TunnelEngine: @unchecked Sendable {
         try? await channel.close().get()
     }
 
-    private func accept(_ inbound: Channel) -> EventLoopFuture<Void> {
+    private func beginForward(_ inbound: Channel, starter: TunnelStartReadHandler) {
         let (sshConnection, port, admitted) = lock.withLock { () -> (SSHConnection?, Int, Bool) in
             guard openConnections < maxConnections else { return (self.connection, self.remotePort, false) }
             openConnections += 1
             return (self.connection, self.remotePort, true)
         }
-        guard admitted else { return inbound.close() }
+        guard admitted else {
+            inbound.close(promise: nil)
+            return
+        }
         inbound.closeFuture.whenComplete { [weak self] _ in
             guard let self else { return }
             self.lock.withLock { self.openConnections -= 1 }
         }
         // Fail closed: while the SSH link is down, connections are refused rather than sent around the chain.
-        guard let connection = sshConnection, connection.isConnected else { return inbound.close() }
+        guard let connection = sshConnection, connection.isConnected else {
+            inbound.close(promise: nil)
+            return
+        }
 
         let originator = inbound.remoteAddress ?? (try? SocketAddress(ipAddress: "127.0.0.1", port: 0))
-        guard let originator else { return inbound.close() }
+        guard let originator else {
+            inbound.close(promise: nil)
+            return
+        }
         let target = SSHChannelType.DirectTCPIP(targetHost: "127.0.0.1", targetPort: port, originatorAddress: originator)
 
-        return inbound.eventLoop.makeFutureWithTask {
+        inbound.eventLoop.makeFutureWithTask {
             _ = try await connection.client.createDirectTCPIPChannel(using: target) { remote in
                 // Runs on the SSH channel's loop when it is created. The glue needs both channels on one loop, which
                 // holds because the SSH connection was opened on `group` (one thread) together with the listener.
@@ -181,13 +201,46 @@ final class TunnelEngine: @unchecked Sendable {
                 } catch {
                     return remote.eventLoop.makeFailedFuture(error)
                 }
+                starter.arm(inbound)
                 return remote.eventLoop.makeSucceededVoidFuture()
             }
-        }.flatMapError { error -> EventLoopFuture<Void> in
-            inbound.close().flatMapThrowing { _ -> Void in throw error }
-        }.map { _ -> Void in
-            // autoRead is off until the glue is in place; start reading now.
-            inbound.read()
+        }.whenFailure { _ in
+            inbound.close(promise: nil)
+        }
+    }
+}
+
+/// Starts reading an accepted tunnel connection only after the socket is active and the SSH glue is in place.
+/// `ServerBootstrap` activates the child after the initializer returns. With `autoRead` off, a `read` issued
+/// before activation is stored and then ignored when the channel becomes active, so the peer's bytes stay
+/// unread until it closes. A single later `read` delivers the SOCKS greeting and then stops: with `autoRead`
+/// still off nothing asks for the CONNECT that follows.
+private final class TunnelStartReadHandler: ChannelInboundHandler {
+    typealias InboundIn = NIOAny
+
+    private var glueReady = false
+
+    func channelActive(context: ChannelHandlerContext) {
+        context.fireChannelActive()
+        if glueReady { beginReading(context.channel) }
+    }
+
+    func arm(_ channel: Channel) {
+        let start = {
+            self.glueReady = true
+            if channel.isActive { self.beginReading(channel) }
+        }
+        if channel.eventLoop.inEventLoop {
+            start()
+        } else {
+            channel.eventLoop.execute(start)
+        }
+    }
+
+    private func beginReading(_ channel: Channel) {
+        // Setting autoRead to true re-registers the socket. The extra read covers bytes already buffered.
+        channel.setOption(ChannelOptions.autoRead, value: true).whenComplete { _ in
+            if channel.isActive { channel.read() }
         }
     }
 }

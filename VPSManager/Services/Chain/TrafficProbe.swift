@@ -17,8 +17,46 @@ enum TrafficProbe {
     }
 
     static func failure(for error: Error) -> Failure {
-        if error is URLError { return .unreachable(describe(error)) }
-        return .probeUnavailable(describe(error))
+        if let probe = error as? ProbeError {
+            return .probeUnavailable(probe.errorDescription ?? "проверочный адрес ответил непонятно")
+        }
+        if let urlError = error as? URLError {
+            return .unreachable(describeNetwork(urlError))
+        }
+        let nsError = error as NSError
+        // URLSession on macOS reports a SOCKS failure as CFNetwork, not as URLError. That is still the chain:
+        // the request never came back through the local port.
+        if nsError.domain == NSURLErrorDomain || nsError.domain == (kCFErrorDomainCFNetwork as String) {
+            if let underlying = nsError.userInfo[NSUnderlyingErrorKey] as? Error, underlying as NSError != nsError {
+                return failure(for: underlying)
+            }
+            return .unreachable(describeNetwork(nsError))
+        }
+        if let underlying = nsError.userInfo[NSUnderlyingErrorKey] as? Error {
+            return failure(for: underlying)
+        }
+        return .unreachable(describeNetwork(nsError))
+    }
+
+    /// Short text for the chain screen. The raw CFNetwork dump is not something a person can act on.
+    private static func describeNetwork(_ error: URLError) -> String {
+        switch error.code {
+        case .timedOut: "нет ответа за отведённое время"
+        case .cannotConnectToHost, .cannotFindHost, .networkConnectionLost: "соединение через локальный порт оборвалось"
+        case .notConnectedToInternet: "нет сети"
+        default: "запрос не прошёл через локальный порт"
+        }
+    }
+
+    private static func describeNetwork(_ error: NSError) -> String {
+        if error.domain == NSURLErrorDomain {
+            return describeNetwork(URLError(URLError.Code(rawValue: error.code)))
+        }
+        // 310 is CFNetwork's failure to talk to the proxy that this request was sent through.
+        if error.domain == (kCFErrorDomainCFNetwork as String), error.code == 310 {
+            return "локальный SOCKS не пропустил запрос"
+        }
+        return "запрос не прошёл через локальный порт"
     }
 
     /// Whether the address seen by the check is the one expected for the egress that should carry the traffic.
