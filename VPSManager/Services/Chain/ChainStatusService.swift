@@ -120,6 +120,8 @@ final class ChainStatusService {
             guard let state = nodes[node.id]?.status else { continue }
             if let why = state.recoveryJournalError, !why.isEmpty {
                 problems.append("\(node.server.name): журнал операций не читается (\(why)), см. docs/RECOVERY.md")
+            } else if state.installPending == true {
+                problems.append("\(node.server.name): прерванное обновление, следующая установка или apply сначала вернёт прежнюю версию")
             } else if state.recoveryPending == true {
                 problems.append("\(node.server.name): незакрытая операция, следующая установка или apply начнёт с восстановления")
             }

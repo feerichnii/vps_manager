@@ -62,7 +62,11 @@ type statusResult struct {
 	// RecoveryPending — в журнале есть незакрытая операция: runtime_state описывает то, что работает сейчас,
 	// но следующая изменяющая команда сначала восстановит согласованность. Нет поля — незакрытых операций нет или
 	// журнал не читается (тогда есть RecoveryJournalError).
-	RecoveryPending      *bool  `json:"recovery_pending,omitempty"`
+	RecoveryPending *bool `json:"recovery_pending,omitempty"`
+	// InstallPending — журнал прерванного install лежит на диске и блокировка свободна: следующая
+	// изменяющая команда сначала вернёт файлы, ссылки и службу в состояние до него. Пока install идёт
+	// и держит блокировку, поля нет.
+	InstallPending       *bool  `json:"install_pending,omitempty"`
 	RecoveryJournalError string `json:"recovery_journal_error,omitempty"`
 	apply.Operation
 }
@@ -146,6 +150,13 @@ func cmdStatus(ctx *Context, args []string) (any, error) {
 
 	if cfg, err := os.ReadFile(ctx.Paths.Mihomo()); err == nil {
 		res.SecretChanged = ctx.secretChanged(cfg)
+	}
+	if _, err := os.Stat(ctx.installJournalPath()); err == nil && !ctx.lockHeld() {
+		// Блокировка свободна: install умер, не закрыв журнал. Перечитываем на случай, если он успел.
+		if _, err := os.Stat(ctx.installJournalPath()); err == nil {
+			t := true
+			res.InstallPending = &t
+		}
 	}
 	switch pending, err := apply.HasUnfinished(ctx.Paths.Operations()); {
 	case err != nil:

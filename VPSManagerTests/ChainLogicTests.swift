@@ -9,6 +9,10 @@ final class ChainLogicTests: XCTestCase {
         )
         let detail = ChainPresentation.nodeDetail(error: nil, status: recovery, diff: nil)
         XCTAssertTrue(detail?.contains("нужно ручное восстановление") == true, detail ?? "")
+        var interrupted = recovery
+        interrupted.recoveryRequired = nil
+        interrupted.installPending = true
+        XCTAssertTrue(ChainPresentation.nodeDetail(error: nil, status: interrupted, diff: nil)?.contains("прерванное обновление") == true)
         XCTAssertFalse(detail?.contains("состояние неизвестно") == true, "an omitted runtime_state is not shown as a node fault")
 
         let degraded = NodeStatus(
@@ -519,6 +523,11 @@ final class ChainLogicTests: XCTestCase {
         {"role":"ingress","mihomo":{"active":true,"controller":true},"links":[],"groups":[],"authorized":[]}
         """
         XCTAssertNil(try JSONDecoder().decode(NodeStatus.self, from: Data(old.utf8)).recoveryPending)
+        let interrupted = """
+        {"role":"ingress","mihomo":{"active":true,"controller":true},"links":[],"groups":[],"authorized":[],"install_pending":true}
+        """
+        XCTAssertEqual(try JSONDecoder().decode(NodeStatus.self, from: Data(interrupted.utf8)).installPending, true)
+        XCTAssertNil(try JSONDecoder().decode(NodeStatus.self, from: Data(old.utf8)).installPending)
 
         let revoked = try JSONDecoder().decode(LinkRevoked.self, from: Data("""
         {"name":"a","changed":true,"key_removed":true,"sessions_dropped":false,"sessions_remaining":"unknown","sessions_drop_reason":"other_links_authorized"}
@@ -539,5 +548,38 @@ final class ChainLogicTests: XCTestCase {
         XCTAssertEqual(report.matchWarning, "Match User deploy => passwordauthentication=yes")
         XCTAssertTrue(report.message.contains("пароль остаётся разрешён"))
         XCTAssertNil(PasswordAuthHardening.parseReport(String(line.split(separator: " warning_match")[0])).matchWarning)
+    }
+
+    func testBulkParseUnderstandsPlainListsAndSurgeLines() {
+        let text = """
+        # comment
+        example.com, *.cdn.example.net; sub.example.org
+        203.0.113.7
+        203.0.113.0/24 2001:db8::1
+        https://user@shop.example.com:8443/path
+        DOMAIN,api.example.com,Proxy
+        IP-CIDR,198.51.100.0/25,DIRECT,no-resolve
+        bad!!value
+        example.com
+        cdn.example.org:443
+        GEOIP,CN,DIRECT
+        """
+        let existing = [RoutingRule(match: .domainSuffix, value: "sub.example.org", outbound: "direct")]
+        let result = RuleInput.parseBulk(text, defaultMatch: .domainSuffix, target: "egress", existing: existing)
+        XCTAssertEqual(result.rules.map(\.value), [
+            "example.com", "cdn.example.net", "203.0.113.7/32", "203.0.113.0/24", "2001:db8::1/128",
+            "shop.example.com", "api.example.com", "198.51.100.0/25", "cdn.example.org",
+        ])
+        XCTAssertEqual(result.rules.map(\.match), [
+            .domainSuffix, .domainSuffix, .ipCIDR, .ipCIDR, .ipCIDR, .domainSuffix, .domain, .ipCIDR, .domainSuffix,
+        ])
+        XCTAssertTrue(result.rules.allSatisfy { $0.outbound == "egress" })
+        XCTAssertEqual(result.skipped.map(\.line), ["sub.example.org", "bad!!value", "example.com", "GEOIP,CN,DIRECT"])
+        XCTAssertEqual(result.skipped.first?.reason, "уже есть")
+        XCTAssertEqual(result.skipped.last?.reason, "тип правила не поддерживается")
+        XCTAssertEqual(result.rules.last?.value, "cdn.example.org")
+
+        let exact = RuleInput.parseBulk("example.com", defaultMatch: .domain, target: "direct", existing: [])
+        XCTAssertEqual(exact.rules.first?.match, .domain)
     }
 }

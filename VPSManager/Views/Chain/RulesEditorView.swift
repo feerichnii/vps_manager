@@ -1,4 +1,5 @@
 import SwiftUI
+import UniformTypeIdentifiers
 
 /// Unsaved edits are mirrored into `AppServices.rulesDrafts`, so switching nodes or screens does not lose them.
 struct RulesDraft: Equatable {
@@ -39,6 +40,10 @@ struct RulesEditorView: View {
     // Route check.
     @State private var routeQuery = ""
     @State private var routeAnswer: String?
+
+    // Bulk add (paste or file) and the table filter.
+    @State private var showBulk = false
+    @State private var filter = ""
 
     private var client: RulesdClient { RulesdClient(pool: services.pool) }
 
@@ -87,6 +92,25 @@ struct RulesEditorView: View {
         .onChange(of: defaultTarget) { _, _ in storeDraft() }
         .errorAlert(message: $error)
         .sheet(isPresented: $showHistory) { historySheet }
+        .sheet(isPresented: $showBulk) {
+            BulkRulesSheet(targets: targets, initialTarget: newTarget, existing: rules) { added in
+                rules.append(contentsOf: added)
+                notice = "Добавлено правил: \(added.count). Нажмите «Применить», чтобы отправить на сервер."
+            }
+        }
+    }
+
+    private var moveHandler: ((IndexSet, Int) -> Void)? {
+        filter.isEmpty ? { rules.move(fromOffsets: $0, toOffset: $1) } : nil
+    }
+
+    /// Rules shown in the table; an empty filter shows them all. Deleting and retargeting work on the filtered
+    /// rows too, because the rows bind to the rules by identity.
+    private var visibleRules: [(offset: Int, element: RoutingRule)] {
+        let needle = filter.trimmingCharacters(in: .whitespaces).lowercased()
+        return Array(rules.enumerated()).filter {
+            needle.isEmpty || $0.element.value.lowercased().contains(needle) || $0.element.outbound.lowercased().contains(needle)
+        }
     }
 
     // MARK: Sections
@@ -145,18 +169,36 @@ struct RulesEditorView: View {
                     .padding(.vertical, 8)
                     .background(Theme.surfaceRaised)
 
-                    List {
-                        ForEach(Array(rules.enumerated()), id: \.element.id) { index, rule in
-                            RuleRow(index: index, rule: binding(for: rule), targets: targets) {
-                                rules.removeAll { $0.id == rule.id }
+                    if rules.count > 8 || !filter.isEmpty {
+                        HStack(spacing: 8) {
+                            Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
+                            TextField("Найти по значению или маршруту", text: $filter)
+                                .textFieldStyle(.plain)
+                            if !filter.isEmpty {
+                                Text("\(visibleRules.count) из \(rules.count)").font(.caption).foregroundStyle(.secondary)
+                                Button { filter = "" } label: { Image(systemName: "xmark.circle.fill") }
+                                    .buttonStyle(.borderless)
+                                    .foregroundStyle(.secondary)
                             }
                         }
-                        .onMove { rules.move(fromOffsets: $0, toOffset: $1) }
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 6)
+                        .background(Theme.surfaceRaised)
+                    }
+                    let shown = visibleRules
+                    List {
+                        ForEach(shown, id: \.element.id) { item in
+                            RuleRow(index: item.offset, rule: binding(for: item.element), targets: targets) {
+                                rules.removeAll { $0.id == item.element.id }
+                            }
+                        }
+                        // Reordering is meaningful only for the whole list; a filtered view cannot express it.
+                        .onMove(perform: moveHandler)
                     }
                     .listStyle(.inset(alternatesRowBackgrounds: true))
                     .scrollContentBackground(.hidden)
                     // Inside the page's ScrollView a List has no natural height: grow with the rules up to a limit.
-                    .frame(height: min(max(CGFloat(rules.count) * 36 + 20, 120), 560))
+                    .frame(height: min(max(CGFloat(shown.count) * 36 + 20, 120), 560))
                 }
                 .background(Theme.surface, in: RoundedRectangle(cornerRadius: Theme.cornerRadius, style: .continuous))
                 .overlay {
@@ -196,6 +238,8 @@ struct RulesEditorView: View {
             .frame(width: 160)
             Button("Добавить", action: addRule)
                 .disabled(RuleInput.normalize(newValue, match: newMatch) == nil)
+            Button("Списком…") { showBulk = true }
+                .help("Вставить список доменов или сетей, или загрузить из файла")
         }
     }
 
@@ -545,5 +589,230 @@ enum Punycode {
             k += 36
         }
         return k + 36 * delta / (delta + 38)
+    }
+}
+
+/// Paste a list (one entry per line, or separated by commas/spaces) or load a text file. Lines in Surge/Clash
+/// form (`DOMAIN-SUFFIX,example.com,Proxy`) are understood too; comments and empty lines are skipped.
+private struct BulkRulesSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    let targets: [String]
+    let initialTarget: String
+    let existing: [RoutingRule]
+    let onAdd: ([RoutingRule]) -> Void
+
+    @State private var text = ""
+    @State private var target: String
+    @State private var defaultMatch: RuleMatch = .domainSuffix
+    @State private var showImporter = false
+    @State private var fileError: String?
+    @State private var showSkipped = false
+
+    init(targets: [String], initialTarget: String, existing: [RoutingRule], onAdd: @escaping ([RoutingRule]) -> Void) {
+        self.targets = targets
+        self.initialTarget = initialTarget
+        self.existing = existing
+        self.onAdd = onAdd
+        _target = State(initialValue: targets.contains(initialTarget) ? initialTarget : (targets.first ?? "direct"))
+    }
+
+    private var parsed: RuleInput.BulkParse {
+        RuleInput.parseBulk(text, defaultMatch: defaultMatch, target: target, existing: existing)
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("Добавить правила списком").font(.headline)
+            Text("По одному в строке или через запятую. Домен, `*.домен`, IP или сеть распознаются сами; строки вида `DOMAIN-SUFFIX,example.com` тоже понимаются. Строки с # пропускаются.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            TextEditor(text: $text)
+                .font(.body.monospaced())
+                .frame(minHeight: 220)
+                .overlay {
+                    RoundedRectangle(cornerRadius: 6).strokeBorder(Theme.border, lineWidth: 1)
+                }
+            HStack(spacing: 12) {
+                Picker("Домены как", selection: $defaultMatch) {
+                    Text(RuleMatch.domainSuffix.title).tag(RuleMatch.domainSuffix)
+                    Text(RuleMatch.domain.title).tag(RuleMatch.domain)
+                }
+                .frame(width: 300)
+                Picker("Маршрут", selection: $target) {
+                    ForEach(targets, id: \.self) { Text($0).tag($0) }
+                }
+                .frame(width: 220)
+                Spacer()
+                Button("Из файла…") { showImporter = true }
+            }
+            let result = parsed
+            HStack(spacing: 8) {
+                Text("Будет добавлено: \(result.rules.count)")
+                if !result.skipped.isEmpty {
+                    Button("пропущено: \(result.skipped.count)") { showSkipped.toggle() }
+                        .buttonStyle(.link)
+                }
+                if let fileError {
+                    Text(fileError).foregroundStyle(Health.critical.color)
+                }
+            }
+            .font(.callout)
+            if showSkipped, !result.skipped.isEmpty {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 2) {
+                        ForEach(Array(result.skipped.prefix(50).enumerated()), id: \.offset) { _, item in
+                            Text("\(item.line) — \(item.reason)").font(.caption.monospaced())
+                        }
+                        if result.skipped.count > 50 {
+                            Text("… и ещё \(result.skipped.count - 50)").font(.caption).foregroundStyle(.secondary)
+                        }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .frame(maxHeight: 140)
+            }
+            HStack {
+                Spacer()
+                Button("Отмена") { dismiss() }.keyboardShortcut(.cancelAction)
+                Button("Добавить \(result.rules.count)") {
+                    onAdd(result.rules)
+                    dismiss()
+                }
+                .keyboardShortcut(.defaultAction)
+                .buttonStyle(.borderedProminent)
+                .disabled(result.rules.isEmpty)
+            }
+        }
+        .padding(20)
+        .frame(minWidth: 640, minHeight: 460)
+        .preferredColorScheme(.dark)
+        .fileImporter(isPresented: $showImporter, allowedContentTypes: [.plainText, .text, .data]) { outcome in
+            switch outcome {
+            case .success(let url):
+                let access = url.startAccessingSecurityScopedResource()
+                defer { if access { url.stopAccessingSecurityScopedResource() } }
+                do {
+                    let data = try Data(contentsOf: url)
+                    guard data.count <= 2_000_000 else {
+                        fileError = "Файл больше 2 МБ; вставьте нужную часть текстом."
+                        return
+                    }
+                    guard let content = String(data: data, encoding: .utf8) ?? String(data: data, encoding: .windowsCP1251) else {
+                        fileError = "Файл не текстовый или в неизвестной кодировке."
+                        return
+                    }
+                    fileError = nil
+                    text = text.isEmpty ? content : text + "\n" + content
+                } catch {
+                    fileError = describe(error)
+                }
+            case .failure(let error):
+                fileError = describe(error)
+            }
+        }
+    }
+}
+
+extension RuleInput {
+    struct BulkParse: Equatable {
+        var rules: [RoutingRule]
+        var skipped: [(line: String, reason: String)]
+
+        static func == (lhs: BulkParse, rhs: BulkParse) -> Bool {
+            lhs.rules == rhs.rules && lhs.skipped.map(\.line) == rhs.skipped.map(\.line)
+        }
+    }
+
+    /// Splits pasted text into rules. Each entry: a bare domain (`defaultMatch`), `*.domain`/`.domain` (suffix),
+    /// an IP (a /32 or /128 network) or a CIDR, a URL (its host), or a Surge/Clash line whose first field names
+    /// the type; its policy field is ignored, `target` is used for every rule. Duplicates of `existing` and of
+    /// earlier entries are skipped with a reason; the order of the text is kept.
+    static func parseBulk(_ text: String, defaultMatch: RuleMatch, target: String, existing: [RoutingRule]) -> BulkParse {
+        var seen = Set(existing.map(\.id))
+        var rules: [RoutingRule] = []
+        var skipped: [(line: String, reason: String)] = []
+        func append(_ entry: String, match: RuleMatch, source: String) {
+            var candidate = entry
+            if match == .ipCIDR, !candidate.contains("/") {
+                candidate += candidate.contains(":") ? "/128" : "/32"
+            }
+            if match != .ipCIDR { candidate = stripHostPort(candidate) }
+            guard let value = normalize(candidate, match: match) else {
+                skipped.append((source, match == .ipCIDR ? "не IP и не сеть" : "не домен"))
+                return
+            }
+            let rule = RoutingRule(match: match, value: value, outbound: target)
+            guard !seen.contains(rule.id) else {
+                skipped.append((source, "уже есть"))
+                return
+            }
+            seen.insert(rule.id)
+            rules.append(rule)
+        }
+
+        for rawLine in text.split(whereSeparator: \.isNewline) {
+            var line = String(rawLine)
+            if let hash = line.firstIndex(of: "#") { line = String(line[..<hash]) }
+            line = line.trimmingCharacters(in: .whitespaces)
+            if line.isEmpty { continue }
+
+            // One typed entry per line: TYPE,value[,policy]. Unknown types (GEOIP, GEOSITE, …) are skipped
+            // whole: splitting them would turn the policy and the country code into domains.
+            let fields = line.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }
+            if fields.count >= 2, looksLikeRuleType(fields[0]) {
+                if let typed = match(forTypeName: fields[0]) {
+                    append(fields[1], match: typed, source: line)
+                } else {
+                    skipped.append((line, "тип правила не поддерживается"))
+                }
+                continue
+            }
+            // Otherwise any mix of separators: commas, semicolons, spaces, tabs.
+            for token in line.split(whereSeparator: { $0 == "," || $0 == ";" || $0 == " " || $0 == "\t" }) {
+                let entry = String(token)
+                append(entry, match: guessMatch(entry, default: defaultMatch), source: entry)
+            }
+        }
+        return BulkParse(rules: rules, skipped: skipped)
+    }
+
+    private static func match(forTypeName name: String) -> RuleMatch? {
+        switch name.uppercased() {
+        case "DOMAIN-SUFFIX": .domainSuffix
+        case "DOMAIN": .domain
+        case "IP-CIDR", "IP-CIDR6": .ipCIDR
+        default: nil
+        }
+    }
+
+    /// `example.com:443` → `example.com`. IPv6 and links are left unchanged.
+    private static func stripHostPort(_ entry: String) -> String {
+        guard !entry.contains("://"), !entry.contains("/") else { return entry }
+        let parts = entry.split(separator: ":", omittingEmptySubsequences: false)
+        guard parts.count == 2, parts[0].contains("."), Int(parts[1]) != nil else { return entry }
+        return String(parts[0])
+    }
+
+    private static func looksLikeRuleType(_ name: String) -> Bool {
+        guard !name.isEmpty, name == name.uppercased() else { return false }
+        return name.contains("-") || ["DOMAIN", "GEOIP", "GEOSITE", "FINAL", "MATCH"].contains(name)
+    }
+
+    private static func guessMatch(_ entry: String, default fallback: RuleMatch) -> RuleMatch {
+        if entry.hasPrefix("*.") || entry.hasPrefix(".") { return .domainSuffix }
+        // A link is a domain: `https:` must not be mistaken for an address with a colon.
+        // A slash alone is not a link: `203.0.113.0/24` is a network.
+        if entry.contains("://") { return fallback }
+        let bare = entry.split(separator: "/").first.map(String.init) ?? entry
+        if entry.contains("/"), !entry.contains("://"), Int(entry.split(separator: "/").last ?? "") != nil { return .ipCIDR }
+        if bare.contains(":"), !bare.contains("://") {
+            // host:port is a domain; an address with several colons is IPv6.
+            let parts = bare.split(separator: ":", omittingEmptySubsequences: false)
+            if parts.count == 2, parts[0].contains("."), Int(parts[1]) != nil { return fallback }
+            return .ipCIDR
+        }
+        let octets = bare.split(separator: ".", omittingEmptySubsequences: false)
+        if octets.count == 4, octets.allSatisfy({ Int($0) != nil }) { return .ipCIDR }
+        return fallback
     }
 }

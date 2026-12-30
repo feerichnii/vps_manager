@@ -427,12 +427,15 @@ struct NodeStatus: Decodable, Sendable, Equatable {
     var recoveryPending: Bool? = nil
     /// The server could not read its operation journal; mutations there are refused.
     var recoveryJournalError: String? = nil
+    /// An install/upgrade was cut off; the next mutation first returns the node to its pre-install state.
+    var installPending: Bool? = nil
 
     enum CodingKeys: String, CodingKey {
         case role, mihomo, links, groups, authorized
         case secretChanged = "secret_changed"
         case recoveryPending = "recovery_pending"
         case recoveryJournalError = "recovery_journal_error"
+        case installPending = "install_pending"
     }
 }
 
@@ -486,6 +489,7 @@ extension NodeStatus {
         authorized = try c.decode([String].self, forKey: .authorized)
         secretChanged = try c.decodeIfPresent(Bool.self, forKey: .secretChanged)
         recoveryPending = try c.decodeIfPresent(Bool.self, forKey: .recoveryPending)
+        installPending = try c.decodeIfPresent(Bool.self, forKey: .installPending)
         recoveryJournalError = try c.decodeIfPresent(String.self, forKey: .recoveryJournalError)
         let op = try decoder.container(keyedBy: RulesdOperationKeys.self)
         operationID = try op.decodeIfPresent(String.self, forKey: .operationID)

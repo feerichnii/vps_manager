@@ -60,8 +60,8 @@ type snapshotFile struct {
 	hasOwner bool
 }
 
-// installSnapshot — состояние до мутаций install: файлы, ссылки и служба. Живёт в памяти процесса:
-// обрыв самого install (kill, reboot) этим снимком не покрыт, его покрывает журнал apply.
+// installSnapshot — состояние до мутаций install: файлы, ссылки и служба. Перед изменением env, юнитов
+// и бинарей записывается на диск (install-journal.json), чтобы обрыв install (kill, reboot) откатила следующая команда.
 type installSnapshot struct {
 	files []snapshotFile
 	links []snapshotLink
@@ -554,6 +554,10 @@ func cmdInstall(ctx *Context, args []string) (any, error) {
 			return apperr.New(apperr.RecoveryRequired, msg+", и rollback install-состояния не завершился").
 				WithDetail(cause.Error() + "; rollback: " + rerr.Error())
 		}
+		if cerr := ctx.closeInstallJournal(); cerr != nil {
+			return apperr.New(apperr.RecoveryRequired, msg+"; прежнее состояние возвращено, но журнал install не закрыт").
+				WithDetail(cause.Error() + "; журнал: " + cerr.Error())
+		}
 		return cause
 	}
 
@@ -571,6 +575,11 @@ func cmdInstall(ctx *Context, args []string) (any, error) {
 	}
 	if !ctx.Env.SkipPortCheck && !system.IsActive(paths.MihomoUnit) && ctx.portBusy(port) {
 		return nil, apperr.Newf(apperr.Validation, "порт 127.0.0.1:%d уже занят другой программой", port)
+	}
+	// Журнал пишется после проверок и до первой записи файлов узла: отказ проверки не оставляет
+	// install_pending, а обрыв после этой точки откатывается по снимку.
+	if err := ctx.writeInstallJournal(snap, fl.role); err != nil {
+		return nil, apperr.Wrap(apperr.Permission, "не удалось записать журнал install, ничего не изменено", err)
 	}
 
 	// 4. env
@@ -672,6 +681,9 @@ func cmdInstall(ctx *Context, args []string) (any, error) {
 				return nil, apperr.New(apperr.RecoveryRequired, "обновление не удалось, и install-состояние не восстановлено").
 					WithDetail(e.Code + ": " + e.Error() + "; rollback: " + rerr.Error())
 			}
+			if cerr := ctx.closeInstallJournal(); cerr != nil {
+				return nil, apperr.Wrap(apperr.RecoveryRequired, "прежнее состояние возвращено, но журнал install не закрыт", cerr)
+			}
 			return nil, err
 		}
 	}
@@ -687,10 +699,16 @@ func cmdInstall(ctx *Context, args []string) (any, error) {
 			return nil, apperr.New(apperr.RecoveryRequired, "служба не включилась, и install-состояние не восстановлено").
 				WithDetail(e.Error() + "; восстановление: " + rerr.Error())
 		}
+		if cerr := ctx.closeInstallJournal(); cerr != nil {
+			return nil, apperr.Wrap(apperr.RecoveryRequired, "прежнее состояние возвращено, но журнал install не закрыт", cerr)
+		}
 		return nil, e
 	}
 	st.add("enable", !enabled, "")
 
+	if err := ctx.closeInstallJournal(); err != nil {
+		return nil, apperr.Wrap(apperr.RecoveryRequired, "install завершён, но его журнал не закрыт: следующая команда откатила бы установку", err)
+	}
 	if switched {
 		ctx.pruneReleases(relDir)
 	}

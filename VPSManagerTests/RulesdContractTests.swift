@@ -310,6 +310,10 @@ final class RulesdContractTests: XCTestCase {
         guard case .degraded(let why) = health(ingress: status(), egress: egress) else { return XCTFail("pending") }
         XCTAssertTrue(why.contains("незакрытая операция"), why)
         egress.recoveryPending = nil
+        egress.installPending = true
+        guard case .degraded(let install) = health(ingress: status(), egress: egress) else { return XCTFail("install") }
+        XCTAssertTrue(install.contains("прерванное обновление"), install)
+        egress.installPending = nil
         egress.recoveryJournalError = "журнал повреждён"
         guard case .degraded(let broken) = health(ingress: status(), egress: egress) else { return XCTFail("journal") }
         XCTAssertTrue(broken.contains("журнал повреждён"), broken)

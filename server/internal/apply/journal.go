@@ -360,6 +360,18 @@ func ReadOperation(opsDir, id string) (*Journal, error) {
 // Если вернуть не удалось — RecoveryRequired, журнал остаётся recovery_required, и следующая
 // мутация повторит попытку. config строится только при наличии незакрытых операций.
 func Reconcile(opsDir string, config func() (Config, error)) error {
+	return reconcileOps(opsDir, "", config, true)
+}
+
+// ReconcileAfterRestore закрывает незавершённый apply после того, как журнал install уже вернул файлы
+// узла. Готовый runtime тогда описывает возвращённое состояние, а не новый конфиг, поэтому операцию
+// нельзя зафиксировать. Если конфиг и правила уже совпадают со снимком, журнал закрывается без
+// перезапуска: службу вернул откат install, а на первой установке бинаря после отката уже нет.
+func ReconcileAfterRestore(opsDir, outPath string, config func() (Config, error)) error {
+	return reconcileOps(opsDir, outPath, config, false)
+}
+
+func reconcileOps(opsDir, outPath string, config func() (Config, error), commitIfReady bool) error {
 	ops, err := openOps(opsDir, time.Now)
 	if err != nil {
 		return apperr.Wrap(apperr.RecoveryRequired, "журнал операций rulesd не читается", err)
@@ -379,13 +391,34 @@ func Reconcile(opsDir string, config func() (Config, error)) error {
 		pruneOps(ops)
 		return nil
 	}
+	if !commitIfReady {
+		var rest []*opLog
+		for _, o := range open {
+			matched, err := o.alreadyRestored(outPath)
+			if err != nil {
+				return apperr.Wrap(apperr.RecoveryRequired, "снимок прерванной операции не читается", err).WithOperation(o.j.ID)
+			}
+			if matched {
+				if err := o.fail(PhaseRolledBack, interrupted("прервана; install уже вернул прежнее состояние"), ""); err != nil {
+					return apperr.Wrap(apperr.RecoveryRequired, "журнал операций rulesd не записывается", err).WithOperation(o.j.ID)
+				}
+				continue
+			}
+			rest = append(rest, o)
+		}
+		open = rest
+		if len(open) == 0 {
+			pruneOps(ops)
+			return nil
+		}
+	}
 	cfg, err := config()
 	if err != nil {
 		return apperr.Wrap(apperr.RecoveryRequired, "незавершённую операцию нечем восстановить", err).WithOperation(open[0].j.ID)
 	}
 	for _, o := range open {
 		o.now = cfg.now
-		if err := cfg.reconcile(o); err != nil {
+		if err := cfg.reconcile(o, commitIfReady); err != nil {
 			return err
 		}
 	}
@@ -393,9 +426,41 @@ func Reconcile(opsDir string, config func() (Config, error)) error {
 	return nil
 }
 
+// alreadyRestored — рабочий конфиг и файл правил уже совпадают со снимком операции.
+func (o *opLog) alreadyRestored(outPath string) (bool, error) {
+	cur, err := readFile(outPath)
+	curExists := err == nil
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return false, err
+	}
+	prev, err := o.snapshot()
+	if err != nil {
+		return false, err
+	}
+	if curExists != o.j.HadPrevious || string(cur) != string(prev) {
+		return false, nil
+	}
+	if o.j.RulesPath == "" {
+		return true, nil
+	}
+	rulesNow, err := os.ReadFile(o.j.RulesPath)
+	rulesExist := err == nil
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return false, err
+	}
+	if !o.j.HadPreviousRules {
+		return !rulesExist, nil
+	}
+	prevRules, err := os.ReadFile(filepath.Join(o.dir, rulesSnapshotName))
+	if err != nil {
+		return false, err
+	}
+	return rulesExist && string(rulesNow) == string(prevRules), nil
+}
+
 func interrupted(msg string) *apperr.Error { return apperr.New(apperr.Interrupted, msg) }
 
-func (cfg Config) reconcile(o *opLog) error {
+func (cfg Config) reconcile(o *opLog, commitIfReady bool) error {
 	fail := func(msg string, err error) error {
 		problem := msg + ": " + err.Error()
 		e := apperr.New(apperr.RecoveryRequired, "незавершённая операция не восстановлена")
@@ -421,7 +486,7 @@ func (cfg Config) reconcile(o *opLog) error {
 			return o.fail(PhaseRolledBack, interrupted("прервана до замены конфига, ничего не изменено"), "")
 		}
 	case PhaseRestarted:
-		if curExists && cfg.Ready != nil {
+		if commitIfReady && curExists && cfg.Ready != nil {
 			if r := cfg.readyFor(cur); r.IsConfigVerified() {
 				// Result — ответ, задуманный до мутации (Apply пишет его в журнал заранее).
 				return o.set(PhaseCommitted, "прервана после restart; узел готов с новым конфигом")

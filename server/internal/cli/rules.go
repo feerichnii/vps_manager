@@ -80,8 +80,8 @@ type rulesReplaceResult struct {
 	Changed  bool   `json:"changed"`
 }
 
-// lock берёт блокировку узла и доводит незавершённую операцию apply (journal). Если её не удалось
-// восстановить — recovery_required, ничего не изменено.
+// lock берёт блокировку узла, откатывает прерванный install и доводит незавершённую операцию apply.
+// Если восстановить не удалось — recovery_required, ничего не изменено.
 func (c *Context) lock() (func(), error) { return c.lockReconciled(false) }
 
 // lockForRepair — для apply, rollback и install: они сами применяют желаемое состояние и проверяют
@@ -93,7 +93,19 @@ func (c *Context) lockReconciled(repair bool) (func(), error) {
 	if err != nil {
 		return nil, err
 	}
-	err = apply.Reconcile(c.Paths.Operations(), func() (apply.Config, error) { return applyConfig(c) })
+	// Сначала прерванный install: он мог заменить бинари, юниты и файлы. Apply, начатый этим install,
+	// после отката закрывается без commit: готовый runtime уже описывает возвращённый узел.
+	restored, err := c.recoverInterruptedInstall()
+	if err != nil {
+		unlock()
+		return nil, err
+	}
+	cfg := func() (apply.Config, error) { return applyConfig(c) }
+	if restored {
+		err = apply.ReconcileAfterRestore(c.Paths.Operations(), c.Paths.Mihomo(), cfg)
+	} else {
+		err = apply.Reconcile(c.Paths.Operations(), cfg)
+	}
 	if err != nil && !(repair && apperr.From(err).Code == apperr.RecoveryRequired) {
 		unlock()
 		return nil, err

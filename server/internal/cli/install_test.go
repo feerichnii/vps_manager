@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/feerichnii/vps_manager/server/internal/apply"
 	"github.com/feerichnii/vps_manager/server/internal/fsutil"
 	"github.com/feerichnii/vps_manager/server/internal/node"
 	"github.com/feerichnii/vps_manager/server/internal/paths"
@@ -508,5 +509,214 @@ func TestCaptureFileRecordsOwner(t *testing.T) {
 	sf, err := captureFile(path)
 	if err != nil || !sf.hasOwner || sf.uid != os.Getuid() {
 		t.Fatalf("%+v %v", sf, err)
+	}
+}
+
+// Обрыв install (kill/перезагрузка) посреди мутаций: журнал на диске, следующая изменяющая команда
+// возвращает файлы, ссылку current и службу, затем закрывает журнал.
+func TestInterruptedInstallIsRolledBackByNextCommand(t *testing.T) {
+	e := newInstallEnv(t)
+	p := paths.Paths{Root: e.root}
+	rel := makeRelease(t, 1, "v1.19.2", true)
+	if code, out := run(t, e.root, "install", "--role", "ingress", "--release-dir", rel, "--socks-port", fmt.Sprint(e.port)); code != 0 {
+		t.Fatal(out)
+	}
+	if _, err := os.Stat(filepath.Join(p.Etc(), "install-journal.json")); err == nil {
+		t.Fatal("после успешного install журнал должен быть закрыт")
+	}
+	nodeBefore, _ := os.ReadFile(p.Node())
+	currentBefore, _ := os.Readlink(p.Current())
+
+	// Снимок «до обновления» на диске, затем имитируем, что обновление успело подменить файлы и ссылку
+	// и умерло, не дойдя до commit.
+	ctx := &Context{Paths: p}
+	snap, err := captureInstallSnapshot(&installFlags{role: rules.RoleIngress}, p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := ctx.writeInstallJournal(snap, rules.RoleIngress); err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, p.Node(), string(nodeBefore)+"# half-written upgrade\n", 0o640)
+	bogus := filepath.Join(p.Releases(), "v9.9.9-broken")
+	if err := os.MkdirAll(bogus, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.Remove(p.Current())
+	if err := os.Symlink(bogus, p.Current()); err != nil {
+		t.Fatal(err)
+	}
+
+	code, out := run(t, e.root, "status", "--json")
+	if code != 0 || !strings.Contains(out, `"install_pending": true`) {
+		t.Fatalf("status должен предупреждать о прерванном install: %d %s", code, out)
+	}
+
+	// Любая изменяющая команда: здесь apply.
+	if code, out := run(t, e.root, "apply", "--json"); code != 0 {
+		t.Fatal(out)
+	}
+	if nodeAfter, _ := os.ReadFile(p.Node()); string(nodeAfter) != string(nodeBefore) {
+		t.Fatalf("node.yaml не возвращён: %q", nodeAfter)
+	}
+	if cur, _ := os.Readlink(p.Current()); cur != currentBefore {
+		t.Fatalf("current = %s, ожидался %s", cur, currentBefore)
+	}
+	if _, err := os.Stat(filepath.Join(p.Etc(), "install-journal.json")); err == nil {
+		t.Fatal("журнал не закрыт после восстановления")
+	}
+	if _, out := run(t, e.root, "status", "--json"); strings.Contains(out, "install_pending") {
+		t.Fatalf("после восстановления предупреждения быть не должно: %s", out)
+	}
+}
+
+// Неудачный install закрывает журнал сам: следующая команда не откатывает ничего повторно.
+func TestFailedInstallClosesItsJournal(t *testing.T) {
+	e := newInstallEnv(t)
+	p := paths.Paths{Root: e.root}
+	writeFile(t, filepath.Join(e.state, "fail.enable"), "1\n", 0o644)
+	if code, _ := run(t, e.root, "install", "--role", "ingress", "--release-dir", makeRelease(t, 1, "v1.19.2", true), "--socks-port", fmt.Sprint(e.port)); code == 0 {
+		t.Fatal("ожидалась ошибка")
+	}
+	if _, err := os.Stat(filepath.Join(p.Etc(), "install-journal.json")); err == nil {
+		t.Fatal("журнал должен быть закрыт после завершённого отката")
+	}
+}
+
+func TestInstallJournalRoundTrip(t *testing.T) {
+	root := t.TempDir()
+	p := paths.Paths{Root: root}
+	if err := os.MkdirAll(p.Etc(), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, p.Node(), "role: ingress\n", 0o640)
+	snap, err := captureInstallSnapshot(&installFlags{role: rules.RoleEgress}, p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := &Context{Paths: p}
+	if err := ctx.writeInstallJournal(snap, rules.RoleEgress); err != nil {
+		t.Fatal(err)
+	}
+	j, err := ctx.readInstallJournal()
+	if err != nil || j == nil || j.Role != rules.RoleEgress {
+		t.Fatalf("%+v %v", j, err)
+	}
+	back := j.snapshot()
+	if len(back.files) != len(snap.files) || len(back.links) != len(snap.links) {
+		t.Fatalf("снимок не совпал: %d/%d файлов, %d/%d ссылок", len(back.files), len(snap.files), len(back.links), len(snap.links))
+	}
+	for i := range snap.files {
+		if back.files[i].path != snap.files[i].path || string(back.files[i].data) != string(snap.files[i].data) ||
+			back.files[i].exists != snap.files[i].exists || back.files[i].mode != snap.files[i].mode {
+			t.Fatalf("файл %d: %+v != %+v", i, back.files[i], snap.files[i])
+		}
+	}
+	if err := ctx.closeInstallJournal(); err != nil {
+		t.Fatal(err)
+	}
+	if j, _ := ctx.readInstallJournal(); j != nil {
+		t.Fatal("журнал не удалён")
+	}
+}
+
+// Отказ проверки до записи журнала не оставляет install_pending: роль не совпала, файлы не менялись.
+func TestRejectedInstallLeavesNoJournal(t *testing.T) {
+	e := newInstallEnv(t)
+	p := paths.Paths{Root: e.root}
+	rel := makeRelease(t, 1, "v1.19.2", true)
+	if code, out := run(t, e.root, "install", "--role", "ingress", "--release-dir", rel, "--socks-port", fmt.Sprint(e.port)); code != 0 {
+		t.Fatal(out)
+	}
+	if code, _ := run(t, e.root, "install", "--role", "egress", "--release-dir", rel); code == 0 {
+		t.Fatal("ожидался отказ смены роли")
+	}
+	if _, err := os.Stat(filepath.Join(p.Etc(), "install-journal.json")); err == nil {
+		t.Fatal("отказ проверки оставил журнал install")
+	}
+}
+
+// Пока install держит блокировку, журнал на диске — это идущая установка, а не обрыв.
+func TestStatusHidesInstallJournalWhileLocked(t *testing.T) {
+	e := newInstallEnv(t)
+	p := paths.Paths{Root: e.root}
+	if code, out := run(t, e.root, "install", "--role", "ingress", "--release-dir", makeRelease(t, 1, "v1.19.2", true), "--socks-port", fmt.Sprint(e.port)); code != 0 {
+		t.Fatal(out)
+	}
+	ctx := &Context{Paths: p}
+	snap, err := captureInstallSnapshot(&installFlags{role: rules.RoleIngress}, p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := ctx.writeInstallJournal(snap, rules.RoleIngress); err != nil {
+		t.Fatal(err)
+	}
+	unlock, err := fsutil.Lock(context.Background(), filepath.Join(p.Etc(), ".lock"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	code, running := run(t, e.root, "status", "--json")
+	unlock()
+	if code != 0 || strings.Contains(running, "install_pending") {
+		t.Fatalf("идущий install показан как оборванный: %d %s", code, running)
+	}
+	if _, out := run(t, e.root, "status", "--json"); !strings.Contains(out, `"install_pending": true`) {
+		t.Fatalf("после освобождения блокировки нужен install_pending: %s", out)
+	}
+}
+
+// Чужая версия журнала не восстанавливается и файлы не трогает.
+func TestUnknownInstallJournalIsNotApplied(t *testing.T) {
+	e := newInstallEnv(t)
+	p := paths.Paths{Root: e.root}
+	if code, out := run(t, e.root, "install", "--role", "ingress", "--release-dir", makeRelease(t, 1, "v1.19.2", true), "--socks-port", fmt.Sprint(e.port)); code != 0 {
+		t.Fatal(out)
+	}
+	before, _ := os.ReadFile(p.Node())
+	writeFile(t, filepath.Join(p.Etc(), "install-journal.json"), `{"version":2,"role":"ingress"}`+"\n", 0o600)
+	code, out := run(t, e.root, "apply", "--json")
+	if code == 0 || !strings.Contains(out, "recovery_required") {
+		t.Fatalf("ожидался recovery_required: %d %s", code, out)
+	}
+	if after, _ := os.ReadFile(p.Node()); string(after) != string(before) {
+		t.Fatal("непринятый журнал изменил node.yaml")
+	}
+}
+
+// Install оборвался после restart apply: откат возвращает прежний конфиг, а операцию нельзя
+// зафиксировать только потому, что возвращённый узел снова готов.
+func TestInterruptedInstallRollsBackApplyInsteadOfCommitting(t *testing.T) {
+	e := newInstallEnv(t)
+	p := paths.Paths{Root: e.root}
+	if code, out := run(t, e.root, "install", "--role", "ingress", "--release-dir", makeRelease(t, 1, "v1.19.2", true), "--socks-port", fmt.Sprint(e.port)); code != 0 {
+		t.Fatal(out)
+	}
+	good, err := os.ReadFile(p.Mihomo())
+	if err != nil {
+		t.Fatal(err)
+	}
+	nodeBefore, _ := os.ReadFile(p.Node())
+	ctx := &Context{Paths: p}
+	snap, err := captureInstallSnapshot(&installFlags{role: rules.RoleIngress}, p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := ctx.writeInstallJournal(snap, rules.RoleIngress); err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, p.Node(), string(nodeBefore)+"# half-written upgrade\n", 0o640)
+	crashedApply(t, e.root, apply.PhaseRestarted, good, withSocksPort(t, good, freePort(t)))
+
+	if code, out := run(t, e.root, "apply", "--json"); code != 0 {
+		t.Fatal(out)
+	}
+	if nodeAfter, _ := os.ReadFile(p.Node()); string(nodeAfter) != string(nodeBefore) {
+		t.Fatalf("node.yaml не возвращён: %q", nodeAfter)
+	}
+	if now, _ := os.ReadFile(p.Mihomo()); string(now) != string(good) {
+		t.Fatal("после отката install mihomo.yaml не прежний")
+	}
+	if j := operation(t, e.root, crashedID); j.Phase != apply.PhaseRolledBack {
+		t.Fatalf("операция apply зафиксирована после отката install: %+v", j)
 	}
 }
